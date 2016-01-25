@@ -389,6 +389,7 @@ ifdsrc_set_property (GObject * object, guint prop_id, const GValue * value,
     case PROP_IS_LIVE:
       src->is_live = g_value_get_boolean (value);
       GST_DEBUG ("is_live set to [%d]", src->is_live);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
