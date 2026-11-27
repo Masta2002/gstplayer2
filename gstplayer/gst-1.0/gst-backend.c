@@ -489,7 +489,8 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
                             gst_iterator_free(children);
                         }
 
-                        gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED);
+                        if (pending_state != GST_STATE_PLAYING)
+                            gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED);
                         g_playback_info.isReady = 0;
                     }
                     break;
@@ -1103,6 +1104,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
     g_ptr_http_header_fields = http_header_fields;
 
     GstPlayFlags flags = g_playbin_flags;
+    gboolean live_datagram = g_str_has_prefix(filename, "udp://") || g_str_has_prefix(filename, "rtp://");
 
     /* playbin auto-plug stalls the HW video sink on MPEG-DASH/fMP4
      * (pts_video freezes after preroll). Build an explicit pipeline. */
@@ -1147,7 +1149,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
             }
 
 
-            if(0 < ring_buffer_max_size || 0 <= buffer_duration || 0 <= buffer_size)
+            if (!live_datagram && (0 < ring_buffer_max_size || 0 <= buffer_duration || 0 <= buffer_size))
             {
                 if(g_download_buffer_path && strlen(g_download_buffer_path) && ring_buffer_max_size)
                 {
@@ -1266,8 +1268,10 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
             g_free(uri);
         }
 
-        gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED);
+        /* Datagram sources only deliver buffers in PLAYING. Waiting for
+         * preroll here leaves a live UDP transport stream paused forever. */
         g_playback_info.isReady = 0;
+        gst_element_set_state(g_gst_playbin, live_datagram ? GST_STATE_PLAYING : GST_STATE_PAUSED);
         g_playback_info.isPlaying = 1;
         g_playback_info.isPaused = 0;
         g_playback_info.BufferingPercent = -1;
