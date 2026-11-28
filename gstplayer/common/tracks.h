@@ -237,6 +237,26 @@ static const gchar *AudioDescription(const GstStructure *s)
     return "";
 }
 
+/* a sink that takes decoded audio (not the dvb sinks) sees audio/x-raw: the
+ * codec is then only in the tag (pbutils description) */
+static const gchar *AudioDescriptionFromTag(const gchar *codec)
+{
+    if (!codec || !*codec) return NULL;
+    if (strstr(codec, "PCM") || strstr(codec, "Raw")) return NULL;
+    if (strstr(codec, "E-AC-3") || strstr(codec, "E-AC3")) return "Dolby Digital +";
+    if (strstr(codec, "AC-3") || strstr(codec, "A/52")) return "Dolby Digital";
+    if (strstr(codec, "TrueHD")) return "Dolby TrueHD";
+    if (strstr(codec, "DTS")) return "DTS";
+    if (strstr(codec, "Layer 2") || strstr(codec, "MP2")) return "MP2";
+    if (strstr(codec, "Layer 3") || strstr(codec, "MP3")) return "MP3";
+    if (strstr(codec, "AAC")) return "AAC";
+    if (strstr(codec, "Opus")) return "Opus";
+    if (strstr(codec, "Vorbis")) return "Vorbis";
+    if (strstr(codec, "FLAC")) return "FLAC";
+    if (strstr(codec, "WMA") || strstr(codec, "Windows Media")) return "WMA";
+    return codec;
+}
+
 static const gchar *ChannelLayout(gint channels)
 {
     switch (channels)
@@ -258,9 +278,25 @@ static gchar *AudioExtra(const GstStructure *s, GstTagList *tags)
     gint bps = 0;
     const gchar *format = s ? gst_structure_get_string(s, "format") : NULL;
     gchar *title = TagString(tags, GST_TAG_TITLE);
+    gchar *codec = TagString(tags, GST_TAG_AUDIO_CODEC);
+    const gchar *desc = AudioDescription(s);
+    const gchar *tagDesc = NULL;
+    gboolean decoded = FALSE;
     gchar *et = json_escape(title ? title : "");
-    gchar *ed = json_escape(AudioDescription(s));
+    gchar *ed = NULL;
     gchar *out = NULL;
+    if (s && !strcmp(gst_structure_get_name(s), "audio/x-raw") && NULL != (tagDesc = AudioDescriptionFromTag(codec)))
+    {
+        /* decoded by playbin: the codec from the tag, the sample format
+         * is the decoder's, not the stream's */
+        desc = tagDesc;
+        decoded = TRUE;
+    }
+    else if (!s && NULL != (tagDesc = AudioDescriptionFromTag(codec)))
+    {
+        desc = tagDesc;
+    }
+    ed = json_escape(desc);
     if (s)
     {
         gst_structure_get_int(s, "channels", &channels);
@@ -274,10 +310,15 @@ static gchar *AudioExtra(const GstStructure *s, GstTagList *tags)
             /* S16LE, S24_32BE, F32LE, ... */
             bps = atoi(format + 1);
         }
+        if (decoded)
+        {
+            bps = 0;
+        }
     }
     out = g_strdup_printf(",\"c\":%d,\"d\":\"%s\",\"t\":\"%s\",\"sr\":%d,\"br\":%u,\"cl\":\"%s\",\"bps\":%d",
                           channels, ed, et, rate, TagBitrate(tags), ChannelLayout(channels), bps);
     g_free(title);
+    g_free(codec);
     g_free(et);
     g_free(ed);
     return out;

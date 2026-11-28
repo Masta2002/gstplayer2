@@ -46,6 +46,8 @@ FAILED = []
 # --------------------------------------------------------------- http server
 REQUESTS = []
 REQUESTS_LOCK = threading.Lock()
+# seconds a media segment request waits (0: none), set by a test
+SLOW_SEGMENTS = [0]
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -55,6 +57,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         with REQUESTS_LOCK:
             REQUESTS.append((self.path, dict(self.headers.items())))
+        if SLOW_SEGMENTS[0] and self.path.rsplit('/', 1)[-1].startswith('chunk-'):
+            # DASH in about real time: fakesink plays as fast as the data comes
+            time.sleep(SLOW_SEGMENTS[0])
         return super().do_GET()
 
     def log_message(self, fmt, *args):
@@ -373,7 +378,13 @@ def test_dash_switch(tmp, base):
     url = '%s/dash-multi/manifest.mpd' % base
     with REQUESTS_LOCK:
         del REQUESTS[:]
-    run = Run([url] + SYNC_SINKS, timeout=60, commands=[(2, 'a1')])
+    # the DASH pipeline feeds the sinks without decoders: fakesink (the
+    # fakeaudiosink takes raw audio only), slowed down by the server
+    SLOW_SEGMENTS[0] = 0.7
+    try:
+        run = Run([url] + SINKS, timeout=60, commands=[(2, 'a1')])
+    finally:
+        SLOW_SEGMENTS[0] = 0
     common_checks('dash-switch', run)
     with REQUESTS_LOCK:
         segs = segments(REQUESTS, 'dash-multi/')
