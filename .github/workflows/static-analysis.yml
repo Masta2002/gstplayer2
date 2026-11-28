@@ -138,7 +138,11 @@ jobs:
     # compile_commands.json with the flags of the build in ci.yml
     - name: Compilation database
       run: |
-        FLAGS="-std=gnu11 -Wall -Igstplayer/common $(pkg-config --cflags gstreamer-1.0 gstreamer-pbutils-1.0 gstreamer-base-1.0)"
+        # PACKAGE / VERSION / HAVE_*: what configure.ac of gst-ifdsrc defines
+        # (single quotes: shlex below keeps the C string quotes)
+        FLAGS="-std=gnu11 -Wall -Igstplayer/common -DPACKAGE='\"iptvplayer-ifdsrc-package\"' -DVERSION='\"1.1.1\"'"
+        FLAGS="$FLAGS -DHAVE_UNISTD_H=1 -DHAVE_SYS_SOCKET_H=1"
+        FLAGS="$FLAGS $(pkg-config --cflags gstreamer-1.0 gstreamer-pbutils-1.0 gstreamer-base-1.0)"
         FLAGS="$FLAGS" python3 - <<'EOF'
         import glob, json, os, shlex
         flags = shlex.split(os.environ["FLAGS"])
