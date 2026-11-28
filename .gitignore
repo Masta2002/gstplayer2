@@ -1,9 +1,3 @@
-gst-ifdsrc/tmp
-platformtester/out
-iptvsubparser/out
-iptvsubparser/test
-iptvsubparser/tmp
-
 # local builds of gstplayer2 (the CI builds them in place)
 gstplayer/gst-1.0/gstplayer2
 gstplayer/gst-1.0/gstplayer2-asan

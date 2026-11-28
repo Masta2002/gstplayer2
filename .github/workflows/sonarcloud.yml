@@ -13,7 +13,7 @@ name: SonarCloud
 #   2. GitHub repository settings:
 #        secret   SONAR_TOKEN          token of the SonarCloud account
 #        variable SONAR_ORGANIZATION   key of the organization (masta2002)
-#        variable SONAR_PROJECT_KEY    key of the project (Masta2002_iptvplayer-bin-components)
+#        variable SONAR_PROJECT_KEY    key of the project (Masta2002_gstplayer2)
 # Without them the analysis is skipped with a notice and the run stays
 # green. Pull requests from forks get no secrets from GitHub, so for them
 # the analysis is skipped as well.

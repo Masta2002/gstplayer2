@@ -24,7 +24,7 @@ while IFS= read -r -d '' f; do
 	grep -q $'\r$' "$f" && err "$f" "CRLF line ends"
 done < <(git ls-files -z)
 
-# 2. file modes (binary files - the prebuilt players - are left alone)
+# 2. file modes (binary files are left alone)
 while read -r mode _ _ path; do
 	case "$path" in
 		*.sh) [ "$mode" = 100755 ] || err "$path" "shell script is not executable (git update-index --chmod=+x)" ;;
@@ -43,7 +43,7 @@ if [ -n "$range" ]; then
 				if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::error file=$f,line=$n::${msg# }"; else echo "ERROR $f:$n:$msg"; fi
 				rc=1 ;;
 		esac
-	done < <(git -c core.whitespace=trailing-space,space-before-tab,blank-at-eof diff --check "$range" -- . ':(exclude)uchardet' ':(exclude)iptvsubparser/src/expat-2.2.0' ':(exclude)patches')
+	done < <(git -c core.whitespace=trailing-space,space-before-tab,blank-at-eof diff --check "$range" -- .)
 fi
 
 [ "$rc" = 0 ] && echo "hygiene OK"

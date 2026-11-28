@@ -1,9 +1,9 @@
-<h1 align="center">IPTVPlayer bin components</h1>
-<p align="center">gstplayer2, gst-ifdsrc and the other helper programs of E2iPlayer: the GStreamer player that E2iPlayer and ServiceApp start on Enigma2 receivers</p>
+<h1 align="center">gstplayer2</h1>
+<p align="center">The GStreamer media player that E2iPlayer and ServiceApp start on Enigma2 receivers, with gst-ifdsrc for files that are still being downloaded</p>
 
 <p align="center">
-  <a href="https://github.com/oe-mirrors/iptvplayer-bin-components"><img alt="Repository size" src="https://img.shields.io/github/repo-size/oe-mirrors/iptvplayer-bin-components.svg"></a>
-  <a href="https://visitorbadge.io/status?path=https://github.com/oe-mirrors/iptvplayer-bin-components"><img alt="Views" src="https://api.visitorbadge.io/api/visitors?path=https://github.com/oe-mirrors/iptvplayer-bin-components&label=Views&countColor=blue&style=flat"></a>
+  <a href="https://github.com/oe-mirrors/gstplayer2"><img alt="Repository size" src="https://img.shields.io/github/repo-size/oe-mirrors/gstplayer2.svg"></a>
+  <a href="https://visitorbadge.io/status?path=https://github.com/oe-mirrors/gstplayer2"><img alt="Views" src="https://api.visitorbadge.io/api/visitors?path=https://github.com/oe-mirrors/gstplayer2&label=Views&countColor=blue&style=flat"></a>
 </p>
 
 <div align="center">
@@ -11,49 +11,49 @@
   <tr>
     <td><b>🏗️ Build</b></td>
     <td>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/actions/workflows/ci.yml"><img alt="Build and test" src="https://github.com/oe-mirrors/iptvplayer-bin-components/actions/workflows/ci.yml/badge.svg"></a>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/actions/workflows/static-analysis.yml"><img alt="Static analysis" src="https://github.com/oe-mirrors/iptvplayer-bin-components/actions/workflows/static-analysis.yml/badge.svg"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/actions/workflows/ci.yml"><img alt="Build and test" src="https://github.com/oe-mirrors/gstplayer2/actions/workflows/ci.yml/badge.svg"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/actions/workflows/static-analysis.yml"><img alt="Static analysis" src="https://github.com/oe-mirrors/gstplayer2/actions/workflows/static-analysis.yml/badge.svg"></a>
       <br>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/actions/workflows/ruff.yml"><img alt="Ruff" src="https://github.com/oe-mirrors/iptvplayer-bin-components/actions/workflows/ruff.yml/badge.svg"></a>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/actions/workflows/hygiene.yml"><img alt="Hygiene" src="https://github.com/oe-mirrors/iptvplayer-bin-components/actions/workflows/hygiene.yml/badge.svg"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/actions/workflows/ruff.yml"><img alt="Ruff" src="https://github.com/oe-mirrors/gstplayer2/actions/workflows/ruff.yml/badge.svg"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/actions/workflows/hygiene.yml"><img alt="Hygiene" src="https://github.com/oe-mirrors/gstplayer2/actions/workflows/hygiene.yml/badge.svg"></a>
     </td>
   </tr>
   <tr>
     <td><b>🔍 Code quality</b></td>
     <td>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_iptvplayer-bin-components"><img alt="Quality Gate" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_iptvplayer-bin-components&metric=alert_status"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_iptvplayer-bin-components"><img alt="Reliability" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_iptvplayer-bin-components&metric=reliability_rating"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_iptvplayer-bin-components"><img alt="Security" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_iptvplayer-bin-components&metric=security_rating"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_iptvplayer-bin-components"><img alt="Maintainability" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_iptvplayer-bin-components&metric=sqale_rating"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Quality Gate" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=alert_status"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Reliability" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=reliability_rating"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Security" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=security_rating"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Maintainability" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=sqale_rating"></a>
       <br>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_iptvplayer-bin-components"><img alt="Bugs" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_iptvplayer-bin-components&metric=bugs"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_iptvplayer-bin-components"><img alt="Vulnerabilities" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_iptvplayer-bin-components&metric=vulnerabilities"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_iptvplayer-bin-components"><img alt="Code smells" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_iptvplayer-bin-components&metric=code_smells"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_iptvplayer-bin-components"><img alt="Lines of code" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_iptvplayer-bin-components&metric=ncloc"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Bugs" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=bugs"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Vulnerabilities" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=vulnerabilities"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Code smells" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=code_smells"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Lines of code" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=ncloc"></a>
     </td>
   </tr>
   <tr>
     <td><b>📦 Releases</b></td>
     <td>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/tags"><img alt="Latest version" src="https://img.shields.io/github/v/tag/oe-mirrors/iptvplayer-bin-components?filter=v*&label=gstplayer2&color=darkviolet"></a>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/releases/latest"><img alt="Release date" src="https://img.shields.io/github/release-date/oe-mirrors/iptvplayer-bin-components?label=From&color=darkviolet"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/tags"><img alt="Latest version" src="https://img.shields.io/github/v/tag/oe-mirrors/gstplayer2?filter=v*&label=gstplayer2&color=darkviolet"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/releases/latest"><img alt="Release date" src="https://img.shields.io/github/release-date/oe-mirrors/gstplayer2?label=From&color=darkviolet"></a>
     </td>
   </tr>
   <tr>
     <td><b>📈 Activity</b></td>
     <td>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/commits"><img alt="Last commit" src="https://img.shields.io/github/last-commit/oe-mirrors/iptvplayer-bin-components"></a>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/commits"><img alt="Commits per year" src="https://img.shields.io/github/commit-activity/y/oe-mirrors/iptvplayer-bin-components.svg?label=commits%2Fyear"></a>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/graphs/contributors"><img alt="Contributors" src="https://img.shields.io/github/contributors/oe-mirrors/iptvplayer-bin-components?style=flat"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/commits"><img alt="Last commit" src="https://img.shields.io/github/last-commit/oe-mirrors/gstplayer2"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/commits"><img alt="Commits per year" src="https://img.shields.io/github/commit-activity/y/oe-mirrors/gstplayer2.svg?label=commits%2Fyear"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/graphs/contributors"><img alt="Contributors" src="https://img.shields.io/github/contributors/oe-mirrors/gstplayer2?style=flat"></a>
     </td>
   </tr>
   <tr>
     <td><b>🤝 Community</b></td>
     <td>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/oe-mirrors/iptvplayer-bin-components?style=flat"></a>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/forks"><img alt="Forks" src="https://img.shields.io/github/forks/oe-mirrors/iptvplayer-bin-components?style=flat"></a>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/issues"><img alt="Issues" src="https://img.shields.io/github/issues/oe-mirrors/iptvplayer-bin-components?color=blue&style=flat"></a>
-      <a href="https://github.com/oe-mirrors/iptvplayer-bin-components/pulls"><img alt="Pull requests welcome" src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/oe-mirrors/gstplayer2?style=flat"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/forks"><img alt="Forks" src="https://img.shields.io/github/forks/oe-mirrors/gstplayer2?style=flat"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/issues"><img alt="Issues" src="https://img.shields.io/github/issues/oe-mirrors/gstplayer2?color=blue&style=flat"></a>
+      <a href="https://github.com/oe-mirrors/gstplayer2/pulls"><img alt="Pull requests welcome" src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat"></a>
     </td>
   </tr>
   <tr>
@@ -62,7 +62,7 @@
       <a href="#-license"><img alt="License GPL-2.0" src="https://img.shields.io/badge/License-GPL--2.0-blue.svg"></a>
       <img alt="Platform Enigma2" src="https://img.shields.io/badge/Platform-Enigma2-orange.svg">
       <img alt="GStreamer 1.x" src="https://img.shields.io/badge/GStreamer-1.x-green.svg">
-      <img alt="Top language" src="https://img.shields.io/github/languages/top/oe-mirrors/iptvplayer-bin-components?style=flat">
+      <img alt="Top language" src="https://img.shields.io/github/languages/top/oe-mirrors/gstplayer2?style=flat">
     </td>
   </tr>
 </table>
@@ -88,10 +88,7 @@
 
 ## 📦 Overview
 
-This repository holds the native helper programs of [E2iPlayer](https://github.com/oe-mirrors/e2iplayer)
-(IPTVPlayer for Enigma2). The images build them from source; nobody installs them by hand.
-
-The main part is **gstplayer2**, a command line media player on top of GStreamer: the front end starts
+**gstplayer2** is a command line media player on top of GStreamer for Enigma2 receivers: the front end starts
 it with the URL, sends commands on stdin (play, pause, seek, change the track, ...) and reads JSON lines on
 stderr (position, length, tracks, errors). The picture and the sound go to the receiver's decoders through
 the GStreamer sinks of the image (`dvbvideosink` / `dvbaudiosink` of dvbmediasink, `dreamvideosink` on
@@ -107,24 +104,24 @@ Who starts gstplayer2:
 
 On OE-Alliance images (openATV, OpenViX, OpenBH, OpenSPA, ...) gstplayer2 comes as a dependency of ServiceApp
 and of E2iPlayer's dependency package (recipes `gstplayer2` and `gst-ifdsrc` of oe-alliance-core, built from
-this repository). OpenPLi-based images still ship the original gstplayer of 2017 (`/usr/bin/gstplayer`, a
-positional command line), which E2iPlayer supports as well.
+this repository). The images build it from source; nobody installs it by hand. OpenPLi-based images still ship
+the original gstplayer of 2017 (`/usr/bin/gstplayer`, a positional command line), which E2iPlayer supports as well.
+
+This repository continues gstplayer2 and gst-ifdsrc of
+[iptvplayer-bin-components](https://github.com/oe-mirrors/iptvplayer-bin-components) with their whole history
+(since 2015); the other, long unused helper programs and the bundled third-party code stayed there.
 
 ---
 
 ## 🧩 Components
 
-| Directory | What | Built by the images |
+| Directory | What | OE recipe |
 |---|---|---|
-| [`gstplayer/`](gstplayer) | **gstplayer2**: the player. `common/` is shared (main loop, commands, track lists), `gst-1.0/` is the GStreamer 1.x backend (playbin, own DASH pipeline). `gst-0.10/` is the old GStreamer 0.10 backend, no longer built | yes (`gstplayer2`) |
-| [`gst-ifdsrc/`](gst-ifdsrc) | **gst-ifdsrc**: GStreamer source element `ifd://<fd>` that reads a file which is still being downloaded (E2iPlayer's buffering download), waiting for new data instead of ending | yes (`gst-ifdsrc`) |
-| [`iptvsubparser/`](iptvsubparser) | subtitle parser module for Python (SRT, VTT, TTML, ...), now maintained in [e2iplayer-deps](https://github.com/oe-mirrors/e2iplayer-deps) | no (old sources) |
-| [`uchardet/`](uchardet) | character set detection (third-party), used by the subtitle tools | no (old sources) |
-| [`lsdir/`](lsdir), [`platformtester/`](platformtester) | small helpers of old E2iPlayer versions (directory listing, platform test) | no |
-| [`fluendo/`](fluendo) | a prebuilt MPEG demuxer for GStreamer 0.10 | no |
-| [`patches/`](patches) | the patches the images applied to the original gstplayer (getopt, custom sinks, subtitles, track updates, ...) - all of them are part of gstplayer2 | - |
+| [`gstplayer/common/`](gstplayer/common) | **gstplayer2**, shared part: main loop, commands, track lists | `gstplayer2` |
+| [`gstplayer/gst-1.0/`](gstplayer/gst-1.0) | **gstplayer2**, GStreamer 1.x backend: playbin, the own DASH pipeline, position, seeks | `gstplayer2` |
+| [`gst-ifdsrc/gst-ifdsrc/`](gst-ifdsrc/gst-ifdsrc) | **gst-ifdsrc**: GStreamer source element `ifd://<fd>` that reads a file which is still being downloaded (E2iPlayer's buffering download), waiting for new data instead of ending | `gst-ifdsrc` |
 
-The prebuilt binaries in the per-architecture folders are historical; the images build their own.
+The paths are the ones of iptvplayer-bin-components, so the recipes only need the new `SRC_URI`.
 
 ---
 
@@ -265,30 +262,27 @@ and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiv
 | 10021 | (2016-2026) the patches of the images: getopt command line, custom sinks, buffer options, plain text subtitles, track updates, EOS fix; later `-l` / `-t` for growing files and the first DASH pipeline |
 | 10018 - 10020 | the first versions (2015 / 2016): playbin player, video track info, crash fixes |
 
-The releases list every commit: [Releases](https://github.com/oe-mirrors/iptvplayer-bin-components/releases).
+The releases list every commit: [Releases](https://github.com/oe-mirrors/gstplayer2/releases).
 
 ---
 
 ## 🙏 Credits
 
-- [samsamsam](https://gitlab.com/iptvplayer-for-e2/iptvplayer-for-e2): E2iPlayer, gstplayer and gst-ifdsrc, the original author of this repository
+- [samsamsam](https://gitlab.com/iptvplayer-for-e2/iptvplayer-for-e2): E2iPlayer, gstplayer and gst-ifdsrc, the original author
 - [mx3L](https://github.com/mx3L): the gstplayer patches of the images (getopt, sinks, subtitles, track updates), ServiceApp
-- [oe-mirrors / openATV](https://github.com/oe-mirrors): maintenance of this repository and of the recipes
+- [oe-mirrors / openATV](https://github.com/oe-mirrors): maintenance of the repository and of the recipes
 - [WXbet](https://github.com/WXbet): the DASH pipeline, `/var/run/video.socket`, DASH audio through dvbaudiosink, subtitle sink fixes, DreamNextGen
 - [atvcaptain](https://github.com/atvcaptain): live datagram sources
 - [Masta2002](https://github.com/Masta2002): HTTP headers everywhere, track updates, the exteplayer3 v188 keys, CI
-- third-party code: [uchardet](https://www.freedesktop.org/wiki/Software/uchardet/), [expat](https://libexpat.github.io/),
-  the subtitle parsers of [VLC](https://www.videolan.org/) and [FFmpeg](https://ffmpeg.org/), gst-ifdsrc is based on
-  GStreamer's `fdsrc`
+- [GStreamer](https://gstreamer.freedesktop.org/): gst-ifdsrc is based on its `fdsrc` element
 
 ---
 
 ## 📜 License
 
-gstplayer2 and the programs of this repository: GNU General Public License version 2 or later, see [LICENSE](LICENSE).
+gstplayer2: GNU General Public License version 2 or later, see [LICENSE](LICENSE).
 
-Bundled code keeps its own license: gst-ifdsrc (based on GStreamer's fdsrc) GNU LGPL 2 or later, uchardet
-Mozilla Public License 1.1 (see [uchardet/COPYING](uchardet/COPYING)), expat MIT, the VLC and FFmpeg subtitle
-parsers GNU LGPL 2.1 or later.
+gst-ifdsrc (based on GStreamer's fdsrc): GNU Library General Public License version 2 or later, as written in
+its source files.
 
 See also [CONTRIBUTING](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md).

@@ -5,8 +5,6 @@ name: Static analysis
 #   - cppcheck    with the GLib / GTK library file of cppcheck (gtk.cfg)
 #   - clang-tidy  bugprone, cert, clang-analyzer, performance, with the real
 #                 GStreamer headers (the flags of the build in ci.yml)
-# The legacy GStreamer 0.10 backend and the bundled third-party code
-# (uchardet, expat, ...) are not analysed.
 #
 # Advisory: findings never fail the run, only a broken analyser does.
 # Results: the job summary (counts per check, then the findings) and an

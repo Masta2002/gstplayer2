@@ -1,6 +1,6 @@
 ### 🤝 Contributing
 
-The IPTVPlayer components (gstplayer2, gst-ifdsrc, ...) are made by users for users, and every
+gstplayer2 and gst-ifdsrc are made by users for users, and every
 contribution is welcome: there are no paid developers, only people who saw a problem and fixed it.
 
 Pull requests are very welcome for:
