@@ -800,22 +800,6 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
         backend_query_duration(NULL);
         backend_query_position(NULL);
 
-        if (0 == g_playback_info.isReady && g_start_sec > 0)
-        {
-            /* --start: prerolled at 0, go to the start position before
-             * PLAYING; its ASYNC_DONE goes on below. Not for live streams
-             * (no length). */
-            double length = 0.0;
-            double start = g_start_sec;
-            g_start_sec = 0.0;
-            if (0 == backend_query_duration(&length) && length > start)
-            {
-                if (0 == backend_seek_absolute(start))
-                {
-                    break;
-                }
-            }
-        }
         if (0 == g_playback_info.isReady)
         {
             g_playback_info.isReady = 1;
@@ -826,6 +810,19 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
             if (g_playback_info.isPaused && !g_buffering)
             {
                 gst_element_set_state(g_gst_playbin, GST_STATE_PLAYING);
+            }
+            if (g_start_sec > 0)
+            {
+                /* --start: the same seek as "gf", once the stream plays
+                 * (a flush seek of the paused preroll does not preroll
+                 * again on every sink). Not for live streams (no length). */
+                double length = 0.0;
+                double start = g_start_sec;
+                g_start_sec = 0.0;
+                if (0 == backend_query_duration(&length) && length > start)
+                {
+                    backend_seek_absolute(start);
+                }
             }
         }
         break;
@@ -1368,6 +1365,10 @@ static int dashSwitchAudio(int i)
         if (peer)
         {
             gst_pad_unlink(oldPad, peer);
+            /* wake up the old branch first: a dvb sink can sit in its
+             * render (device full) and the state change to NULL would wait
+             * for it forever */
+            gst_pad_send_event(peer, gst_event_new_flush_start());
             gst_object_unref(peer);
         }
         gst_object_unref(oldPad);
@@ -1910,9 +1911,10 @@ int backend_query_position(int64_t *mseconds)
             {
                 /* validate time from decoder */
                 gint64 diff = (decoder_time > playbin_time) ? decoder_time - playbin_time : playbin_time - decoder_time;
-                /* the DASH pipeline position runs ahead by the download, it
-                 * cannot judge the decoder time */
-                if (!isPlaybin() || GST_TIME_AS_SECONDS(diff) < 180)
+                /* also for the DASH pipeline, whose position runs ahead by
+                 * the download: it keeps out the value a dvb sink gives
+                 * before its first frame (95442641 ms) */
+                if (GST_TIME_AS_SECONDS(diff) < 180)
                 {
                     result = TRUE;
                     if(mseconds)
