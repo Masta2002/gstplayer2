@@ -75,6 +75,9 @@ typedef struct TrackDescription_s
     int                   width;
     int                   height;
     int                   progressive;
+    /* the keys exteplayer3 v188 adds to a track (a: c d t sr br cl bps,
+     * v: an ad hdr pr bd br dv cr tc, s: f t) as ",\"key\":value..." */
+    char *                Extra;
 
 } TrackDescription_t;
 
@@ -84,6 +87,12 @@ int  backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buf
 int  backend_stop();
 int  backend_seek(const double seconds);
 int  backend_seek_absolute(const double seconds);
+/* after != 0: land on the first keyframe at or after the position */
+int  backend_seek_absolute_snap(const double seconds, const int after);
+/* --start: position the stream before it starts playing (not live streams) */
+int  backend_set_start(const double seconds);
+/* c_l: the chapter list (TOC) again */
+void backend_send_chapters(void);
 int  backend_set_speed(const float speed);
 int  backend_reset();
 int  backend_pause();

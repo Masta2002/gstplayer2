@@ -26,6 +26,9 @@ MEDIA = os.path.abspath(sys.argv[2])
 IFDSRC_DIR = os.path.abspath(sys.argv[3]) if len(sys.argv) > 3 else None
 
 SINKS = ['-v', 'fakesink', '-a', 'fakesink']
+# sinks that keep the clock (fakesink plays as fast as it can): for commands
+# that must reach a still playing stream
+SYNC_SINKS = ['-v', 'fakevideosink', '-a', 'fakeaudiosink']
 HEADERS = {
     'Referer': 'http://referer.example/page',
     'Origin': 'http://origin.example',
@@ -76,6 +79,7 @@ class Run(object):
         self.lines = []
         self.json = []
         self.bad_json = []
+        self.stdin_closed_at = None
         full_env = dict(os.environ)
         full_env.update(env or {})
         start = time.time()
@@ -87,6 +91,11 @@ class Run(object):
             for delay, cmd in (commands or []):
                 time.sleep(delay)
                 if proc.poll() is not None:
+                    break
+                if cmd is None:
+                    # the front end goes away: stdin closed
+                    self.stdin_closed_at = time.time() - start
+                    proc.stdin.close()
                     break
                 proc.stdin.write(cmd.encode() + b'\n')
                 proc.stdin.flush()
@@ -101,6 +110,7 @@ class Run(object):
             self.timed_out = False
         reader.join(5)
         self.returncode = proc.returncode
+        self.secs = time.time() - start
 
     def _read(self, pipe):
         for raw in iter(pipe.readline, b''):
@@ -128,8 +138,10 @@ def check(name, cond, detail=''):
 
 def common_checks(tag, run, expect_eos=True):
     check('%s: no invalid JSON lines' % tag, not run.bad_json, repr(run.bad_json[:3]))
-    check('%s: version 10023' % tag, [e.get('version') for e in run.events('GSTPLAYER_EXTENDED')] == [10023],
-          repr(run.events('GSTPLAYER_EXTENDED')))
+    ext = run.events('GSTPLAYER_EXTENDED')
+    check('%s: version 10024' % tag, [e.get('version') for e in ext] == [10024], repr(ext))
+    check('%s: feature keys start, c_l, seekms' % tag,
+          bool(ext) and all(ext[0].get(k) == 1 for k in ('start', 'c_l', 'seekms')), repr(ext))
     glib = [line for line in run.lines if 'CRITICAL' in line or 'GLib-GObject-WARNING' in line]
     check('%s: no GLib CRITICAL lines' % tag, not glib, repr(glib[:2]))
     play = run.events('PLAYBACK_PLAY')
@@ -354,6 +366,74 @@ def test_dash_multi(tmp, base):
     check('dash-multi-i1: one a_s answer for -i', run.events('a_s') == [{'id': 1, 'sts': 0}], repr(run.events('a_s')))
 
 
+def test_dash_switch(tmp, base):
+    # "a1" while playing: the audio branch is rebuilt behind the second
+    # adaptation set, which dashdemux downloads from then on
+    print('DASH audio switch while playing (a1)')
+    url = '%s/dash-multi/manifest.mpd' % base
+    with REQUESTS_LOCK:
+        del REQUESTS[:]
+    run = Run([url] + SYNC_SINKS, timeout=60, commands=[(2, 'a1')])
+    common_checks('dash-switch', run)
+    with REQUESTS_LOCK:
+        segs = segments(REQUESTS, 'dash-multi/')
+    check('dash-switch: a_s sts 0', {'id': 1, 'sts': 0} in run.events('a_s'), repr(run.events('a_s')))
+    check('dash-switch: second language downloaded after the switch', '3' in segs, repr(sorted(segs)))
+    check('dash-switch: a_c follows', any(a.get('id') == 1 for a in run.events('a_c')), repr(run.events('a_c')))
+
+
+def test_two_audio_ts(tmp):
+    # MP2 + AC-3 in a TS: the first a_l must already hold both tracks
+    print('TS with two audio tracks (first a_l complete, extra keys)')
+    run = Run([os.path.join(MEDIA, 'two_audio.ts')] + SINKS, timeout=60)
+    common_checks('two-audio-ts', run)
+    lists = [tracks for tracks in run.events('a_l') if tracks]
+    check('two-audio-ts: first a_l has both tracks', bool(lists) and len(lists[0]) == 2, repr(lists))
+    if lists:
+        last = lists[-1]
+        check('two-audio-ts: descriptions MP2 / Dolby Digital',
+              sorted(t.get('d') for t in last) == ['Dolby Digital', 'MP2'], repr(last))
+        check('two-audio-ts: channels and sample rate', all(t.get('c', 0) > 0 and t.get('sr', 0) > 0 for t in last),
+              repr(last))
+
+
+def test_stdin_eof(tmp):
+    # the front end dies: closed stdin must end the player like "q"
+    print('stdin closed while playing')
+    run = Run([os.path.join(MEDIA, 'two_audio.ts')] + SYNC_SINKS, timeout=30,
+              commands=[(1, None)])
+    check('stdin-eof: ended', not run.timed_out, run.dump())
+    check('stdin-eof: within 5 s of the close', run.stdin_closed_at is not None and run.secs - run.stdin_closed_at < 5,
+          'closed at %r, ended at %.1f' % (run.stdin_closed_at, run.secs))
+    check('stdin-eof: PLAYBACK_STOP eof', any(s.get('eof') == 1 for s in run.events('PLAYBACK_STOP')),
+          repr(run.events('PLAYBACK_STOP')) + '\n' + run.dump())
+
+
+def test_chapters(tmp):
+    print('MKV chapters (c_l, cl)')
+    run = Run([os.path.join(MEDIA, 'chapters.mkv')] + SYNC_SINKS, timeout=60, commands=[(1, 'cl')])
+    common_checks('chapters', run)
+    lists = [c for c in run.events('c_l') if c]
+    check('chapters: c_l with two chapters', bool(lists) and len(lists[0]) == 2, repr(run.events('c_l')))
+    if lists:
+        c = lists[0]
+        check('chapters: titles and start times', [x.get('t') for x in c] == ['Intro', 'Main part']
+              and c[0].get('s') == 0 and 4900 <= c[1].get('s', 0) <= 5100, repr(c))
+
+
+def test_radio_title(tmp):
+    print('audio only with title / artist (m_t)')
+    run = Run([os.path.join(MEDIA, 'radio.mp3')] + SINKS, timeout=60)
+    common_checks('radio', run)
+    titles = run.events('m_t')
+    check('radio: m_t "Some Artist - Song Title"',
+          any(t.get('rt') == 'Some Artist - Song Title' and t.get('t') == 'Song Title' and t.get('a') == 'Some Artist'
+              for t in titles), repr(titles))
+    print('video with a title tag (no m_t)')
+    run = Run([os.path.join(MEDIA, 'chapters.mkv')] + SINKS, timeout=60)
+    check('video: no m_t', not run.events('m_t'), repr(run.events('m_t')))
+
+
 def test_mpd_in_query(tmp, base):
     print('HLS URL with ".mpd" in the query (must not use the DASH pipeline)')
     run = Run(['%s/hls/index.m3u8?src=file.mpd' % base] + SINKS, timeout=60)
@@ -373,6 +453,11 @@ def main():
     test_http(tmp, base, 'dash', 'dash/manifest.mpd', 'dash/', '.m4s')
     test_dash_variants(tmp, base)
     test_dash_multi(tmp, base)
+    test_dash_switch(tmp, base)
+    test_two_audio_ts(tmp)
+    test_stdin_eof(tmp)
+    test_chapters(tmp)
+    test_radio_title(tmp)
     test_mpd_in_query(tmp, base)
     test_tracks_local(tmp)
     test_tracks_dash(tmp, base)

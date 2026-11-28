@@ -60,6 +60,24 @@ static int g_fileFd = -1;
 static guint64 g_iptv_download_timeout = 0;
 static gboolean g_is_live = TRUE;
 
+/* buffering of a network stream (playbin queue2): paused below 100 %,
+ * playing again at 100 % - unless the user paused meanwhile */
+static gboolean g_buffering = FALSE;      /* below 100 % now */
+static gboolean g_buffer_paused = FALSE;  /* paused by the buffering, not by "p" */
+static gboolean g_user_paused = FALSE;    /* "p" without "c" yet */
+static gint g_buffer_reported = -1;       /* last PLAYBACK_BUFFERING percent */
+
+/* --start: seek there at the first preroll, before PLAYING (0: none) */
+static double g_start_sec = 0.0;
+
+/* c_l: the last chapter list (TOC), sent again on "cl" */
+static gchar *g_chapters_line = NULL;
+
+/* m_t: title / artist of an audio-only stream (radio: ICY StreamTitle) */
+static gchar *g_radio_title = NULL;
+static gchar *g_radio_artist = NULL;
+static gchar *g_radio_line = NULL;
+
 static struct
 {
     gint64 check_timestamp;
@@ -82,6 +100,10 @@ static struct
     gint        audioWanted;    /* -i, taken at the start: g_audio_idx follows the
                                  * linked set and changes while the pads show up */
     gboolean    videoLinked;
+    gboolean    noMorePads;     /* every adaptation set has its pad */
+    GstElement *aQueue;         /* the audio branch queue ! parsebin [! capsfilter] ! asink, */
+    GstElement *aParse;         /* taken down for another audio set */
+    GstElement *aFilter;
     gchar      *videoEncoding;
     gchar      *audioEncoding;
     gint        videoWidth;
@@ -96,6 +118,9 @@ static gboolean isPlaybin(void)
 {
     return (g_gst_playbin && g_object_class_find_property(G_OBJECT_GET_CLASS(g_gst_playbin), "n-audio")) ? TRUE : FALSE;
 }
+
+/* DASH pipeline: play another audio adaptation set (tracks.h "a<N>") */
+static int dashSwitchAudio(int i);
 
 /* Include common functions */
 #include "tracks.h"
@@ -428,12 +453,187 @@ static GstBusSyncReply gstBusSyncHandler(GstBus *bus, GstMessage *message, gpoin
     return GST_BUS_PASS;
 }
 
+/* one chapter entry of the TOC (and its sub-entries: an edition holds the
+ * chapters) into the c_l line, times in ms like exteplayer3 */
+static void ChaptersAdd(GString *out, GstTocEntry *entry, int *id)
+{
+    GList *sub = gst_toc_entry_get_sub_entries(entry);
+    if (GST_TOC_ENTRY_TYPE_CHAPTER == gst_toc_entry_get_entry_type(entry))
+    {
+        gint64 start = -1;
+        gint64 stop = -1;
+        gchar *title = NULL;
+        gchar *escaped = NULL;
+        GstTagList *tags = gst_toc_entry_get_tags(entry);
+        gst_toc_entry_get_start_stop_times(entry, &start, &stop);
+        if (tags)
+        {
+            gst_tag_list_get_string(tags, GST_TAG_TITLE, &title);
+        }
+        if (start >= 0)
+        {
+            escaped = json_escape(title ? title : "");
+            g_string_append_printf(out, "%s{\"id\":%d,\"s\":%lld,\"e\":%lld,\"t\":\"%s\"}", *id ? "," : "", *id,
+                                   (long long)(start / GST_MSECOND), (long long)(stop >= 0 ? stop / GST_MSECOND : -1), escaped);
+            ++*id;
+            g_free(escaped);
+        }
+        g_free(title);
+    }
+    for (; sub; sub = sub->next)
+    {
+        ChaptersAdd(out, (GstTocEntry *)sub->data, id);
+    }
+}
+
+static void ChaptersFromToc(GstToc *toc)
+{
+    GString *out = g_string_new("{\"c_l\":[");
+    GList *e = NULL;
+    int id = 0;
+    for (e = gst_toc_get_entries(toc); e; e = e->next)
+    {
+        ChaptersAdd(out, (GstTocEntry *)e->data, &id);
+    }
+    g_string_append(out, "]}");
+    if (g_strcmp0(out->str, g_chapters_line))
+    {
+        g_free(g_chapters_line);
+        g_chapters_line = g_string_free(out, FALSE);
+        fprintf(stderr, "%s\n", g_chapters_line);
+    }
+    else
+    {
+        g_string_free(out, TRUE);
+    }
+}
+
+void backend_send_chapters(void)
+{
+    fprintf(stderr, "%s\n", g_chapters_line ? g_chapters_line : "{\"c_l\":[]}");
+}
+
+/* m_t like exteplayer3: only for streams without video (a radio), once the
+ * tracks are known, and only when it changed. An ICY StreamTitle comes as
+ * one title "Artist - Title". */
+static void RadioTitleSend(void)
+{
+    const gchar *sep = NULL;
+    gchar *rt = NULL;
+    gchar *t = NULL;
+    gchar *a = NULL;
+    gchar *line = NULL;
+
+    if (!g_playback_info.isReady || g_video_num > 0 || (!g_radio_title && !g_radio_artist))
+    {
+        return;
+    }
+    if (g_radio_artist && g_radio_title)
+    {
+        rt = g_strdup_printf("%s - %s", g_radio_artist, g_radio_title);
+        t = g_strdup(g_radio_title);
+        a = g_strdup(g_radio_artist);
+    }
+    else if (g_radio_title && NULL != (sep = strstr(g_radio_title, " - ")))
+    {
+        rt = g_strdup(g_radio_title);
+        a = g_strndup(g_radio_title, sep - g_radio_title);
+        t = g_strdup(sep + 3);
+    }
+    else
+    {
+        rt = g_strdup(g_radio_title ? g_radio_title : g_radio_artist);
+        t = g_strdup(g_radio_title ? g_radio_title : "");
+        a = g_strdup(g_radio_artist ? g_radio_artist : "");
+    }
+    {
+        gchar *ert = json_escape(rt);
+        gchar *et = json_escape(t);
+        gchar *ea = json_escape(a);
+        line = g_strdup_printf("{\"m_t\":{\"rt\":\"%s\",\"t\":\"%s\",\"a\":\"%s\"}}", ert, et, ea);
+        g_free(ert);
+        g_free(et);
+        g_free(ea);
+    }
+    if (g_strcmp0(line, g_radio_line))
+    {
+        fprintf(stderr, "%s\n", line);
+        g_free(g_radio_line);
+        g_radio_line = line;
+    }
+    else
+    {
+        g_free(line);
+    }
+    g_free(rt);
+    g_free(t);
+    g_free(a);
+}
+
+static void RadioTagsTake(GstTagList *tags)
+{
+    gchar *title = NULL;
+    gchar *artist = NULL;
+    gboolean changed = FALSE;
+    if (gst_tag_list_get_string(tags, GST_TAG_TITLE, &title) && title && *title)
+    {
+        g_free(g_radio_title);
+        g_radio_title = title;
+        title = NULL;
+        changed = TRUE;
+    }
+    if (gst_tag_list_get_string(tags, GST_TAG_ARTIST, &artist) && artist && *artist)
+    {
+        g_free(g_radio_artist);
+        g_radio_artist = artist;
+        artist = NULL;
+        changed = TRUE;
+    }
+    g_free(title);
+    g_free(artist);
+    if (changed)
+    {
+        RadioTitleSend();
+    }
+}
+
+static void RadioReset(void)
+{
+    g_free(g_radio_title);
+    g_free(g_radio_artist);
+    g_free(g_radio_line);
+    g_free(g_chapters_line);
+    g_radio_title = NULL;
+    g_radio_artist = NULL;
+    g_radio_line = NULL;
+    g_chapters_line = NULL;
+}
+
 static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
 {
     switch (GST_MESSAGE_TYPE(msg))
     {
     case GST_MESSAGE_TAG:
     {
+        GstTagList *tags = NULL;
+        gst_message_parse_tag(msg, &tags);
+        if (tags)
+        {
+            RadioTagsTake(tags);
+            gst_tag_list_unref(tags);
+        }
+        break;
+    }
+    case GST_MESSAGE_TOC:
+    {
+        GstToc *toc = NULL;
+        gboolean updated = FALSE;
+        gst_message_parse_toc(msg, &toc, &updated);
+        if (toc)
+        {
+            ChaptersFromToc(toc);
+            gst_toc_unref(toc);
+        }
         break;
     }
     case GST_MESSAGE_STATE_CHANGED:
@@ -600,11 +800,30 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
         backend_query_duration(NULL);
         backend_query_position(NULL);
 
+        if (0 == g_playback_info.isReady && g_start_sec > 0)
+        {
+            /* --start: prerolled at 0, go to the start position before
+             * PLAYING; its ASYNC_DONE goes on below. Not for live streams
+             * (no length). */
+            double length = 0.0;
+            double start = g_start_sec;
+            g_start_sec = 0.0;
+            if (0 == backend_query_duration(&length) && length > start)
+            {
+                if (0 == backend_seek_absolute(start))
+                {
+                    break;
+                }
+            }
+        }
         if (0 == g_playback_info.isReady)
         {
             g_playback_info.isReady = 1;
             TracksStartRetries();
-            if (g_playback_info.isPaused)
+            /* a radio title that came before the tracks were known */
+            RadioTitleSend();
+            /* a network stream still filling its buffer starts at 100 % */
+            if (g_playback_info.isPaused && !g_buffering)
             {
                 gst_element_set_state(g_gst_playbin, GST_STATE_PLAYING);
             }
@@ -668,8 +887,46 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
     case GST_MESSAGE_BUFFERING:
     {
         gint percent = 0;
+        GstBufferingMode mode = GST_BUFFERING_STREAM;
         gst_message_parse_buffering (msg, &percent);
+        gst_message_parse_buffering_stats (msg, &mode, NULL, NULL, NULL);
         g_playback_info.BufferingPercent = percent;
+        /* report in steps of 10 % and at 100 % (new key, older readers skip it) */
+        if (percent / 10 != g_buffer_reported / 10 || (100 == percent && 100 != g_buffer_reported))
+        {
+            fprintf(stderr, "{\"PLAYBACK_BUFFERING\":{\"percent\":%d}}\n", percent);
+            g_buffer_reported = percent;
+        }
+        /* a live source cannot wait: it would only fall behind */
+        if (GST_BUFFERING_LIVE == mode || g_is_local_file || !isPlaybin())
+        {
+            break;
+        }
+        if (percent < 100 && !g_buffering)
+        {
+            g_buffering = TRUE;
+            if (g_playback_info.isReady && !g_user_paused)
+            {
+                GstState st = GST_STATE_NULL;
+                gst_element_get_state(g_gst_playbin, &st, NULL, 0);
+                if (GST_STATE_PLAYING == st)
+                {
+                    gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED);
+                    g_buffer_paused = TRUE;
+                }
+            }
+        }
+        else if (100 == percent && g_buffering)
+        {
+            g_buffering = FALSE;
+            if (g_playback_info.isReady && !g_user_paused &&
+                (g_buffer_paused || g_playback_info.isPaused))
+            {
+                /* also the start that waited for the buffer (ASYNC_DONE) */
+                gst_element_set_state(g_gst_playbin, GST_STATE_PLAYING);
+            }
+            g_buffer_paused = FALSE;
+        }
         break;
     }
     case GST_MESSAGE_CLOCK_LOST:
@@ -772,6 +1029,10 @@ static void dashReset(void)
     g_dash.audioPads = NULL;
     g_dash.audioLinked = -1;
     g_dash.videoLinked = FALSE;
+    g_dash.noMorePads = FALSE;
+    g_dash.aQueue = NULL;
+    g_dash.aParse = NULL;
+    g_dash.aFilter = NULL;
     g_dash.videoEncoding = NULL;
     g_dash.audioEncoding = NULL;
     g_dash.videoWidth = 0;
@@ -894,6 +1155,7 @@ static void dashParsedPadAdded(GstElement *parsebin, GstPad *pad, gpointer data)
     else
     {
         g_dash.asink = sink;
+        g_dash.aFilter = filter;
         g_free(g_dash.audioEncoding);
         g_dash.audioEncoding = g_strdup(media);
     }
@@ -950,6 +1212,13 @@ static void dashLinkBranch(GstPad *pad, gboolean isVideo)
                  "max-size-time", (guint64)(5 * GST_SECOND),
                  NULL);
     g_signal_connect(parse, "pad-added", G_CALLBACK(dashParsedPadAdded), GINT_TO_POINTER(isVideo));
+    if (!isVideo)
+    {
+        g_mutex_lock(&g_dash_lock);
+        g_dash.aQueue = queue;
+        g_dash.aParse = parse;
+        g_mutex_unlock(&g_dash_lock);
+    }
 
     gst_bin_add_many(GST_BIN(g_gst_playbin), queue, parse, NULL);
     gst_element_link(queue, parse);
@@ -1028,6 +1297,7 @@ static void dashDemuxNoMorePads(GstElement *demux, gpointer data)
 
     /* the requested audio index does not exist: play the first one */
     g_mutex_lock(&g_dash_lock);
+    g_dash.noMorePads = TRUE;
     if (g_dash.audioLinked < 0 && g_dash.audioPads && g_dash.audioPads->len > 0)
     {
         g_dash.audioLinked = 0;
@@ -1040,6 +1310,84 @@ static void dashDemuxNoMorePads(GstElement *demux, gpointer data)
         dashLinkBranch(pad, FALSE);
         gst_object_unref(pad);
     }
+    TracksMarkDirty();
+}
+
+/*
+ * Play audio adaptation set i instead of the linked one: the old branch
+ * (queue ! parsebin ! [capsfilter !] sink) goes, a new one is built behind
+ * the pad of set i - a codec change (AAC -> E-AC-3) gets a fitting branch -
+ * and a flush seek to the current position makes dashdemux download the
+ * newly linked stream from there. Main thread.
+ */
+static int dashSwitchAudio(int i)
+{
+    GstPad *newPad = NULL;
+    GstPad *oldPad = NULL;
+    GstElement *old[4] = { NULL, NULL, NULL, NULL };
+    int64_t posMs = 0;
+    gboolean havePos = FALSE;
+    int k;
+
+    /* before the old sink goes: without video it is the clock */
+    havePos = (0 == backend_query_position(&posMs)) ? TRUE : FALSE;
+
+    g_mutex_lock(&g_dash_lock);
+    if (!g_dash.audioPads || i < 0 || i >= (gint)g_dash.audioPads->len)
+    {
+        g_mutex_unlock(&g_dash_lock);
+        return -1;
+    }
+    if (i == g_dash.audioLinked)
+    {
+        g_mutex_unlock(&g_dash_lock);
+        return 0;
+    }
+    newPad = GST_PAD(gst_object_ref(g_ptr_array_index(g_dash.audioPads, i)));
+    if (g_dash.audioLinked >= 0)
+    {
+        oldPad = GST_PAD(gst_object_ref(g_ptr_array_index(g_dash.audioPads, g_dash.audioLinked)));
+    }
+    /* upstream first: the queue's thread stops before its peers go */
+    old[0] = g_dash.aQueue;
+    old[1] = g_dash.aParse;
+    old[2] = g_dash.aFilter;
+    old[3] = g_dash.asink;
+    g_dash.aQueue = NULL;
+    g_dash.aParse = NULL;
+    g_dash.aFilter = NULL;
+    g_dash.asink = NULL;
+    g_free(g_dash.audioEncoding);
+    g_dash.audioEncoding = NULL;
+    g_dash.audioLinked = i;
+    g_mutex_unlock(&g_dash_lock);
+
+    if (oldPad)
+    {
+        GstPad *peer = gst_pad_get_peer(oldPad);
+        if (peer)
+        {
+            gst_pad_unlink(oldPad, peer);
+            gst_object_unref(peer);
+        }
+        gst_object_unref(oldPad);
+    }
+    for (k = 0; k < 4; ++k)
+    {
+        if (old[k])
+        {
+            gst_element_set_state(old[k], GST_STATE_NULL);
+            gst_bin_remove(GST_BIN(g_gst_playbin), old[k]);
+        }
+    }
+
+    dashLinkBranch(newPad, FALSE);
+    gst_object_unref(newPad);
+
+    /* the new set was not linked, so dashdemux did not download it */
+    backend_seek_absolute(havePos ? posMs / 1000.0 : 0.0);
+    TracksMarkDirty();
+    return 0;
 }
 
 static GstElement* createDashPlaybackPipeline(const gchar* uri, const gchar *videosink, const gchar *audiosink)
@@ -1096,6 +1444,11 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
 {
     backend_stop();
     TracksReset();
+    RadioReset();
+    g_buffering = FALSE;
+    g_buffer_paused = FALSE;
+    g_user_paused = FALSE;
+    g_buffer_reported = -1;
     g_filename               = filename;
     g_download_buffer_path   = download_buffer_path;
     g_ring_buffer_max_size   = ring_buffer_max_size;
@@ -1349,6 +1702,8 @@ int backend_pause()
     if (sts == 0)
     {
         g_playback_info.isPaused = 1;
+        g_user_paused = TRUE;
+        g_buffer_paused = FALSE;
     }
     return sts;
 }
@@ -1363,6 +1718,13 @@ int backend_resume()
             backend_set_speed(1.0);
         }
 
+        if (g_buffering)
+        {
+            /* the buffer is not full yet: it plays on at 100 % */
+            g_user_paused = FALSE;
+            g_buffer_paused = TRUE;
+            return 0;
+        }
         if (GST_STATE_CHANGE_FAILURE == gst_element_set_state(g_gst_playbin, GST_STATE_PLAYING))
         {
             sts = -1;
@@ -1372,6 +1734,7 @@ int backend_resume()
     if (sts == 0)
     {
         g_playback_info.isPaused = 0;
+        g_user_paused = FALSE;
     }
     return sts;
 }
@@ -1400,18 +1763,40 @@ int backend_seek(const double seconds)
     return -1;
 }
 
-int backend_seek_absolute(const double seconds)
+int backend_seek_absolute_snap(const double seconds, const int after)
 {
     gint64 time_nanoseconds = (gint64)(seconds * GST_SECOND);
-    gboolean result = gst_element_seek( g_gst_playbin, 1.0,
-                                        GST_FORMAT_TIME,
-                                        g_seek_flags,
-                                        GST_SEEK_TYPE_SET, time_nanoseconds,
-                                        GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE );
+    GstSeekFlags flags = g_seek_flags;
+    gboolean result = FALSE;
 
+    if (after)
+    {
+        /* the keyframe at or after the position (exteplayer3 "ga") */
+        flags = (GstSeekFlags)(flags | GST_SEEK_FLAG_SNAP_AFTER);
+    }
+    if (time_nanoseconds < 0)
+    {
+        time_nanoseconds = 0;
+    }
+    result = gst_element_seek( g_gst_playbin, 1.0,
+                               GST_FORMAT_TIME,
+                               flags,
+                               GST_SEEK_TYPE_SET, time_nanoseconds,
+                               GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE );
 
     memset(&g_eos_fix, 0, sizeof(g_eos_fix));
     return ChangeSpeed(result, 1.0);
+}
+
+int backend_seek_absolute(const double seconds)
+{
+    return backend_seek_absolute_snap(seconds, 0);
+}
+
+int backend_set_start(const double seconds)
+{
+    g_start_sec = seconds > 0 ? seconds : 0.0;
+    return 0;
 }
 
 int backend_set_speed(const float speed)
@@ -1460,9 +1845,33 @@ int backend_query_position(int64_t *mseconds)
             test(playbin_time);
         }
         */
-        if ( g_dvbAudioSink || g_dvbVideoSink)
+        GstElement *timeSink = NULL;
+        if (g_dvbAudioSink || g_dvbVideoSink)
         {
-            g_signal_emit_by_name(g_dvbVideoSink?g_dvbVideoSink:g_dvbAudioSink, "get-decoder-time", &decoder_time);
+            timeSink = GST_ELEMENT(gst_object_ref(g_dvbVideoSink ? g_dvbVideoSink : g_dvbAudioSink));
+        }
+        else if (!isPlaybin())
+        {
+            /* DASH pipeline: its sinks come after the state change that finds
+             * the playbin ones, and they run unsynced - the pipeline position
+             * is how far the data got (the whole file from a fast server),
+             * only the decoder knows what is shown */
+            g_mutex_lock(&g_dash_lock);
+            if (g_dash.vsink || g_dash.asink)
+            {
+                timeSink = GST_ELEMENT(gst_object_ref(g_dash.vsink ? g_dash.vsink : g_dash.asink));
+            }
+            g_mutex_unlock(&g_dash_lock);
+            if (timeSink && !g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(timeSink)))
+            {
+                gst_object_unref(timeSink);
+                timeSink = NULL;
+            }
+        }
+        if (timeSink)
+        {
+            g_signal_emit_by_name(timeSink, "get-decoder-time", &decoder_time);
+            gst_object_unref(timeSink);
             /* EOS fix start */
             gint64 timestamp = getTimestamp();
             if(0 == g_eos_fix.check_timestamp) g_eos_fix.check_timestamp = timestamp;
@@ -1473,6 +1882,10 @@ int backend_query_position(int64_t *mseconds)
             {
                 if(10000 < (timestamp-g_eos_fix.check_timestamp) )
                 {
+                    /* say why playback ends: the stream did not end, the
+                     * position stood still for 10 s while playing */
+                    fprintf(stderr, "{\"PLAYBACK_STOP\":{\"sts\":0, \"eos_fix\":1, \"ms\":%lld}}\n",
+                            (long long)GST_TIME_AS_MSECONDS(GST_CLOCK_TIME_IS_VALID(decoder_time) ? decoder_time : playbin_time));
                     backend_stop();
                 }
             }
@@ -1497,7 +1910,9 @@ int backend_query_position(int64_t *mseconds)
             {
                 /* validate time from decoder */
                 gint64 diff = (decoder_time > playbin_time) ? decoder_time - playbin_time : playbin_time - decoder_time;
-                if( GST_TIME_AS_SECONDS(diff) < 180)
+                /* the DASH pipeline position runs ahead by the download, it
+                 * cannot judge the decoder time */
+                if (!isPlaybin() || GST_TIME_AS_SECONDS(diff) < 180)
                 {
                     result = TRUE;
                     if(mseconds)

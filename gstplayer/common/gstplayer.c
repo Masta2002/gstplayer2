@@ -220,9 +220,12 @@ int main(int argc,char* argv[])
 #if GST_VERSION_MAJOR < 1
     int ver = 20;
 #else
-    int ver = 10023;
+    int ver = 10024;
 #endif
-    fprintf(stderr, "{\"GSTPLAYER_EXTENDED\":{\"version\":%d,\"gst_ver_major\":%d}}\n", ver, GST_VERSION_MAJOR);
+    /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
+     * chapter list (and the command cl), seekms = gf/gc with a fraction and
+     * ga<seconds> (keyframe at or after) */
+    fprintf(stderr, "{\"GSTPLAYER_EXTENDED\":{\"version\":%d,\"gst_ver_major\":%d,\"start\":1,\"c_l\":1,\"seekms\":1}}\n", ver, GST_VERSION_MAJOR);
 
     int c;
     opterr = 0;
@@ -230,14 +233,31 @@ int main(int argc,char* argv[])
     int usedArgs = 2;
     if(usedArgs > argc)
     {
-    	printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] [-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] [-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)]\n");
+    	printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] [-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] [-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds]\n");
         exit(1);
     }
     filename = g_strdup(argv[1]);
 
-    while ((c = getopt (argc-1, argv+1, "i:r:s:d:p:t:l:v:a:eH:M:")) != -1)
+    static const struct option longOptions[] = {
+        {"start", required_argument, NULL, 'S'},
+        {NULL, 0, NULL, 0}
+    };
+    double startSeconds = 0.0;
+    while ((c = getopt_long (argc-1, argv+1, "i:r:s:d:p:t:l:v:a:eH:M:", longOptions, NULL)) != -1)
         switch (c)
         {
+        case 'S':
+        {
+            char *end = NULL;
+            startSeconds = strtod(optarg, &end);
+            if (end == optarg || *end || startSeconds < 0)
+            {
+                /* the same answer as exteplayer3 */
+                printf("Invalid --start value '%s'\n", optarg);
+                exit(1);
+            }
+            break;
+        }
         case 'i':
             audioTrackIdx = atoi(optarg);
             break;
@@ -279,7 +299,7 @@ int main(int argc,char* argv[])
             break;
         case '?':
         default:
-            printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] [-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] [-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)]\n");
+            printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] [-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] [-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds]\n");
             exit(1);
         }
 
@@ -290,6 +310,8 @@ int main(int argc,char* argv[])
     if (downloadTimeout != -1)
         backend_set_download_timeout(downloadTimeout);
     backend_set_dash_max_video(dashMaxWidth, dashMaxHeight);
+    if (startSeconds > 0)
+        backend_set_start(startSeconds);
     /* -i, before the start: the DASH pipeline takes the audio set when it is
      * created, playbin switches once the track list is known */
     if (audioTrackIdx >= 0)
@@ -316,6 +338,14 @@ int main(int argc,char* argv[])
             /* We made fgets non blocking, so it will return immediately when there is nothing to read */
             if( NULL == fgets(argvBuff, sizeof(argvBuff)-1 , stdin) )
             {
+                if (feof(stdin))
+                {
+                    /* the front end is gone (stdin closed): stop like on "q";
+                     * select() would report stdin readable forever */
+                    commandRetVal = backend_stop();
+                    fprintf(stderr, "{\"PLAYBACK_STOP\":{\"sts\":%d, \"eof\":1}}\n", commandRetVal);
+                    break;
+                }
                 /* Wait for input command or for gst message - max 1s */
                 WaitForCommand();
                 continue;
@@ -343,6 +373,12 @@ int main(int argc,char* argv[])
             }
             case 'c':
             {
+                if ('l' == argvBuff[1])
+                {
+                    /* cl: the chapter list again */
+                    backend_send_chapters();
+                    break;
+                }
                 commandRetVal = backend_resume();
                 fprintf(stderr, "{\"PLAYBACK_CONTINUE\":{\"sts\":%d}}\n", commandRetVal);
                 break;
@@ -370,13 +406,16 @@ int main(int argc,char* argv[])
             }
             case 'g':
             {
-                int gotoPos    = 0;
+                double gotoPos = 0.0;
                 double length  = 0.0;
                 int lengthInt  = 0;
                 double seconds = 0.0;
                 unsigned char force = ('f' == argvBuff[1]) ? 1 : 0; // f - force, c - check
+                /* a - like c, the keyframe at or after the position ("seekms") */
+                unsigned char after = ('a' == argvBuff[1]) ? 1 : 0;
 
-                sscanf(argvBuff+2, "%d", &gotoPos);
+                /* seconds with a fraction (gf123.456), "seekms" */
+                sscanf(argvBuff+2, "%lf", &gotoPos);
                 if(0 <= gotoPos || force)
                 {
                     commandRetVal = backend_query_duration(&length);
@@ -391,7 +430,7 @@ int main(int argc,char* argv[])
                             seconds = lengthInt - 10;
                         }
 
-                        commandRetVal = backend_seek_absolute(seconds);
+                        commandRetVal = backend_seek_absolute_snap(seconds, after);
                         fprintf(stderr, "{\"PLAYBACK_SEEK_ABS\":{\"sec\":%f, \"sts\":%d}}\n", seconds, commandRetVal);
                     }
                 }
@@ -430,10 +469,12 @@ int main(int argc,char* argv[])
                         }
                         else if(!force && ergSec >= lengthInt)
                         {
-                            seconds = lengthInt - 5; //(lengthInt - CurrentSec) - 5;
-                            if(0 < seconds)
+                            /* 5 s before the end, but never backwards: already
+                             * there, it stays where it is */
+                            seconds = lengthInt - 5;
+                            if(seconds < CurrentSec)
                             {
-                                seconds = CurrentSec; //0; // no jump we are at the end
+                                seconds = CurrentSec;
                             }
                         }
                         else

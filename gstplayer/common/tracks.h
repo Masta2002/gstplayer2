@@ -32,6 +32,7 @@ static void TracksFree(TrackDescription_t **tracks, int *num)
     {
         g_free((*tracks)[i].Name);
         g_free((*tracks)[i].Encoding);
+        g_free((*tracks)[i].Extra);
     }
     g_free(*tracks);
     *tracks = NULL;
@@ -59,6 +60,15 @@ static gint g_tracks_dirty = 0;
  * (growing ifd:// files, streams without an early ASYNC_DONE) */
 static gint64 g_tracks_retry_at = 0;
 static gint64 g_tracks_retry_step = 0;
+
+/* audio streams the player knows of, with or without caps yet, and since
+ * when the list misses some: the first a_l waits (up to 2 s) until every
+ * stream can be described, so the caller does not get a list with a hole
+ * (TS with MP2 + AC-3: the AC-3 parser is often first) */
+static int g_audio_total = 0;
+static gint64 g_audio_partial_since = 0;
+static int g_subtitle_total = 0;
+static gint64 g_subtitle_partial_since = 0;
 
 /* what the video sink reported (eventSizeChanged, ...): caps read again later
  * must not undo it */
@@ -160,6 +170,190 @@ static guint TracksFrameRate(const GstStructure *str)
     return 0;
 }
 
+/* --- the track details exteplayer3 v188 reports, from caps and tags --- */
+
+static gchar *TagString(GstTagList *tags, const gchar *tag)
+{
+    gchar *v = NULL;
+    if (tags && gst_tag_list_get_string(tags, tag, &v))
+    {
+        return v;
+    }
+    return NULL;
+}
+
+/* only the nominal bitrate: the parsers post the running one every few
+ * frames, every track line would be sent again each time */
+static guint TagBitrate(GstTagList *tags)
+{
+    guint br = 0;
+    if (tags)
+    {
+        gst_tag_list_get_uint(tags, GST_TAG_NOMINAL_BITRATE, &br);
+    }
+    return br;
+}
+
+/* the names exteplayer3 gives (Codec2AudioDescription) */
+static const gchar *AudioDescription(const GstStructure *s)
+{
+    const gchar *name = s ? gst_structure_get_name(s) : "";
+    const gchar *profile = s ? gst_structure_get_string(s, "profile") : NULL;
+    gint v = 0;
+    if (!strcmp(name, "audio/x-ac3")) return "Dolby Digital";
+    if (!strcmp(name, "audio/x-eac3")) return "Dolby Digital +";
+    if (!strcmp(name, "audio/x-true-hd")) return "Dolby TrueHD";
+    if (!strcmp(name, "audio/x-ac4")) return "AC-4";
+    if (!strcmp(name, "audio/x-dts")) return "DTS";
+    if (!strcmp(name, "audio/x-opus")) return "Opus";
+    if (!strcmp(name, "audio/x-vorbis")) return "Vorbis";
+    if (!strcmp(name, "audio/x-flac")) return "FLAC";
+    if (!strcmp(name, "audio/x-alac")) return "ALAC";
+    if (!strcmp(name, "audio/x-lpcm") || !strcmp(name, "audio/x-private1-lpcm") || !strcmp(name, "audio/x-private-ts-lpcm")) return "LPCM";
+    if (!strcmp(name, "audio/x-raw")) return "PCM";
+    if (!strcmp(name, "audio/x-alaw")) return "A-law";
+    if (!strcmp(name, "audio/x-mulaw")) return "mu-law";
+    if (!strcmp(name, "audio/AMR")) return "AMR";
+    if (!strcmp(name, "audio/AMR-WB")) return "AMR-WB";
+    if (!strcmp(name, "audio/x-wma"))
+    {
+        gst_structure_get_int(s, "wmaversion", &v);
+        return (3 == v) ? "WMA Pro" : (4 == v) ? "WMA Lossless" : "WMA";
+    }
+    if (!strcmp(name, "audio/mpeg"))
+    {
+        gst_structure_get_int(s, "mpegversion", &v);
+        if (1 == v)
+        {
+            gint layer = 0;
+            gst_structure_get_int(s, "layer", &layer);
+            return (1 == layer) ? "MPEG Layer I" : (2 == layer) ? "MP2" : "MP3";
+        }
+        if (profile && !strcmp(profile, "lc")) return "AAC-LC";
+        if (profile && !strcmp(profile, "he-aac-v2")) return "HE-AAC v2";
+        if (profile && (!strcmp(profile, "he-aac") || !strcmp(profile, "he-aac-v1"))) return "HE-AAC";
+        return "AAC";
+    }
+    return "";
+}
+
+static const gchar *ChannelLayout(gint channels)
+{
+    switch (channels)
+    {
+    case 1: return "mono";
+    case 2: return "stereo";
+    case 3: return "2.1";
+    case 6: return "5.1";
+    case 8: return "7.1";
+    default: return "";
+    }
+}
+
+/* ",\"c\":..,\"d\":..,\"t\":..,\"sr\":..,\"br\":..,\"cl\":..,\"bps\":.." */
+static gchar *AudioExtra(const GstStructure *s, GstTagList *tags)
+{
+    gint channels = 0;
+    gint rate = 0;
+    gint bps = 0;
+    const gchar *format = s ? gst_structure_get_string(s, "format") : NULL;
+    gchar *title = TagString(tags, GST_TAG_TITLE);
+    gchar *et = json_escape(title ? title : "");
+    gchar *ed = json_escape(AudioDescription(s));
+    gchar *out = NULL;
+    if (s)
+    {
+        gst_structure_get_int(s, "channels", &channels);
+        gst_structure_get_int(s, "rate", &rate);
+        if (!gst_structure_get_int(s, "depth", &bps))
+        {
+            gst_structure_get_int(s, "width", &bps);
+        }
+        if (format && (format[0] == 'S' || format[0] == 'U' || format[0] == 'F'))
+        {
+            /* S16LE, S24_32BE, F32LE, ... */
+            bps = atoi(format + 1);
+        }
+    }
+    out = g_strdup_printf(",\"c\":%d,\"d\":\"%s\",\"t\":\"%s\",\"sr\":%d,\"br\":%u,\"cl\":\"%s\",\"bps\":%d",
+                          channels, ed, et, rate, TagBitrate(tags), ChannelLayout(channels), bps);
+    g_free(title);
+    g_free(et);
+    g_free(ed);
+    return out;
+}
+
+/* colorimetry "range:matrix:transfer:primaries" (numbers) or a name:
+ * transfer 14 SMPTE 2084 (PQ), 15 ARIB STD-B67 (HLG), 11/13 BT.2020;
+ * primaries 9 BT.2020, 1 BT.709 */
+static void Colorimetry(const gchar *c, int *hdr, const gchar **primaries, const gchar **transfer)
+{
+    int range = 0, matrix = 0, tf = 0, prim = 0;
+    *hdr = 0;
+    *primaries = "";
+    *transfer = "";
+    if (!c)
+    {
+        return;
+    }
+    if (!strcmp(c, "bt2100-pq")) { *hdr = 1; *primaries = "bt2020"; *transfer = "smpte2084"; return; }
+    if (!strcmp(c, "bt2100-hlg")) { *hdr = 2; *primaries = "bt2020"; *transfer = "arib-std-b67"; return; }
+    if (!strcmp(c, "bt2020") || !strcmp(c, "bt2020-10")) { *hdr = 3; *primaries = "bt2020"; *transfer = "bt2020-10"; return; }
+    if (!strcmp(c, "bt709")) { *primaries = "bt709"; *transfer = "bt709"; return; }
+    if (!strcmp(c, "bt601")) { *primaries = "smpte170m"; *transfer = "smpte170m"; return; }
+    if (4 == sscanf(c, "%d:%d:%d:%d", &range, &matrix, &tf, &prim))
+    {
+        if (14 == tf) { *hdr = 1; *transfer = "smpte2084"; }
+        else if (15 == tf) { *hdr = 2; *transfer = "arib-std-b67"; }
+        else if (11 == tf || 13 == tf) { *hdr = 3; *transfer = (11 == tf) ? "bt2020-12" : "bt2020-10"; }
+        else if (5 == tf) { *transfer = "bt709"; }
+        *primaries = (9 == prim) ? "bt2020" : (1 == prim) ? "bt709" : "";
+    }
+}
+
+/* ",\"an\":..,\"ad\":..,\"hdr\":..,\"pr\":..,\"bd\":..,\"br\":..,\"dv\":..,\"cr\":..,\"tc\":.." */
+static gchar *VideoExtra(const GstStructure *s, GstTagList *tags)
+{
+    gint parN = 0, parD = 0;
+    int hdr = 0;
+    int bd = 0;
+    const gchar *primaries = "";
+    const gchar *transfer = "";
+    const gchar *profile = s ? gst_structure_get_string(s, "profile") : NULL;
+    const gchar *level = s ? gst_structure_get_string(s, "level") : NULL;
+    gchar *pr = NULL;
+    gchar *epr = NULL;
+    gchar *out = NULL;
+    if (s)
+    {
+        gst_structure_get_fraction(s, "pixel-aspect-ratio", &parN, &parD);
+        Colorimetry(gst_structure_get_string(s, "colorimetry"), &hdr, &primaries, &transfer);
+        if (!gst_structure_get_int(s, "bit-depth-luma", &bd) && profile)
+        {
+            /* main-10, high-10, main-12, ... */
+            bd = strstr(profile, "12") ? 12 : strstr(profile, "10") ? 10 : 8;
+        }
+    }
+    pr = (profile && level) ? g_strdup_printf("%s@%s", profile, level) : g_strdup(profile ? profile : "");
+    epr = json_escape(pr);
+    out = g_strdup_printf(",\"an\":%d,\"ad\":%d,\"hdr\":%d,\"pr\":\"%s\",\"bd\":%d,\"br\":%u,\"dv\":0,\"cr\":\"%s\",\"tc\":\"%s\"",
+                          parN, parD, hdr, epr, bd, TagBitrate(tags), primaries, transfer);
+    g_free(pr);
+    g_free(epr);
+    return out;
+}
+
+/* ",\"f\":0,\"t\":..": GStreamer has no forced flag of its own */
+static gchar *SubtitleExtra(GstTagList *tags)
+{
+    gchar *title = TagString(tags, GST_TAG_TITLE);
+    gchar *et = json_escape(title ? title : "");
+    gchar *out = g_strdup_printf(",\"f\":0,\"t\":\"%s\"", et);
+    g_free(title);
+    g_free(et);
+    return out;
+}
+
 static void TracksStreamsChangedCallback(GstElement *playbin, gpointer data)
 {
     TracksMarkDirty();
@@ -191,6 +385,10 @@ static void TracksReset(void)
     g_atomic_int_set(&g_tracks_dirty, 0);
     g_tracks_retry_at = 0;
     g_tracks_retry_step = 0;
+    g_audio_total = 0;
+    g_audio_partial_since = 0;
+    g_subtitle_total = 0;
+    g_subtitle_partial_since = 0;
     g_video_sink_inf.width = 0;
     g_video_sink_inf.height = 0;
     g_video_sink_inf.frame_rate = 0;
@@ -276,15 +474,19 @@ static int SelectSubtitleTrack(unsigned int i)
 
 static int SelectAudioStream(int i)
 {
-    int current_audio;
-    g_object_set (G_OBJECT (g_gst_playbin), "current-audio", i, NULL);
-    g_object_get (G_OBJECT (g_gst_playbin), "current-audio", &current_audio, NULL);
-    g_audio_idx = current_audio;
-    if ( current_audio == i )
+    int n_audio = 0;
+    g_object_get (G_OBJECT (g_gst_playbin), "n-audio", &n_audio, NULL);
+    if (i < 0 || i >= n_audio)
     {
-        return 0;
+        return -1;
     }
-    return -1;
+    /* playbin takes the switch over in its streaming thread: reading
+     * "current-audio" right back still gives the old stream. The a_c line
+     * follows once the new one plays. */
+    g_object_set (G_OBJECT (g_gst_playbin), "current-audio", i, NULL);
+    g_audio_idx = i;
+    TracksMarkDirty();
+    return 0;
 }
 
 static int SelectAudioTrack(unsigned int i)
@@ -292,15 +494,16 @@ static int SelectAudioTrack(unsigned int i)
     int ret = -1;
     if (!isPlaybin())
     {
-        /* DASH pipeline: the audio set is chosen when the demuxer exposes
-         * its pads (-i); switching while playing is not supported yet */
+        /* DASH pipeline: before the demuxer exposed its pads the set is
+         * taken at the start (-i), later the audio branch is rebuilt */
         if (g_audio_num == 0)
         {
             g_audio_idx = i;
             return 0;
         }
+        ret = dashSwitchAudio((int)i);
         g_audio_idx = g_dash.audioLinked;
-        return ((int)i == g_dash.audioLinked) ? 0 : -1;
+        return ret;
     }
     if (g_audio_num > 0)
     {
@@ -383,6 +586,8 @@ static void FillAudioTracks()
         }
         g_mutex_unlock(&g_dash_lock);
         g_audio_num = n_audio;
+        /* until no-more-pads more adaptation sets may come */
+        g_audio_total = g_dash.noMorePads ? n_audio : n_audio + 1;
         return;
     }
 
@@ -409,17 +614,14 @@ static void FillAudioTracks()
 #endif
         TracksWatchCaps(pad);
         gst_object_unref(pad);
-        if (!caps)
-        {
-            continue;
-        }
-        GstStructure* str = gst_caps_get_structure(caps, 0);
-        const gchar *g_type = gst_structure_get_name(str);
 
         TrackDescription_t *track = &g_audio_tracks[j];
         track->Id = i;
         SetStr(&(track->Name), "und");
-        SetStr(&(track->Encoding), (char *)g_type);
+        if (caps)
+        {
+            SetStr(&(track->Encoding), gst_structure_get_name(gst_caps_get_structure(caps, 0)));
+        }
 
         g_codec = NULL;
         g_lang = NULL;
@@ -440,12 +642,47 @@ static void FillAudioTracks()
                 SetStr(&(track->Name), (char *)g_lang);
                 g_free(g_lang);
             }
+        }
+        track->Extra = AudioExtra(caps ? gst_caps_get_structure(caps, 0) : NULL,
+                                  (tags && GST_IS_TAG_LIST(tags)) ? tags : NULL);
+        if (tags && GST_IS_TAG_LIST(tags))
+        {
             gst_tag_list_free(tags);
         }
-        gst_caps_unref(caps);
+        if (caps)
+        {
+            gst_caps_unref(caps);
+        }
+        if (!track->Encoding)
+        {
+            /* neither caps nor a codec tag yet (a TS stream before its parser
+             * saw data): leave it out for now, the caps watch brings it */
+            g_free(track->Extra);
+            track->Extra = NULL;
+            g_free(track->Name);
+            track->Name = NULL;
+            continue;
+        }
         ++j;
     }
     g_audio_num = j;
+    g_audio_total = n_audio;
+}
+
+/* a track list is complete, or we waited long enough for the rest */
+static gboolean TrackListReady(const int num, const int total, gint64 *since)
+{
+    gint64 now = g_get_monotonic_time() / 1000;
+    if (num >= total)
+    {
+        *since = 0;
+        return TRUE;
+    }
+    if (0 == *since)
+    {
+        *since = now;
+    }
+    return (now - *since >= 2000) ? TRUE : FALSE;
 }
 
 static void FillVideoTracks()
@@ -513,6 +750,15 @@ static void FillVideoTracks()
                         gst_structure_get_int(str, "height", &track->height);
                         track->frame_rate = TracksFrameRate(str);
                         track->progressive = -1;
+                        {
+                            GstTagList *vtags = NULL;
+                            g_signal_emit_by_name(g_gst_playbin, "get-video-tags", i, &vtags);
+                            track->Extra = VideoExtra(str, (vtags && GST_IS_TAG_LIST(vtags)) ? vtags : NULL);
+                            if (vtags)
+                            {
+                                gst_tag_list_unref(vtags);
+                            }
+                        }
                         ++j;
                     }
                     gst_caps_unref(caps);
@@ -581,19 +827,17 @@ static void FillSubtitlesTracks()
         GstCaps* caps = gst_pad_get_current_caps(pad);
         TracksWatchCaps(pad);
         gst_object_unref(pad);
-        if (!caps)
-        {
-            continue;
-        }
-        GstStructure* str = gst_caps_get_structure(caps, 0);
-        const gchar *g_type = gst_structure_get_name(str);
 
         TrackDescription_t *track = &g_subtitle_tracks[j];
         track->Id = i;
         SetStr(&(track->Name), "und");
-        SetStr(&(track->Encoding), (char *)g_type);
+        if (caps)
+        {
+            SetStr(&(track->Encoding), gst_structure_get_name(gst_caps_get_structure(caps, 0)));
+        }
 
         g_signal_emit_by_name (g_gst_playbin, "get-text-tags", i, &tags);
+        track->Extra = SubtitleExtra((tags && GST_IS_TAG_LIST(tags)) ? tags : NULL);
         if (tags && GST_IS_TAG_LIST(tags))
         {
             if (gst_tag_list_get_string(tags, GST_TAG_SUBTITLE_CODEC, &g_codec))
@@ -608,10 +852,23 @@ static void FillSubtitlesTracks()
             }
             gst_tag_list_free(tags);
         }
-        gst_caps_unref(caps);
+        if (caps)
+        {
+            gst_caps_unref(caps);
+        }
+        if (!track->Encoding)
+        {
+            /* nothing known yet: comes with the caps (see the audio list) */
+            g_free(track->Name);
+            track->Name = NULL;
+            g_free(track->Extra);
+            track->Extra = NULL;
+            continue;
+        }
         ++j;
     }
     g_subtitle_num = j;
+    g_subtitle_total = n_subtitles;
 }
 
 static gchar* TracksListLine(const char type, const TrackDescription_t *pTracks, const int num)
@@ -623,7 +880,8 @@ static gchar* TracksListLine(const char type, const TrackDescription_t *pTracks,
     {
         gchar *e = json_escape(pTracks[i].Encoding);
         gchar *n = json_escape(pTracks[i].Name);
-        g_string_append_printf(out, "%s{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"}", (0 < i) ? ", " : "", pTracks[i].Id, e, n);
+        g_string_append_printf(out, "%s{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"%s}", (0 < i) ? ", " : "", pTracks[i].Id, e, n,
+                               pTracks[i].Extra ? pTracks[i].Extra : "");
         g_free(e);
         g_free(n);
     }
@@ -682,7 +940,16 @@ static void TracksRefresh(void)
     wanted = (0 == g_audio_num) ? g_audio_idx : -1;
     FillAudioTracks();
     /* an empty list is no news (pads without caps for a moment, after EOS) */
-    if (g_audio_num > 0)
+    if (g_audio_num > 0 && !TrackListReady(g_audio_num, g_audio_total, &g_audio_partial_since))
+    {
+        /* look again soon: not every stream says that it got its caps */
+        if (0 == g_tracks_retry_at)
+        {
+            g_tracks_retry_step = 250;
+            g_tracks_retry_at = g_get_monotonic_time() / 1000 + g_tracks_retry_step;
+        }
+    }
+    else if (g_audio_num > 0)
     {
         TrackLineSend(TRACK_LINE_A_L, TracksListLine('a', g_audio_tracks, g_audio_num), FALSE);
         GetCurrentTrack("current-audio", &g_audio_idx);
@@ -695,7 +962,15 @@ static void TracksRefresh(void)
 
     wanted = (0 == g_subtitle_num) ? g_subtitle_idx : -1;
     FillSubtitlesTracks();
-    if (g_subtitle_num > 0)
+    if (g_subtitle_num > 0 && !TrackListReady(g_subtitle_num, g_subtitle_total, &g_subtitle_partial_since))
+    {
+        if (0 == g_tracks_retry_at)
+        {
+            g_tracks_retry_step = 250;
+            g_tracks_retry_at = g_get_monotonic_time() / 1000 + g_tracks_retry_step;
+        }
+    }
+    else if (g_subtitle_num > 0)
     {
         TrackLineSend(TRACK_LINE_S_L, TracksListLine('s', g_subtitle_tracks, g_subtitle_num), FALSE);
         GetCurrentTrack("current-text", &g_subtitle_idx);
@@ -823,12 +1098,14 @@ static TrackDescription_t* ReportCurrentTrack(const char type, gboolean force)
         gchar *line = NULL;
         if ('a' == type || 's' == type)
         {
-            line = g_strdup_printf("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"}}", type, 'c', track->Id , e, n);
+            line = g_strdup_printf("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"%s}}", type, 'c', track->Id , e, n,
+                                   track->Extra ? track->Extra : "");
         }
         else // video
         {
             // information about only current video track will be stored
-            line = g_strdup_printf("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\",\"w\":%d,\"h\":%d,\"f\":%u,\"p\":%d}}", type, 'c', track->Id , e, n, track->width, track->height, track->frame_rate, track->progressive);
+            line = g_strdup_printf("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\",\"w\":%d,\"h\":%d,\"f\":%u,\"p\":%d%s}}", type, 'c', track->Id , e, n, track->width, track->height, track->frame_rate, track->progressive,
+                                   track->Extra ? track->Extra : "");
         }
         TrackLineSend(slot, line, force);
         g_free(e);
