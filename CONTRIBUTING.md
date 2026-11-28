@@ -30,7 +30,7 @@ Your contribution is very welcome! Follow these steps:
 
 - Unix line ends (LF) and file modes: `.gitattributes`, the Hygiene and Normalize workflows take care of it
 - English in the code: comments, log messages, identifiers
-- C: keep the existing style; gstplayer2 is built by the OE recipe with one `gcc` call over `gstplayer/gst-1.0/*.c gstplayer/common/*.c` - the CI uses the same call with `-Wall` and fails on any warning
+- C: keep the existing style; gstplayer2 is built by the OE recipe with one `gcc` call over `gstplayer2/*.c` - the CI uses the same call with `-Wall` and fails on any warning
 - Python (the CI test script): Python 3, `ruff` clean (configuration in `pyproject.toml`)
 - The protocol stays compatible: E2iPlayer, ServiceApp (and the plugins that play through it, e.g. EStalker) read the JSON lines of gstplayer2. New keys and new messages are fine (old readers skip them), changed or removed ones are not. A new command line option needs a feature key in `GSTPLAYER_EXTENDED`, because the front ends only pass options the player reports: an unknown option stops it
 - Keys that exteplayer3 has already get the same name and format in gstplayer2 (`c_l`, `m_t`, `seekms`, the track details ...)
@@ -43,7 +43,7 @@ Your contribution is very welcome! Follow these steps:
 
 ### 🔢 Versions
 
-- The version of gstplayer2 is the `version` of its `GSTPLAYER_EXTENDED` line (`ver` in `gstplayer/common/gstplayer.c`, 10000 + n for GStreamer 1.x)
+- The version of gstplayer2 is the `version` of its `GSTPLAYER_EXTENDED` line (`ver` in `gstplayer2/gstplayer.c`, 10000 + n for GStreamer 1.x)
 - Raise it with every change of the protocol (a new key, option or command); the "Create Tag and Release on Version Change" workflow then tags `v<version>` on `master` and writes the release with the commits since the previous tag
 
 ---

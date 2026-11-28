@@ -1,7 +1,7 @@
 name: Static analysis
 
-# Two static analysers over the C sources of gstplayer2 (gstplayer/common,
-# gstplayer/gst-1.0) and gst-ifdsrc (the components the OE recipes build):
+# Two static analysers over the C sources of gstplayer2 (gstplayer2/) and
+# gst-ifdsrc (the components the OE recipes build):
 #   - cppcheck    with the GLib / GTK library file of cppcheck (gtk.cfg)
 #   - clang-tidy  bugprone, cert, clang-analyzer, performance, with the real
 #                 GStreamer headers (the flags of the build in ci.yml)
@@ -15,15 +15,13 @@ name: Static analysis
 on:
   push:
     paths:
-      - 'gstplayer/common/**'
-      - 'gstplayer/gst-1.0/**'
-      - 'gst-ifdsrc/gst-ifdsrc/src/**'
+      - 'gstplayer2/**'
+      - 'gst-ifdsrc/src/**'
       - '.github/workflows/static-analysis.yml'
   pull_request:
     paths:
-      - 'gstplayer/common/**'
-      - 'gstplayer/gst-1.0/**'
-      - 'gst-ifdsrc/gst-ifdsrc/src/**'
+      - 'gstplayer2/**'
+      - 'gst-ifdsrc/src/**'
       - '.github/workflows/static-analysis.yml'
   workflow_dispatch:
 
@@ -79,12 +77,12 @@ jobs:
         mkdir -p "$out"
         cppcheck --enable=warning,performance,portability,style --inconclusive \
           --std=c11 --language=c --platform=unix64 --library=gtk \
-          --inline-suppr -DGST_VERSION_MAJOR=1 -Igstplayer/common \
+          --inline-suppr -DGST_VERSION_MAJOR=1 -Igstplayer2 \
           --suppress=missingIncludeSystem --suppress=missingInclude \
           --suppress=nullPointerOutOfMemory \
           -j"$(nproc)" \
           --template='{file}:{line}:{column}: {severity}: {id}: {message}' \
-          gstplayer/common/*.c gstplayer/gst-1.0/*.c gst-ifdsrc/gst-ifdsrc/src/*.c \
+          gstplayer2/*.c gst-ifdsrc/src/*.c \
           2> "$out/cppcheck.txt" > "$out/cppcheck.log"
         sort -u -o "$out/cppcheck.txt" "$out/cppcheck.txt"
         {
@@ -138,15 +136,15 @@ jobs:
       run: |
         # PACKAGE / VERSION / HAVE_*: what configure.ac of gst-ifdsrc defines
         # (single quotes: shlex below keeps the C string quotes)
-        FLAGS="-std=gnu11 -Wall -Igstplayer/common -DPACKAGE='\"iptvplayer-ifdsrc-package\"' -DVERSION='\"1.1.1\"'"
+        FLAGS="-std=gnu11 -Wall -Igstplayer2 -DPACKAGE='\"iptvplayer-ifdsrc-package\"' -DVERSION='\"1.1.1\"'"
         FLAGS="$FLAGS -DHAVE_UNISTD_H=1 -DHAVE_SYS_SOCKET_H=1"
         FLAGS="$FLAGS $(pkg-config --cflags gstreamer-1.0 gstreamer-pbutils-1.0 gstreamer-base-1.0)"
         FLAGS="$FLAGS" python3 - <<'EOF'
         import glob, json, os, shlex
         flags = shlex.split(os.environ["FLAGS"])
         root = os.getcwd()
-        files = sorted(glob.glob("gstplayer/common/*.c") + glob.glob("gstplayer/gst-1.0/*.c")
-                       + glob.glob("gst-ifdsrc/gst-ifdsrc/src/*.c"))
+        files = sorted(glob.glob("gstplayer2/*.c")
+                       + glob.glob("gst-ifdsrc/src/*.c"))
         db = [{"directory": root, "file": f, "arguments": ["clang", *flags, "-c", f]} for f in files]
         json.dump(db, open("compile_commands.json", "w"), indent=1)
         print(len(db), "files")
@@ -158,8 +156,8 @@ jobs:
         mkdir -p "$out"
         checks=$(echo "$CLANG_TIDY_CHECKS" | tr -d ' \n')
         run-clang-tidy -quiet -p . -checks="$checks" \
-          -header-filter='.*/(gstplayer/common|gst-ifdsrc/gst-ifdsrc/src)/[^/]*\.h$' \
-          -j "$(nproc)" 'gstplayer/|gst-ifdsrc/' > "$out/clang-tidy.log" 2>&1 || true
+          -header-filter='.*/(gstplayer2|gst-ifdsrc/src)/[^/]*\.h$' \
+          -j "$(nproc)" 'gstplayer2/|gst-ifdsrc/' > "$out/clang-tidy.log" 2>&1 || true
         # a file that does not compile is an analyser failure, not a finding
         if grep -E 'error: .*\[clang-diagnostic-error\]' "$out/clang-tidy.log" > "$out/compile-errors.txt"; then
           echo "::error title=clang-tidy::sources do not compile for clang-tidy"

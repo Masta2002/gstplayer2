@@ -26,27 +26,27 @@ jobs:
       # same compiler call as meta-oe/recipes-multimedia/gstplayer2/gstplayer2_0.2.bb,
       # plus warnings; errors on the classes that break on other ABIs
       - name: build gstplayer2 (recipe command)
-        working-directory: gstplayer/gst-1.0
+        working-directory: gstplayer2
         run: |
           gcc -Wall -Werror=implicit-function-declaration -Werror=return-type -Werror=int-conversion \
             -Werror=incompatible-pointer-types -Werror=format -Werror=switch -Werror=unused-variable \
-            *.c ../common/*.c -I../common/ \
+            *.c -I. \
             $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-pbutils-1.0) -o gstplayer2 2>&1 | tee build.log
           # no warnings at all, so new ones show up
           ! grep -q "warning:" build.log
           ./gstplayer2 2>&1 | head -3 || true
 
       - name: build gstplayer2 with ASan/UBSan
-        working-directory: gstplayer/gst-1.0
+        working-directory: gstplayer2
         run: |
           gcc -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined \
-            *.c ../common/*.c -I../common/ \
+            *.c -I. \
             $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-pbutils-1.0) -o gstplayer2-asan 2>&1 | tee build-asan.log
           # -O1 enables the warn_unused_result checks the plain build does not do
           ! grep -q "warning:" build-asan.log
 
       - name: build gst-ifdsrc (autotools, like the gst-ifdsrc recipe)
-        working-directory: gst-ifdsrc/gst-ifdsrc
+        working-directory: gst-ifdsrc
         run: |
           autoreconf --force --install
           ./configure
@@ -55,7 +55,7 @@ jobs:
       - name: gst-ifdsrc loads and provides ifd://
         run: |
           set -x
-          so=gst-ifdsrc/gst-ifdsrc/src/.libs/libgstifdsrc.so
+          so=gst-ifdsrc/src/.libs/libgstifdsrc.so
           nm -D --defined-only "$so" | grep gst_plugin_
           nm -D --defined-only "$so" | grep -q gst_plugin_ifdsrc_get_desc
           export GST_REGISTRY=$RUNNER_TEMP/reg.bin
@@ -102,7 +102,7 @@ jobs:
           ls -R $m
 
       - name: tests (gstplayer2)
-        run: python3 .github/ci/test_gstplayer2.py gstplayer/gst-1.0/gstplayer2 $RUNNER_TEMP/media gst-ifdsrc/gst-ifdsrc/src/.libs
+        run: python3 .github/ci/test_gstplayer2.py gstplayer2/gstplayer2 $RUNNER_TEMP/media gst-ifdsrc/src/.libs
 
       - name: tests (gstplayer2 under ASan/UBSan)
         # also when the plain run failed, a sanitizer report says more
@@ -110,4 +110,4 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: python3 .github/ci/test_gstplayer2.py gstplayer/gst-1.0/gstplayer2-asan $RUNNER_TEMP/media gst-ifdsrc/gst-ifdsrc/src/.libs
+        run: python3 .github/ci/test_gstplayer2.py gstplayer2/gstplayer2-asan $RUNNER_TEMP/media gst-ifdsrc/src/.libs

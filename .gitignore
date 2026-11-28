@@ -1,12 +1,12 @@
 # local builds of gstplayer2 (the CI builds them in place)
-gstplayer/gst-1.0/gstplayer2
-gstplayer/gst-1.0/gstplayer2-asan
-gstplayer/gst-1.0/build*.log
+gstplayer2/gstplayer2
+gstplayer2/gstplayer2-asan
+gstplayer2/build*.log
 *.o
 
 # gst-ifdsrc autotools build
-gst-ifdsrc/gst-ifdsrc/src/.libs/
-gst-ifdsrc/gst-ifdsrc/src/.deps/
+gst-ifdsrc/src/.libs/
+gst-ifdsrc/src/.deps/
 *.lo
 *.la
 

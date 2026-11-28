@@ -117,11 +117,18 @@ This repository continues gstplayer2 and gst-ifdsrc of
 
 | Directory | What | OE recipe |
 |---|---|---|
-| [`gstplayer/common/`](gstplayer/common) | **gstplayer2**, shared part: main loop, commands, track lists | `gstplayer2` |
-| [`gstplayer/gst-1.0/`](gstplayer/gst-1.0) | **gstplayer2**, GStreamer 1.x backend: playbin, the own DASH pipeline, position, seeks | `gstplayer2` |
-| [`gst-ifdsrc/gst-ifdsrc/`](gst-ifdsrc/gst-ifdsrc) | **gst-ifdsrc**: GStreamer source element `ifd://<fd>` that reads a file which is still being downloaded (E2iPlayer's buffering download), waiting for new data instead of ending | `gst-ifdsrc` |
+| [`gstplayer2/`](gstplayer2) | **gstplayer2**: `gstplayer.c` main loop and commands, `tracks.h` track lists, `gst-backend.c` the GStreamer 1.x part (playbin, the own DASH pipeline, position, seeks) | `gstplayer2` |
+| [`gst-ifdsrc/`](gst-ifdsrc) | **gst-ifdsrc**: GStreamer source element `ifd://<fd>` that reads a file which is still being downloaded (E2iPlayer's buffering download), waiting for new data instead of ending | `gst-ifdsrc` |
 
-The paths are the ones of iptvplayer-bin-components, so the recipes only need the new `SRC_URI`.
+In iptvplayer-bin-components the sources were in `gstplayer/common/` + `gstplayer/gst-1.0/` and
+`gst-ifdsrc/gst-ifdsrc/` (next to the GStreamer 0.10 backend); the recipes need the new `SRC_URI` and paths:
+
+```
+gstplayer2:  SRC_URI = "git://github.com/oe-mirrors/gstplayer2.git;protocol=https;branch=master"
+             do_compile: cd ${S}/gstplayer2 && ${CC} *.c -I. `pkg-config --cflags --libs gstreamer-1.0 gstreamer-pbutils-1.0` -o gstplayer2 ${LDFLAGS}
+             do_install: install -m 0755 ${S}/gstplayer2/gstplayer2 ${D}${bindir}/gstplayer2
+gst-ifdsrc:  SRC_URI as above, S = "${UNPACKDIR}/${BP}/gst-ifdsrc"
+```
 
 ---
 
@@ -223,14 +230,14 @@ change; the video track also goes to `/var/run/video.socket`.
 The OE recipe builds gstplayer2 with one compiler call:
 
 ```sh
-cd gstplayer/gst-1.0
-$CC *.c ../common/*.c -I../common/ $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-pbutils-1.0) -o gstplayer2
+cd gstplayer2
+$CC *.c -I. $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-pbutils-1.0) -o gstplayer2
 ```
 
 gst-ifdsrc is an autotools project:
 
 ```sh
-cd gst-ifdsrc/gst-ifdsrc
+cd gst-ifdsrc
 autoreconf --force --install && ./configure && make
 ```
 

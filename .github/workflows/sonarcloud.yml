@@ -90,9 +90,9 @@ jobs:
       run: |
         cat > "$RUNNER_TEMP/build.sh" <<'EOF'
         set -e
-        (cd gstplayer/gst-1.0 && gcc -Wall *.c ../common/*.c -I../common/ \
+        (cd gstplayer2 && gcc -Wall *.c -I. \
           $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-pbutils-1.0) -o gstplayer2)
-        (cd gst-ifdsrc/gst-ifdsrc && autoreconf --force --install && ./configure && make -j"$(nproc)")
+        (cd gst-ifdsrc && autoreconf --force --install && ./configure && make -j"$(nproc)")
         EOF
         build-wrapper-linux-x86-64 --out-dir "$BUILD_WRAPPER_OUT_DIR" bash "$RUNNER_TEMP/build.sh"
 

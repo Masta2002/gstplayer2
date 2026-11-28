@@ -2,7 +2,7 @@ name: Create Tag and Release on Version Change
 
 # As in E2iPlayer and ServiceApp: when the gstplayer2 version (the "version"
 # of its GSTPLAYER_EXTENDED line, "int ver = <n>;" of the GStreamer 1.x
-# branch in gstplayer/common/gstplayer.c) changes on master, the tag
+# branch in gstplayer2/gstplayer.c) changes on master, the tag
 # v<version> and a GitHub release with the commits since the previous tag are
 # created. Nothing happens when the tag exists already.
 # By hand: Actions tab -> "Create Tag and Release on Version Change".
@@ -10,7 +10,7 @@ name: Create Tag and Release on Version Change
 on:
   push:
     paths:
-      - gstplayer/common/gstplayer.c
+      - gstplayer2/gstplayer.c
     branches:
       - master
   workflow_dispatch:
@@ -35,9 +35,9 @@ jobs:
         id: get_version
         run: |
           # the 1.x value: the line after "#else" of the GST_VERSION_MAJOR block
-          VERSION=$(sed -n '/^#if GST_VERSION_MAJOR < 1/,/^#endif/{/^#else/{n;s/^ *int ver = \([0-9]*\);.*/\1/p}}' gstplayer/common/gstplayer.c)
+          VERSION=$(sed -n '/^#if GST_VERSION_MAJOR < 1/,/^#endif/{/^#else/{n;s/^ *int ver = \([0-9]*\);.*/\1/p}}' gstplayer2/gstplayer.c)
           if [ -z "$VERSION" ]; then
-            echo "::error file=gstplayer/common/gstplayer.c::no version (int ver = <n>; after #else of the GST_VERSION_MAJOR block)"
+            echo "::error file=gstplayer2/gstplayer.c::no version (int ver = <n>; after #else of the GST_VERSION_MAJOR block)"
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
