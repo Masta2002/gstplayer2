@@ -1,5 +1,18 @@
-gst-ifdsrc/tmp
-platformtester/out
-iptvsubparser/out
-iptvsubparser/test
-iptvsubparser/tmp
+# local builds of gstplayer2 (the CI builds them in place)
+gstplayer2/gstplayer2
+gstplayer2/gstplayer2-asan
+gstplayer2/build*.log
+*.o
+
+# gst-ifdsrc autotools build
+gst-ifdsrc/src/.libs/
+gst-ifdsrc/src/.deps/
+*.lo
+*.la
+
+# Python
+__pycache__/
+*.pyc
+.ruff_cache/
+
+.DS_Store

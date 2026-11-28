@@ -1,8 +1,8 @@
 dnl required version of autoconf
 AC_PREREQ([2.53])
 
-dnl TODO: fill in your package name and package version here
-AC_INIT([iptvplayer-ifdsrc-package],[1.1.1])
+dnl gst-ifdsrc: the ifd:// source element of gstplayer2 (see ../README.md)
+AC_INIT([gst-ifdsrc],[1.1.1])
 
 dnl required versions of gstreamer and plugins-base
 GST_REQUIRED=1.4.5
@@ -11,8 +11,9 @@ GSTPB_REQUIRED=1.4.5
 AC_CONFIG_SRCDIR([src/gstifdsrc.c])
 AC_CONFIG_HEADERS([config.h])
 
-dnl required version of automake
-AM_INIT_AUTOMAKE([1.10])
+dnl required version of automake; foreign: no GNU files (NEWS, README, AUTHORS,
+dnl ChangeLog) needed, the repository's README.md describes it
+AM_INIT_AUTOMAKE([1.10 foreign])
 
 dnl enable mainainer mode by default
 AM_MAINTAINER_MODE([enable])

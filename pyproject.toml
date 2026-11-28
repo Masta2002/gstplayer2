@@ -1,0 +1,10 @@
+[tool.ruff]
+# the CI test script (.github/ci), Python 3 of the GitHub runner
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+# same gate as E2iPlayer and ServiceApp: pycodestyle errors/warnings + pyflakes
+select = ["E", "F", "W"]
+# E501 long lines (test detail strings)
+ignore = ["E501"]

@@ -23,30 +23,29 @@ jobs:
             gstreamer1.0-libav ffmpeg binutils
           gst-inspect-1.0 --version
 
-      # same compiler call as meta-oe/recipes-multimedia/gstplayer2/gstplayer2_0.2.bb,
+      # the Makefile the recipe uses (recipes/gstplayer2_git.bb: oe_runmake),
       # plus warnings; errors on the classes that break on other ABIs
-      - name: build gstplayer2 (recipe command)
-        working-directory: gstplayer/gst-1.0
+      - name: build gstplayer2 (make, as the recipe)
+        working-directory: gstplayer2
         run: |
-          gcc -Wall -Werror=implicit-function-declaration -Werror=return-type -Werror=int-conversion \
-            -Werror=incompatible-pointer-types -Werror=format -Werror=switch -Werror=unused-variable \
-            *.c ../common/*.c -I../common/ \
-            $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-pbutils-1.0) -o gstplayer2 2>&1 | tee build.log
+          make WARNFLAGS="-Wall -Werror=implicit-function-declaration -Werror=return-type -Werror=int-conversion \
+            -Werror=incompatible-pointer-types -Werror=format -Werror=switch -Werror=unused-variable" 2>&1 | tee build.log
           # no warnings at all, so new ones show up
           ! grep -q "warning:" build.log
           ./gstplayer2 2>&1 | head -3 || true
+          make install DESTDIR="$RUNNER_TEMP/inst"
+          test -x "$RUNNER_TEMP/inst/usr/bin/gstplayer2"
 
       - name: build gstplayer2 with ASan/UBSan
-        working-directory: gstplayer/gst-1.0
+        working-directory: gstplayer2
         run: |
-          gcc -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined \
-            *.c ../common/*.c -I../common/ \
-            $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-pbutils-1.0) -o gstplayer2-asan 2>&1 | tee build-asan.log
+          make PROG=gstplayer2-asan CFLAGS="-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined" \
+            LDFLAGS="-fsanitize=address,undefined" 2>&1 | tee build-asan.log
           # -O1 enables the warn_unused_result checks the plain build does not do
           ! grep -q "warning:" build-asan.log
 
       - name: build gst-ifdsrc (autotools, like the gst-ifdsrc recipe)
-        working-directory: gst-ifdsrc/gst-ifdsrc
+        working-directory: gst-ifdsrc
         run: |
           autoreconf --force --install
           ./configure
@@ -55,7 +54,7 @@ jobs:
       - name: gst-ifdsrc loads and provides ifd://
         run: |
           set -x
-          so=gst-ifdsrc/gst-ifdsrc/src/.libs/libgstifdsrc.so
+          so=gst-ifdsrc/src/.libs/libgstifdsrc.so
           nm -D --defined-only "$so" | grep gst_plugin_
           nm -D --defined-only "$so" | grep -q gst_plugin_ifdsrc_get_desc
           export GST_REGISTRY=$RUNNER_TEMP/reg.bin
@@ -91,10 +90,18 @@ jobs:
              -c:v libx264 -g 50 -pix_fmt yuv420p -s:v:0 1280x720 -b:v:0 1500k -s:v:1 1920x1080 -b:v:1 3000k \
              -c:a aac -metadata:s:a:0 language=deu -metadata:s:a:1 language=eng \
              -adaptation_sets "id=0,streams=v id=1,streams=2 id=2,streams=3" $D $m/dash-multi/manifest.mpd
+          # a TS with MP2 + AC-3 (the AC-3 parser is often first: the first a_l must hold both)
+          ffmpeg -v error -y $V $A $A2 -map 0:v -map 1:a -map 2:a -c:v libx264 -g 50 -pix_fmt yuv420p \
+            -c:a:0 mp2 -c:a:1 ac3 -metadata:s:a:0 language=deu -metadata:s:a:1 language=eng -f mpegts $m/two_audio.ts
+          # an MKV with two chapters (c_l) and an MP3 with title / artist (m_t)
+          printf ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=5000\ntitle=Intro\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=5000\nEND=12000\ntitle=Main part\n' > $m/chapters.txt
+          ffmpeg -v error -y $V $A -i $m/chapters.txt -map 0:v -map 1:a -map_chapters 2 -c:v libx264 -g 50 \
+            -pix_fmt yuv420p -c:a aac $m/chapters.mkv
+          ffmpeg -v error -y $A -c:a libmp3lame -metadata title="Song Title" -metadata artist="Some Artist" $m/radio.mp3
           ls -R $m
 
       - name: tests (gstplayer2)
-        run: python3 .github/ci/test_gstplayer2.py gstplayer/gst-1.0/gstplayer2 $RUNNER_TEMP/media gst-ifdsrc/gst-ifdsrc/src/.libs
+        run: python3 .github/ci/test_gstplayer2.py gstplayer2/gstplayer2 $RUNNER_TEMP/media gst-ifdsrc/src/.libs
 
       - name: tests (gstplayer2 under ASan/UBSan)
         # also when the plain run failed, a sanitizer report says more
@@ -102,4 +109,4 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: python3 .github/ci/test_gstplayer2.py gstplayer/gst-1.0/gstplayer2-asan $RUNNER_TEMP/media gst-ifdsrc/gst-ifdsrc/src/.libs
+        run: python3 .github/ci/test_gstplayer2.py gstplayer2/gstplayer2-asan $RUNNER_TEMP/media gst-ifdsrc/src/.libs
