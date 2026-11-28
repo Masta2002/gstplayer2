@@ -8,9 +8,10 @@ LIC_FILES_CHKSUM = "file://COPYING;md5=9ec28527f3d544b51ceb0e1907d0bf3f"
 
 DEPENDS = "gstreamer1.0 gstreamer1.0-plugins-base"
 
-inherit autotools pkgconfig gitpkgv
+inherit autotools pkgconfig gittag
 
 SRCREV = "${AUTOREV}"
+# own version (configure.ac); the v<n> tags of the repository are gstplayer2 versions
 PV = "1.1.1+git"
 PKGV = "1.1.1+git${GITPKGV}"
 

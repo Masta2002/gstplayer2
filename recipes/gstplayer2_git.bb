@@ -11,33 +11,15 @@ DEPENDS = "gstreamer1.0 gstreamer1.0-plugins-base"
 # ifd:// (files still being downloaded) and the subtitle sink of -e
 RRECOMMENDS:${PN} = "gst-ifdsrc gstreamer1.0-plugin-subsink"
 
-inherit gitpkgv pkgconfig
+inherit gittag pkgconfig
 
 SRCREV = "${AUTOREV}"
 
-# The version of the package is the version of the player: the "version" of
-# its GSTPLAYER_EXTENDED line ("int ver = <n>;" after "#else" of the
-# GST_VERSION_MAJOR block in gstplayer2/gstplayer.c), read when the package is
-# made (as GITPKGV, the source is there then), with the same rule as the
-# release workflow, so a new version needs no change here. While the recipe is
-# parsed the source is not there yet: 0.
-def gstplayer2_version(d):
-    import os
-    import re
-    try:
-        with open(os.path.join(d.getVar('S'), 'gstplayer2', 'gstplayer.c'), encoding='utf-8', errors='replace') as f:
-            src = f.read()
-    except OSError:
-        return '0'
-    m = re.search(r'^#else\s*\n\s*int ver = (\d+);', src, re.M)
-    return m.group(1) if m else '0'
-
-GSTPLAYER2_VERSION = "${@gstplayer2_version(d)}"
-# not part of the task signatures (it differs between parsing and packaging)
-GSTPLAYER2_VERSION[vardepvalue] = ""
-
-PV = "git${SRCPV}"
-PKGV = "${GSTPLAYER2_VERSION}+git${GITPKGV}"
+# The package version comes from the last tag: the release workflow tags every
+# new gstplayer2 version (the "version" of GSTPLAYER_EXTENDED) as v<version>,
+# gittag drops the "v" -> e.g. 10024-git52+aec317d
+PV = "git"
+PKGV = "${GITPKGVTAG}"
 
 SRC_URI = "git://github.com/oe-mirrors/gstplayer2.git;protocol=https;branch=master"
 

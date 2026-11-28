@@ -167,15 +167,17 @@ static int HandleTracks(const char *argvBuff)
         }
         default:
         {
-            /* switch command available only for audio tracks */
+            /* switch command: audio and subtitle tracks */
             if ('a' == argvBuff[0] || 's' == argvBuff[0])
             {
+                /* the answer names the type by a constant, never by the input */
+                const char type = ('a' == argvBuff[0]) ? 'a' : 's';
                 int id = -1;
                 sscanf(argvBuff+1, "%d", &id);
                 if(id >= 0)
                 {
-                    commandRetVal = backend_set_track(argvBuff[0], id);
-                    fprintf(stderr, "{\"%c_%c\":{\"id\":%d,\"sts\":%d}}\n", argvBuff[0], 's', id, commandRetVal);
+                    commandRetVal = backend_set_track(type, id);
+                    fprintf(stderr, "{\"%s\":{\"id\":%d,\"sts\":%d}}\n", ('a' == type) ? "a_s" : "s_s", id, commandRetVal);
                 }
             }
             break;
