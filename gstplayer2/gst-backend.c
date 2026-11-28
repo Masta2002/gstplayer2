@@ -785,6 +785,12 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
         }
     case GST_MESSAGE_DURATION:
     {
+        /* the length came late or changed (encrypted HLS / DASH, a growing
+         * live window): report it again */
+        if (g_playback_info.isReady)
+        {
+            backend_query_duration(NULL);
+        }
         break;
     }
     case GST_MESSAGE_STREAM_START:

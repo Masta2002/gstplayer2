@@ -778,7 +778,9 @@ static void FillVideoTracks()
                 if (caps)
                 {
                     GstStructure *str = gst_caps_get_structure (caps, 0);
-                    if(str)
+                    /* a cover picture (ID3 APIC, MP4 covr) is a still image,
+                     * not a video: the stream stays audio only (m_t) */
+                    if(str && !g_str_has_prefix(gst_structure_get_name(str), "image/"))
                     {
                         const gchar *g_type = gst_structure_get_name(str);
 
@@ -1053,6 +1055,12 @@ static void TracksPoll(void)
     if (due && g_gst_playbin && g_playback_info.isPlaying)
     {
         TracksRefresh();
+        /* no length at the start (no duration message): ask again while
+         * the tracks are read again */
+        if (g_duration <= 0)
+        {
+            backend_query_duration(NULL);
+        }
     }
 }
 
@@ -1151,6 +1159,19 @@ static TrackDescription_t* ReportCurrentTrack(const char type, gboolean force)
         TrackLineSend(slot, line, force);
         g_free(e);
         g_free(n);
+    }
+    else if (force)
+    {
+        /* asked for (ac / sc / vc) but there is none: an answer with id -1,
+         * as exteplayer3 gives it (an audio-only stream has no video) */
+        if ('v' == type)
+        {
+            fprintf(stderr, "{\"v_c\":{\"id\":-1,\"e\":\"\",\"n\":\"\",\"w\":-1,\"h\":-1,\"f\":0,\"p\":-1}}\n");
+        }
+        else
+        {
+            fprintf(stderr, "{\"%s\":{\"id\":-1,\"e\":\"\",\"n\":\"\"}}\n", ('a' == type) ? "a_c" : "s_c");
+        }
     }
     return track;
 }
