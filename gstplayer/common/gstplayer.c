@@ -233,7 +233,7 @@ int main(int argc,char* argv[])
     int usedArgs = 2;
     if(usedArgs > argc)
     {
-    	printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] [-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] [-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds]\n");
+        printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] [-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] [-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds]\n");
         exit(1);
     }
     filename = g_strdup(argv[1]);

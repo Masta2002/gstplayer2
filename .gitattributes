@@ -1,0 +1,8 @@
+# LF in the repository for every text file (the OE recipes build on Linux)
+* text=auto eol=lf
+*.sh text eol=lf
+# patches apply byte for byte
+*.patch -text
+# prebuilt players and libraries
+*.so binary
+*.ipk binary

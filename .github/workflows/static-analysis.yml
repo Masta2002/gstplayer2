@@ -1,0 +1,189 @@
+name: Static analysis
+
+# Two static analysers over the C sources of gstplayer2 (gstplayer/common,
+# gstplayer/gst-1.0) and gst-ifdsrc (the components the OE recipes build):
+#   - cppcheck    with the GLib / GTK library file of cppcheck (gtk.cfg)
+#   - clang-tidy  bugprone, cert, clang-analyzer, performance, with the real
+#                 GStreamer headers (the flags of the build in ci.yml)
+# The legacy GStreamer 0.10 backend and the bundled third-party code
+# (uchardet, expat, ...) are not analysed.
+#
+# Advisory: findings never fail the run, only a broken analyser does.
+# Results: the job summary (counts per check, then the findings) and an
+# artifact per tool. Once the findings of a severity are fixed, set
+# CPPCHECK_FAIL_ON below (e.g. "error" or "error,warning") to make cppcheck
+# a gate for them.
+
+on:
+  push:
+    paths:
+      - 'gstplayer/common/**'
+      - 'gstplayer/gst-1.0/**'
+      - 'gst-ifdsrc/gst-ifdsrc/src/**'
+      - '.github/workflows/static-analysis.yml'
+  pull_request:
+    paths:
+      - 'gstplayer/common/**'
+      - 'gstplayer/gst-1.0/**'
+      - 'gst-ifdsrc/gst-ifdsrc/src/**'
+      - '.github/workflows/static-analysis.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: static-analysis-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # severities that fail the cppcheck job, comma separated; empty = advisory
+  CPPCHECK_FAIL_ON: ''
+  # clang-tidy checks. Disabled, with the reason:
+  #  bugprone-easily-swappable-parameters  any two adjacent int parameters
+  #  bugprone-narrowing-conversions        gint64 -> int of the ms values (by design)
+  #  bugprone-reserved-identifier, cert-dcl37-c, cert-dcl51-cpp
+  #                                        GLib / GStreamer style names (_GstIFDSrc ...)
+  #  bugprone-assignment-in-if-condition   if ((x = f()) ...) idiom
+  #  cert-err33-c                          every unchecked fprintf / fcntl
+  #  clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
+  #                                        every memset / sscanf (Annex K)
+  CLANG_TIDY_CHECKS: >-
+    -*,bugprone-*,cert-*,clang-analyzer-*,performance-*,
+    -bugprone-easily-swappable-parameters,-bugprone-narrowing-conversions,
+    -bugprone-reserved-identifier,-cert-dcl37-c,-cert-dcl51-cpp,
+    -bugprone-assignment-in-if-condition,-cert-err33-c,
+    -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
+
+jobs:
+  cppcheck:
+    name: cppcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Install cppcheck
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q cppcheck
+        cppcheck --version
+
+    # gstplayer2 is one translation unit per .c (tracks.h is included by
+    # gst-backend.c); GST_VERSION_MAJOR=1 picks the 1.x branches
+    - name: cppcheck
+      run: |
+        out="$RUNNER_TEMP/cppcheck"
+        mkdir -p "$out"
+        cppcheck --enable=warning,performance,portability,style --inconclusive \
+          --std=c11 --language=c --platform=unix64 --library=gtk \
+          --inline-suppr -DGST_VERSION_MAJOR=1 -Igstplayer/common \
+          --suppress=missingIncludeSystem --suppress=missingInclude \
+          --suppress=nullPointerOutOfMemory \
+          -j"$(nproc)" \
+          --template='{file}:{line}:{column}: {severity}: {id}: {message}' \
+          gstplayer/common/*.c gstplayer/gst-1.0/*.c gst-ifdsrc/gst-ifdsrc/src/*.c \
+          2> "$out/cppcheck.txt" > "$out/cppcheck.log"
+        sort -u -o "$out/cppcheck.txt" "$out/cppcheck.txt"
+        {
+          echo "### cppcheck: $(wc -l < "$out/cppcheck.txt") findings"
+          echo '| count | severity: check |'
+          echo '|---|---|'
+          awk -F': ' '{print $2": "$3}' "$out/cppcheck.txt" | sort | uniq -c | sort -nr \
+            | awk '{c=$1; $1=""; print "| " c " |" $0 " |"}'
+          echo
+          echo '<details><summary>findings (error and warning)</summary>'
+          echo
+          echo '```'
+          grep -E ': (error|warning): ' "$out/cppcheck.txt" || true
+          echo '```'
+          echo '</details>'
+        } >> "$GITHUB_STEP_SUMMARY"
+        # annotations for error / warning
+        grep -E ': (error|warning): ' "$out/cppcheck.txt" \
+          | sed -E 's/^([^:]+):([0-9]+):([0-9]+): (error|warning): ([^:]+): (.*)$/::warning file=\1,line=\2,col=\3,title=cppcheck \5::\6/' || true
+        if [ -n "$CPPCHECK_FAIL_ON" ]; then
+          sev=$(echo "$CPPCHECK_FAIL_ON" | tr ',' '|')
+          if grep -qE ": ($sev): " "$out/cppcheck.txt"; then
+            echo "::error::cppcheck findings of severity $CPPCHECK_FAIL_ON"
+            exit 1
+          fi
+        fi
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: ${{ !cancelled() }}
+      with:
+        name: static-analysis-cppcheck
+        path: ${{ runner.temp }}/cppcheck
+        if-no-files-found: ignore
+
+  clang-tidy:
+    name: clang-tidy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Install packages
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q clang clang-tidy pkg-config \
+          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+        clang-tidy --version
+
+    # compile_commands.json with the flags of the build in ci.yml
+    - name: Compilation database
+      run: |
+        FLAGS="-std=gnu11 -Wall -Igstplayer/common $(pkg-config --cflags gstreamer-1.0 gstreamer-pbutils-1.0 gstreamer-base-1.0)"
+        FLAGS="$FLAGS" python3 - <<'EOF'
+        import glob, json, os, shlex
+        flags = shlex.split(os.environ["FLAGS"])
+        root = os.getcwd()
+        files = sorted(glob.glob("gstplayer/common/*.c") + glob.glob("gstplayer/gst-1.0/*.c")
+                       + glob.glob("gst-ifdsrc/gst-ifdsrc/src/*.c"))
+        db = [{"directory": root, "file": f, "arguments": ["clang", *flags, "-c", f]} for f in files]
+        json.dump(db, open("compile_commands.json", "w"), indent=1)
+        print(len(db), "files")
+        EOF
+
+    - name: clang-tidy
+      run: |
+        out="$RUNNER_TEMP/clang-tidy"
+        mkdir -p "$out"
+        checks=$(echo "$CLANG_TIDY_CHECKS" | tr -d ' \n')
+        run-clang-tidy -quiet -p . -checks="$checks" \
+          -header-filter='.*/(gstplayer/common|gst-ifdsrc/gst-ifdsrc/src)/[^/]*\.h$' \
+          -j "$(nproc)" 'gstplayer/|gst-ifdsrc/' > "$out/clang-tidy.log" 2>&1 || true
+        # a file that does not compile is an analyser failure, not a finding
+        if grep -E 'error: .*\[clang-diagnostic-error\]' "$out/clang-tidy.log" > "$out/compile-errors.txt"; then
+          echo "::error title=clang-tidy::sources do not compile for clang-tidy"
+          head -30 "$out/compile-errors.txt"
+          exit 1
+        fi
+        grep -E '^[^ ]+:[0-9]+:[0-9]+: (warning|error): .*\[[A-Za-z0-9.,-]+\]$' "$out/clang-tidy.log" \
+          | sed "s|^$PWD/||" | sort -u > "$out/clang-tidy.txt" || true
+        {
+          echo "### clang-tidy: $(wc -l < "$out/clang-tidy.txt") findings"
+          echo '| count | check |'
+          echo '|---|---|'
+          sed -E 's/.*\[([^]]+)\]$/\1/' "$out/clang-tidy.txt" | sort | uniq -c | sort -nr \
+            | awk '{print "| " $1 " | " $2 " |"}'
+          echo
+          echo '<details><summary>findings</summary>'
+          echo
+          echo '```'
+          cat "$out/clang-tidy.txt"
+          echo '```'
+          echo '</details>'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: ${{ !cancelled() }}
+      with:
+        name: static-analysis-clang-tidy
+        path: ${{ runner.temp }}/clang-tidy
+        if-no-files-found: ignore
