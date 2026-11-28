@@ -119,16 +119,12 @@ This repository continues gstplayer2 and gst-ifdsrc of
 |---|---|---|
 | [`gstplayer2/`](gstplayer2) | **gstplayer2**: `gstplayer.c` main loop and commands, `tracks.h` track lists, `gst-backend.c` the GStreamer 1.x part (playbin, the own DASH pipeline, position, seeks) | `gstplayer2` |
 | [`gst-ifdsrc/`](gst-ifdsrc) | **gst-ifdsrc**: GStreamer source element `ifd://<fd>` that reads a file which is still being downloaded (E2iPlayer's buffering download), waiting for new data instead of ending | `gst-ifdsrc` |
+| [`recipes/`](recipes) | the OE recipes of both ([`gstplayer2_git.bb`](recipes/gstplayer2_git.bb), [`gst-ifdsrc_git.bb`](recipes/gst-ifdsrc_git.bb)), as a template for the images | - |
 
 In iptvplayer-bin-components the sources were in `gstplayer/common/` + `gstplayer/gst-1.0/` and
-`gst-ifdsrc/gst-ifdsrc/` (next to the GStreamer 0.10 backend); the recipes need the new `SRC_URI` and paths:
-
-```
-gstplayer2:  SRC_URI = "git://github.com/oe-mirrors/gstplayer2.git;protocol=https;branch=master"
-             do_compile: cd ${S}/gstplayer2 && ${CC} *.c -I. `pkg-config --cflags --libs gstreamer-1.0 gstreamer-pbutils-1.0` -o gstplayer2 ${LDFLAGS}
-             do_install: install -m 0755 ${S}/gstplayer2/gstplayer2 ${D}${bindir}/gstplayer2
-gst-ifdsrc:  SRC_URI as above, S = "${UNPACKDIR}/${BP}/gst-ifdsrc"
-```
+`gst-ifdsrc/gst-ifdsrc/` (next to the GStreamer 0.10 backend). The recipes in [`recipes/`](recipes) use the new
+`SRC_URI` and paths: gstplayer2 is built with its `Makefile` (`oe_runmake`), its package version is the
+`GSTPLAYER_EXTENDED` version; gst-ifdsrc stays an autotools project (`S = "${UNPACKDIR}/${BP}/gst-ifdsrc"`).
 
 ---
 
@@ -227,14 +223,16 @@ change; the video track also goes to `/var/run/video.socket`.
 
 ## 🛠️ Build
 
-The OE recipe builds gstplayer2 with one compiler call:
+gstplayer2 has a plain `Makefile` (it takes `CC`, `CFLAGS`, `LDFLAGS`, `PKG_CONFIG` of the toolchain, as the
+recipe's `oe_runmake`):
 
 ```sh
-cd gstplayer2
-$CC *.c -I. $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-pbutils-1.0) -o gstplayer2
+make -C gstplayer2                       # ./gstplayer2/gstplayer2
+make -C gstplayer2 install DESTDIR=/tmp/root
 ```
 
-gst-ifdsrc is an autotools project:
+gst-ifdsrc is an autotools project (the GStreamer plugin template of 2015; libtool builds the loadable module
+`libgstifdsrc.so` for `${libdir}/gstreamer-1.0`):
 
 ```sh
 cd gst-ifdsrc

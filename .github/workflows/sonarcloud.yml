@@ -85,13 +85,12 @@ jobs:
     - name: Install the build wrapper
       uses: SonarSource/sonarqube-scan-action/install-build-wrapper@e805d875275f728fac1885b413934be6d7c63f65 # v8.4.1
 
-    # gstplayer2 with the recipe's gcc call (as in ci.yml), gst-ifdsrc with autotools
+    # gstplayer2 with its Makefile (as in ci.yml), gst-ifdsrc with autotools
     - name: Build under the build wrapper
       run: |
         cat > "$RUNNER_TEMP/build.sh" <<'EOF'
         set -e
-        (cd gstplayer2 && gcc -Wall *.c -I. \
-          $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-pbutils-1.0) -o gstplayer2)
+        make -C gstplayer2 WARNFLAGS=-Wall
         (cd gst-ifdsrc && autoreconf --force --install && ./configure && make -j"$(nproc)")
         EOF
         build-wrapper-linux-x86-64 --out-dir "$BUILD_WRAPPER_OUT_DIR" bash "$RUNNER_TEMP/build.sh"

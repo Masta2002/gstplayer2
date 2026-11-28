@@ -30,7 +30,8 @@ Your contribution is very welcome! Follow these steps:
 
 - Unix line ends (LF) and file modes: `.gitattributes`, the Hygiene and Normalize workflows take care of it
 - English in the code: comments, log messages, identifiers
-- C: keep the existing style; gstplayer2 is built by the OE recipe with one `gcc` call over `gstplayer2/*.c` - the CI uses the same call with `-Wall` and fails on any warning
+- C: keep the existing style; gstplayer2 is built with `gstplayer2/Makefile` (the OE recipe uses it with `oe_runmake`) - the CI builds it with `-Wall` and more and fails on any warning; a new source file goes into `SRCS` / `HDRS` of the Makefile
+- `recipes/` holds the OE recipes as a template: a change of the build (dependencies, files) goes there too
 - Python (the CI test script): Python 3, `ruff` clean (configuration in `pyproject.toml`)
 - The protocol stays compatible: E2iPlayer, ServiceApp (and the plugins that play through it, e.g. EStalker) read the JSON lines of gstplayer2. New keys and new messages are fine (old readers skip them), changed or removed ones are not. A new command line option needs a feature key in `GSTPLAYER_EXTENDED`, because the front ends only pass options the player reports: an unknown option stops it
 - Keys that exteplayer3 has already get the same name and format in gstplayer2 (`c_l`, `m_t`, `seekms`, the track details ...)
