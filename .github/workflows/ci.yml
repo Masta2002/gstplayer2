@@ -104,6 +104,13 @@ jobs:
           ffmpeg -v error -y $V $A -i $m/chapters.txt -map 0:v -map 1:a -map_chapters 2 -c:v libx264 -g 50 \
             -pix_fmt yuv420p -c:a aac $m/chapters.mkv
           ffmpeg -v error -y $A -c:a libmp3lame -metadata title="Song Title" -metadata artist="Some Artist" $m/radio.mp3
+          # CENC (cenc-aes-ctr) of a.mp4 for --key (key / KID in test_gstplayer2.py); fragmented as
+          # DASH / CENC MP4 are: qtdemux gives the per-sample info (IV, subsamples) only from moof/senc
+          ffmpeg -v error -y -i $m/a.mp4 -c copy -encryption_scheme cenc-aes-ctr \
+            -encryption_key a0b1c2d3e4f5061728394a5b6c7d8e9f -encryption_kid ffeeddccbbaa99887766554433221100 \
+            -movflags +frag_keyframe+empty_moov+default_base_moof $m/enc-nopssh.mp4
+          # with a pssh as real streams have (qtdemux 1.24 passes a stream without one on as clear)
+          python3 .github/ci/add_pssh.py $m/enc-nopssh.mp4 $m/enc.mp4 ffeeddccbbaa99887766554433221100
           ls -R $m
 
       - name: tests (gstplayer2)
