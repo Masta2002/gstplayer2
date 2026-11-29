@@ -131,6 +131,11 @@ void UpdateVideoTrackInf_3(const unsigned int progressive)
     }
 }
 
+/* a switch asked for while the pipeline was not settled in PLAYING:
+ * applied on the next PLAYING (TracksApplyDeferred), -2 = none */
+static int g_audio_switch_deferred = -2;
+static int g_text_switch_deferred = -2;
+
 static void TracksMarkDirty(void)
 {
     /* one wake-up per batch of changes; the main loop reads the tracks */
@@ -417,6 +422,8 @@ static void TracksConnectPlaybin(GstElement *playbin)
 
 static void TracksReset(void)
 {
+    g_audio_switch_deferred = -2;
+    g_text_switch_deferred = -2;
     int i;
     for (i = 0; i < TRACK_LINE_NUM; ++i)
     {
@@ -735,22 +742,113 @@ static int GetCurrentTrack(const char *type, int *idx)
     return *idx;
 }
 
+static gboolean SettledInPlaying(void)
+{
+    GstState state = GST_STATE_NULL, pending = GST_STATE_VOID_PENDING;
+    if (!g_gst_playbin)
+    {
+        return FALSE;
+    }
+    gst_element_get_state(g_gst_playbin, &state, &pending, 0);
+    return (GST_STATE_PLAYING == state && GST_STATE_VOID_PENDING == pending) ? TRUE : FALSE;
+}
+
+static gboolean StreamSeekable(void)
+{
+    gboolean seekable = FALSE;
+    GstQuery *query = gst_query_new_seeking(GST_FORMAT_TIME);
+    if (gst_element_query(g_gst_playbin, query))
+    {
+        gst_query_parse_seeking(query, NULL, &seekable, NULL, NULL);
+    }
+    gst_query_unref(query);
+    return seekable;
+}
+
+/* the switch drops what the old stream queued: a flush seek 1 s back,
+ * only where the source can seek (a live source would restart wrong) */
+static void FlushAfterSwitch(void)
+{
+    int64_t ppos = 0;
+    if (StreamSeekable() && 0 == backend_query_position(&ppos))
+    {
+        ppos -= 1000;
+        if (ppos < 0)
+        {
+            ppos = 0;
+        }
+        backend_seek_absolute(ppos / 1000.0);
+    }
+}
+
+/* runs on a GStreamer pool thread: see SelectSubtitleStream */
+static void ForceSelectorCommit(GstElement *selector, gpointer user_data)
+{
+    (void)selector;
+    gst_pad_send_event(GST_PAD(user_data), gst_event_new_custom(GST_EVENT_CUSTOM_DOWNSTREAM_OOB,
+                       gst_structure_new_empty("gstplayer2-force-selector-commit")));
+}
+
 static int SelectSubtitleStream(int i)
 {
-    int current_subtitle;
-    g_object_set (G_OBJECT (g_gst_playbin), "current-text", i, NULL);
-    g_object_get (G_OBJECT (g_gst_playbin), "current-text", &current_subtitle, NULL);
-    g_subtitle_idx = current_subtitle;
-    if ( current_subtitle == i )
+    int n_text = 0;
+    GstPad *textPad = NULL;
+    g_object_get (G_OBJECT (g_gst_playbin), "n-text", &n_text, NULL);
+    if (i >= n_text)
     {
-        return 0;
+        return -1;
     }
-    return -1;
+    /* reading "current-text" right back still gives the old stream (1.28:
+     * the selector switches lazily, see below) - the s_c line follows once
+     * the new one is active */
+    g_object_set (G_OBJECT (g_gst_playbin), "current-text", i, NULL);
+    g_subtitle_idx = i;
+    TracksMarkDirty();
+    /* GStreamer >= 1.28: input-selector only records a pending active pad,
+     * committed by the next buffer or event on one of its pads - seconds
+     * away for a sparse stream (PGS). A flush seek in that window deadlocks
+     * (found by servicemp3). An event of our own commits it now, sent from
+     * a pool thread as the commit waits for the selector's writer lock. */
+    if (i >= 0 && g_signal_lookup("get-text-pad", G_OBJECT_TYPE(g_gst_playbin)))
+    {
+        g_signal_emit_by_name(g_gst_playbin, "get-text-pad", i, &textPad);
+    }
+    if (textPad)
+    {
+        GstElement *selector = gst_pad_get_parent_element(textPad);
+        if (selector)
+        {
+            gst_element_call_async(selector, ForceSelectorCommit, textPad, (GDestroyNotify)gst_object_unref);
+            gst_object_unref(selector);
+        }
+        else
+        {
+            gst_object_unref(textPad);
+        }
+    }
+    return 0;
 }
 
 static int SelectSubtitleTrack(unsigned int i)
 {
     int ret = -1;
+    if (CC_TRACK_ID == i)
+    {
+        /* the closed captions of the video: playbin's text stream off */
+        if (!isPlaybin() || !CcAvailable())
+        {
+            return -1;
+        }
+        g_object_set(G_OBJECT(g_gst_playbin), "current-text", -1, NULL);
+        CcEnable(TRUE);
+        g_subtitle_idx = CC_TRACK_ID;
+        TracksMarkDirty();
+        return 0;
+    }
+    if (g_cc_enabled)
+    {
+        CcEnable(FALSE);
+    }
     if (isPlaybin3())
     {
         /* no flush seek needed: playbin3 switches on its own */
@@ -768,25 +866,21 @@ static int SelectSubtitleTrack(unsigned int i)
     }
     if (g_subtitle_num > 0)
     {
-        int validposition = 0;
-        int64_t ppos = 0;
-
-        if (0 == backend_query_position(&ppos))
+        /* the commit cannot finish while a streaming thread is blocked in
+         * the text sink (pause, buffering, preroll after a seek): the
+         * switch waits for PLAYING */
+        if (!SettledInPlaying())
         {
-            validposition = 1;
-            ppos -= 1000;
-            if (ppos < 0)
-            {
-                ppos = 0;
-            }
+            g_text_switch_deferred = (int)i;
+            g_subtitle_idx = (int)i;
+            return 0;
         }
-        if (validposition)
-        {
-            /* flush */
-            double dpos = ppos/1000.0;
-            backend_seek_absolute(dpos);
-        }
+        g_text_switch_deferred = -2;
         ret = SelectSubtitleStream(i);
+        if (0 == ret)
+        {
+            FlushAfterSwitch();
+        }
     }
     else
     {
@@ -847,25 +941,21 @@ static int SelectAudioTrack(unsigned int i)
     }
     if (g_audio_num > 0)
     {
-        int validposition = 0;
-        int64_t ppos = 0;
-
-        if (0 == backend_query_position(&ppos))
+        /* switch first, then flush: the seek drops the audio the old
+         * stream queued (it played on before); the same pending selector
+         * commit as with subtitles - not while the sink holds a thread */
+        if (!SettledInPlaying())
         {
-            validposition = 1;
-            ppos -= 1000;
-            if (ppos < 0)
-            {
-                ppos = 0;
-            }
+            g_audio_switch_deferred = (int)i;
+            g_audio_idx = (int)i;
+            return 0;
         }
-        if (validposition)
-        {
-            /* flush */
-            double dpos = ppos/1000.0;
-            backend_seek_absolute(dpos);
-        }
+        g_audio_switch_deferred = -2;
         ret = SelectAudioStream(i);
+        if (0 == ret)
+        {
+            FlushAfterSwitch();
+        }
     }
     else
     {
@@ -873,6 +963,34 @@ static int SelectAudioTrack(unsigned int i)
         ret = 0;
     }
     return ret;
+}
+
+/* the pipeline reached PLAYING: switches that had to wait */
+static void TracksApplyDeferred(void)
+{
+    int i;
+    if (!isPlaybin())
+    {
+        return;
+    }
+    if (g_audio_switch_deferred >= 0)
+    {
+        i = g_audio_switch_deferred;
+        g_audio_switch_deferred = -2;
+        if (0 == SelectAudioStream(i))
+        {
+            FlushAfterSwitch();
+        }
+    }
+    if (g_text_switch_deferred >= -1)
+    {
+        i = g_text_switch_deferred;
+        g_text_switch_deferred = -2;
+        if (0 == SelectSubtitleStream(i) && i >= 0)
+        {
+            FlushAfterSwitch();
+        }
+    }
 }
 
 static int SetStr(char **set, const char *val)
@@ -1171,7 +1289,8 @@ static void FillSubtitlesTracks()
 
     g_object_get(g_gst_playbin, "n-text", &n_subtitles, NULL);
 
-    g_subtitle_tracks = g_new0(TrackDescription_t, n_subtitles);
+    /* one more for the closed captions of the video (CC1) */
+    g_subtitle_tracks = g_new0(TrackDescription_t, n_subtitles + 1);
 
     int j = 0;
     for (i = 0; i < n_subtitles; i++)
@@ -1227,6 +1346,15 @@ static void FillSubtitlesTracks()
             continue;
         }
         ++j;
+    }
+    if (CcAvailable())
+    {
+        TrackDescription_t *track = &g_subtitle_tracks[j];
+        track->Id = CC_TRACK_ID;
+        SetStr(&(track->Encoding), "CEA-608");
+        SetStr(&(track->Name), "CC1");
+        ++j;
+        ++n_subtitles;
     }
     g_subtitle_num = j;
     g_subtitle_total = n_subtitles;
@@ -1432,7 +1560,7 @@ static TrackDescription_t* ReportCurrentTrack(const char type, gboolean force)
     else if ('s' == type)
     {
         pTracks = g_subtitle_tracks;
-        idx     = GetCurrentTrack("current-text", &g_subtitle_idx);
+        idx     = g_cc_enabled ? CC_TRACK_ID : GetCurrentTrack("current-text", &g_subtitle_idx);
         num     = g_subtitle_num;
         slot    = TRACK_LINE_S_C;
     }
@@ -1505,6 +1633,17 @@ int backend_set_track(const char type, const int id)
     if ('a' == type)
     {
         ret = SelectAudioTrack(id);
+    }
+    else if ('s' == type && id < 0)
+    {
+        /* off: the closed captions and playbin's text stream */
+        CcEnable(FALSE);
+        if (isPlaybin())
+        {
+            g_object_set(G_OBJECT(g_gst_playbin), "current-text", -1, NULL);
+        }
+        g_subtitle_idx = -1;
+        ret = 0;
     }
     else if ('s' == type)
     {

@@ -137,7 +137,13 @@ In iptvplayer-bin-components the sources were in `gstplayer/common/` + `gstplaye
 - **Embedded text subtitles** (`-e`) as JSON (start, duration, text); picture subtitles of a stream are taken and dropped so they cannot stop it
 - **Chapters** (`c_l`, MKV / MP4) and the **song of a radio stream** (`m_t`, ICY StreamTitle or the stream's tags)
 - **Start position** (`--start`), seeks to a second with a fraction, to the keyframe at or after a position, relative jumps that stop before the end
-- **Network buffering:** pauses below 100 % and plays on at 100 % (not live sources, not while paused by the user)
+- **Network buffering:** the start waits for 100 %; then it pauses only on an empty buffer and plays on at 100 %, the drain into the hardware sinks right after the start does not count. A stream without a length (HLS live, TS over http) never pauses for the buffer - the decoder's buffer bridges a slow download (a pause on every refill stopped the picture)
+- **http(s) without `-H`** too: expired / self-signed certificates play, the stream source waits 60 s and tries 20 times
+- **Position** from the decoder; without a decoder time (HiSilicon MP4, an audio decoder that stays at 0) from the pipeline; while paused or right after a seek the last position / the seek target
+- **Seeks** before the start are taken once it plays; seeks while the last one has not prerolled wait, only the newest is done
+- **Fast forward / rewind** (`f<n>` / `b<n>`) as keyframe seeks every 400 ms (the dvb sinks have no trick mode); `c` plays on from there
+- **Track switches** wait for PLAYING (a paused pipeline or a preroll deadlocked the selector), then drop what the old track queued (not on a source that cannot seek)
+- **Closed captions** CEA-608 CC1 of H.264 / H.265 / MPEG-2 video (A/53): track `65536` in `s_l` ("CEA-608", "CC1"), text as `PLAYBACK_SUBTITLE`
 - **Robust end:** "q", a closed stdin (the front end is gone) and SIGINT stop it; an end without EOS (the position stands still for 10 s) is detected and reported
 - **The video track goes to `/var/run/video.socket`**, so enigma2 follows the video of the player (automatic resolution and frame rate)
 - **The same keys as exteplayer3** where both players have a feature, so a front end handles both the same way
@@ -180,13 +186,15 @@ One command per line:
 |---|---|---|
 | `q` | stop and end | `PLAYBACK_STOP` |
 | `p` / `c` | pause / continue | `PLAYBACK_PAUSE` / `PLAYBACK_CONTINUE` |
-| `f<speed>` | playback speed (1 = normal) | `PLAYBACK_FASTFORWARD` |
+| `f<n>` | fast forward `<n>` times (1 = normal again) | `PLAYBACK_FASTFORWARD` |
+| `b<n>` | rewind `<n>` times | `PLAYBACK_FASTBACKWARD` |
+| `m<n>` | slow motion 1/`<n>` (the dvb sinks may refuse it) | `PLAYBACK_SLOWMOTION` |
 | `gf<s>` | go to second `<s>` (a fraction is allowed: `gf123.456`) | `PLAYBACK_LENGTH`, `PLAYBACK_SEEK_ABS` |
 | `gc<s>` | as `gf`, but at most 10 s before the end | as `gf` |
 | `ga<s>` | as `gc`, landing on the keyframe at or after `<s>` | as `gf` |
 | `kf<s>` / `kc<s>` | jump `<s>` seconds (negative: back); `kc` stops 5 s before the end | `J`, `PLAYBACK_LENGTH`, `PLAYBACK_SEEK` |
 | `j` | current position | `J` |
-| `a<n>` / `s<n>` | switch to audio / subtitle track `<n>` | `a_s` / `s_s` |
+| `a<n>` / `s<n>` | switch to audio / subtitle track `<n>` (`s65536` = closed captions CC1, `s-1` = subtitles off) | `a_s` / `s_s` |
 | `al` / `sl` | audio / subtitle track list | `a_l` / `s_l` |
 | `ac` / `sc` / `vc` | current audio / subtitle / video track | `a_c` / `s_c` / `v_c` |
 | `cl` | chapter list | `c_l` |
@@ -214,10 +222,11 @@ and skips the others.
 | `v_c` | current video track: `w`, `h`, `f` (fps * 1000), `p` (progressive), `an` / `ad` (aspect ratio), `hdr` (0 SDR, 1 HDR10, 2 HLG, 3 other BT.2020), `pr` (profile@level), `bd` (bit depth), `cr` / `tc` (primaries / transfer) |
 | `c_l` | chapters: `[{"id", "s" (start ms), "e" (end ms), "t" (title)}, ...]` |
 | `m_t` | the song of a stream without video: `rt` ("Artist - Title"), `t`, `a` |
-| `PLAYBACK_SUBTITLE` | a text subtitle (`-e`): `start`, `duration` (ms), `text` |
+| `PLAYBACK_SUBTITLE` | a text subtitle (`-e`): `start`, `duration` (ms), `text`; closed captions with `cc` 1, sent in pieces that follow each other without overlap |
 | `PLAYBACK_BUFFERING` | buffer fill of a network stream in 10 % steps (`percent`) |
-| `GST_ERROR` | an error of GStreamer: `msg`, `code` |
-| `GST_MISSING_PLUGIN` | a plugin is missing: `msg` |
+| `GST_ERROR` | an error of GStreamer: `msg`, `code`, `domain` (`resource`, `stream`, `core`, `library`), `src` (element), `http` (HTTP status, 0 = none), `fatal` (0: playback goes on, e.g. the audio sink cannot play the codec while the picture runs) |
+| `GST_MISSING_PLUGIN` | a plugin is missing: `msg`, `type` (`decoder`, ...), `caps` (media type, e.g. `video/x-h265`) |
+| `GST_WARNING` | a problem worked around: `msg` (a pause that did not take effect) |
 
 The track lists are sent once every stream of the kind is known (up to 2 s after the start) and again whenever they
 change; the video track also goes to `/var/run/video.socket`.
@@ -264,6 +273,7 @@ and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiv
 
 | Version | Changes |
 |---|---|
+| 10026 | buffering: no pause without a length (HLS live played), pause only on an empty buffer. From servicemp3 (openATV): position fallback and position while paused / after a seek, ssl-strict / timeout / retries without `-H`, track switches deferred to PLAYING and in the right order (1.28 selector deadlock), `GST_ERROR` `domain` / `src` / `http` / `fatal`, `GST_MISSING_PLUGIN` `type` / `caps`, seek queue, seeks before the start, recovery of a pause that hangs, fast forward / rewind on a timer (`b<n>` fell through to `g`, `m<n>` to `f`), closed captions CEA-608 CC1 (`s65536`, `s-1`) |
 | 10025 | `--playbin3` / `GSTPLAYER2_PLAYBIN3=1`: playbin3 with the stream collection (tracks, audio / subtitle switch by select-streams), the hardware sinks' caps as the decode stop, the hardware sinks set explicitly, `-M` for hlsdemux2 / dashdemux2; `PLAYBIN` message |
 | 10024 | track lists without holes (TS with MP2 + AC-3), audio switch answers, a closed stdin stops the player, DASH: position from the decoder and audio switch while playing, network buffering, the exteplayer3 v188 keys: `--start`, `seekms` / `ga`, chapters `c_l` / `cl`, radio title `m_t`, the track details; relative jumps near the end fixed |
 | 10023 | tracks reported again once the stream really runs (late caps, growing files, representation switches); without a new number after it: the video track to `/var/run/video.socket`, DASH audio through dvbaudiosink and sinks that preroll, SIGINT without GStreamer calls, an unsynced subtitle sink, picture subtitles taken and dropped, live datagram sources without a download preroll |

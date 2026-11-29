@@ -60,10 +60,40 @@ static int g_fileFd = -1;
 static guint64 g_iptv_download_timeout = 0;
 static gboolean g_is_live = TRUE;
 
-/* buffering of a network stream (playbin queue2): paused below 100 %,
- * playing again at 100 % - unless the user paused meanwhile */
+/* buffering of a network stream (playbin queue2): the start waits for 100 %;
+ * then paused only when the buffer is empty (not without a length: see
+ * noLength), playing again at 100 % - unless the user paused meanwhile */
 static gboolean g_buffering = FALSE;      /* below 100 % now */
 static gboolean g_buffer_paused = FALSE;  /* paused by the buffering, not by "p" */
+static gint g_buffer_ignore = 0;          /* messages after a resume that cannot pause */
+static gint64 g_last_pos_ms = -1;         /* last position, or the target of a seek */
+/* a seek went to g_last_pos_ms and the decoder has not played from there
+ * yet (while paused it keeps the old time) */
+static gboolean g_seek_target_pending = FALSE;
+
+/* flush seeks one at a time: a seek while the last one has not prerolled
+ * yet waits and only the newest target is kept (stacked flush seeks can
+ * deadlock, servicemp3 found the same) */
+static gboolean g_seek_busy = FALSE;
+static gint64 g_seek_busy_since = 0;      /* ms, getTimestamp() */
+static double g_seek_pending_sec = -1.0;
+static int g_seek_pending_after = 0;
+
+/* "p" that did not take effect (PLAYING with PAUSED pending): checked once */
+static gint64 g_pause_check_since = 0;
+
+/* fast forward / rewind as keyframe seeks on a timer (dvbmediasink has no
+ * trick mode); 0 = off */
+static int g_wind_speed = 0;
+static gint64 g_wind_start_ms = 0;        /* position when it started */
+static gint64 g_wind_t0 = 0;              /* getTimestamp() when it started */
+static gint64 g_wind_last_tick = 0;
+static gint64 g_wind_target_ms = 0;
+static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean trick);
+static void seekDone(void);
+static void windStop(const gboolean seekBack);
+static void windTick(void);
+static void pauseCheck(void);
 static gboolean g_user_paused = FALSE;    /* "p" without "c" yet */
 static gint g_buffer_reported = -1;       /* last PLAYBACK_BUFFERING percent */
 
@@ -130,6 +160,23 @@ static gboolean isPlaybin3(void)
     return (g_gst_playbin && g_is_pb3) ? TRUE : FALSE;
 }
 
+/*
+ * A stream without a length (HLS live playlist, TS over http) gets its data
+ * only as fast as it plays: every buffering pause filled the queue to 100 %,
+ * the hardware sinks took all of it at once and the next message paused
+ * again - the picture stood. Such a stream waits for the buffer only before
+ * the start; then the decoder's own buffer bridges a slow download.
+ */
+static gboolean noLength(void)
+{
+    gint64 duration = GST_CLOCK_TIME_NONE;
+    if (!g_gst_playbin || !gst_element_query_duration(g_gst_playbin, GST_FORMAT_TIME, &duration))
+    {
+        return TRUE;
+    }
+    return duration <= 0;
+}
+
 /* DASH pipeline: play another audio adaptation set (tracks.h "a<N>") */
 static int dashSwitchAudio(int i);
 /* playbin3: the stream collection of tracks.h */
@@ -138,6 +185,7 @@ static void Pb3TakeCollection(GstMessage *msg);
 static void Pb3TakeSelected(GstMessage *msg);
 
 /* Include common functions */
+#include "closedcaptions.h"
 #include "tracks.h"
 
 /* return monotonic timestamp in miliseconds (the wall clock jumps when the
@@ -353,14 +401,20 @@ static void gstApplyHttpHeaders(GstElement *element)
     GstStructure *extraHeaders = NULL;
     StrPair_t **headerField = NULL;
 
-    if (!g_ptr_http_header_fields || !element || !isConfigurableHttpSrc(element))
+    if (!element || !isConfigurableHttpSrc(element))
     {
         return;
     }
 
+    /* also without -H: an expired or self-signed certificate plays (as
+     * servicemp3 does) */
     if (g_object_class_find_property(G_OBJECT_GET_CLASS(element), "ssl-strict") != 0)
     {
         g_object_set(G_OBJECT(element), "ssl-strict", FALSE, NULL);
+    }
+    if (!g_ptr_http_header_fields)
+    {
+        return;
     }
 
     /* keep what the owner already set (adaptive demuxers add Referer and
@@ -420,15 +474,17 @@ static void gstSourceChangedCallback(GObject *object, GParamSpec *pspec, gpointe
 {
     GstElement* element = NULL;
 
-    if(!g_ptr_http_header_fields)
-    {
-        return;
-    }
-
     g_object_get(g_gst_playbin, "source", &element, NULL);
     if (element)
     {
         gstApplyHttpHeaders(element);
+        if (isConfigurableHttpSrc(element))
+        {
+            /* the stream source: souphttpsrc gives up after 15 s and 3
+             * retries, a slow server or a short drop ended playback (the
+             * values of servicemp3 and of the DASH pipeline) */
+            g_object_set(G_OBJECT(element), "timeout", (guint)60, "retries", (gint)20, NULL);
+        }
         gst_object_unref(element);
     }
 }
@@ -691,6 +747,7 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
                     {
                         backend_query_duration(NULL);
                         g_playback_info.isPaused = 0;
+                        TracksApplyDeferred();
                         break;
                     }
                     case GST_STATE_NULL:
@@ -754,6 +811,8 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
                             g_value_unset(&result);
                         }
                         gst_iterator_free(children);
+                        /* closed captions ride on the video buffers */
+                        CcAttach(g_dvbVideoSink);
 
                         //m_is_live = (gst_element_get_state(g_gst_playbin, NULL, NULL, 0LL) == GST_STATE_CHANGE_NO_PREROLL);
                     }    break;
@@ -767,6 +826,7 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
                     }    break;
                     case GST_STATE_CHANGE_PAUSED_TO_READY:
                     {
+                        CcDetach();
                         if (g_dvbAudioSink)
                         {
                             gst_object_unref(GST_OBJECT(g_dvbAudioSink));
@@ -800,18 +860,58 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
         {
             gchar *debug = NULL;
             GError *err  = NULL;
+            const GstStructure *details = NULL;
+            guint http = 0;
+            const gchar *domain = "other";
+            gchar *src = GST_MESSAGE_SRC(msg) ? gst_object_get_name(GST_MESSAGE_SRC(msg)) : NULL;
+            gboolean fatal = TRUE;
 
             gst_message_parse_error(msg, &err, &debug);
-            //fprintf(stderr, "Debug: %s\n", debug);
             g_free(debug);
+            /* souphttpsrc puts the HTTP status into the details */
+            gst_message_parse_error_details(msg, &details);
+            if (details)
+            {
+                gst_structure_get_uint(details, "http-status-code", &http);
+            }
+            if (err->domain == GST_RESOURCE_ERROR)
+            {
+                domain = "resource";
+            }
+            else if (err->domain == GST_STREAM_ERROR)
+            {
+                domain = "stream";
+            }
+            else if (err->domain == GST_CORE_ERROR)
+            {
+                domain = "core";
+            }
+            else if (err->domain == GST_LIBRARY_ERROR)
+            {
+                domain = "library";
+            }
+            /* the audio sink cannot play the codec while the picture runs:
+             * playback goes on without sound (servicemp3 does the same) */
+            if (err->domain == GST_STREAM_ERROR && err->code == GST_STREAM_ERROR_CODEC_NOT_FOUND &&
+                g_dvbAudioSink && g_dvbVideoSink && GST_MESSAGE_SRC(msg) == GST_OBJECT(g_dvbAudioSink))
+            {
+                fatal = FALSE;
+            }
 
             gchar *escapedMsg = json_escape(err->message);
-            fprintf(stderr, "{\"GST_ERROR\":{\"msg\":\"%s\",\"code\":%i}}\n", escapedMsg, err->code);
+            gchar *escapedSrc = json_escape(src ? src : "");
+            fprintf(stderr, "{\"GST_ERROR\":{\"msg\":\"%s\",\"code\":%i,\"domain\":\"%s\",\"src\":\"%s\",\"http\":%u,\"fatal\":%d}}\n",
+                    escapedMsg, err->code, domain, escapedSrc, http, fatal ? 1 : 0);
             g_free(escapedMsg);
+            g_free(escapedSrc);
+            g_free(src);
             g_error_free(err);
 
-            g_playback_info.isPlaying = 0;
-            InfoStructChanged();
+            if (fatal)
+            {
+                g_playback_info.isPlaying = 0;
+                InfoStructChanged();
+            }
             break;
         }
     case GST_MESSAGE_DURATION:
@@ -831,6 +931,11 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
     }
     case GST_MESSAGE_ASYNC_DONE:
     {
+        if (g_seek_busy)
+        {
+            /* the flush seek prerolled: the next one may go */
+            seekDone();
+        }
         g_playback_info.AVSync = 1;
         TracksRefresh();
         InfoStructChanged();
@@ -873,9 +978,28 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
             if( description )
             {
                 g_debug("GStreamer plugin [%s] not available!\n", description);
+                /* the media type of a missing decoder (video/x-h265): which
+                 * plugin to install */
+                const GstStructure *ms = gst_message_get_structure(msg);
+                const gchar *mtype = ms ? gst_structure_get_string(ms, "type") : NULL;
+                const gchar *mcaps = "";
+                GstCaps *detail = NULL;
+                if (ms && gst_structure_has_field_typed(ms, "detail", GST_TYPE_CAPS))
+                {
+                    gst_structure_get(ms, "detail", GST_TYPE_CAPS, &detail, NULL);
+                    if (detail && gst_caps_get_size(detail) > 0)
+                    {
+                        mcaps = gst_structure_get_name(gst_caps_get_structure(detail, 0));
+                    }
+                }
                 gchar *escapedDesc = json_escape(description);
-                fprintf(stderr, "{\"GST_MISSING_PLUGIN\":{\"msg\":\"%s\"}}\n", escapedDesc);
+                fprintf(stderr, "{\"GST_MISSING_PLUGIN\":{\"msg\":\"%s\",\"type\":\"%s\",\"caps\":\"%s\"}}\n",
+                        escapedDesc, mtype ? mtype : "", mcaps);
                 g_free(escapedDesc);
+                if (detail)
+                {
+                    gst_caps_unref(detail);
+                }
                 g_free(description);
             }
         }
@@ -936,28 +1060,38 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
         {
             break;
         }
-        if (percent < 100 && !g_buffering)
+        if (g_buffer_ignore > 0)
+        {
+            --g_buffer_ignore;
+        }
+        if (percent < 100)
         {
             g_buffering = TRUE;
-            if (g_playback_info.isReady && !g_user_paused)
+            /* only an empty buffer pauses: the level always drops while
+             * the hardware sinks take what they can */
+            if (0 == percent && 0 == g_buffer_ignore && !g_buffer_paused &&
+                g_playback_info.isReady && !g_user_paused)
             {
                 GstState st = GST_STATE_NULL;
                 gst_element_get_state(g_gst_playbin, &st, NULL, 0);
-                if (GST_STATE_PLAYING == st)
+                if (GST_STATE_PLAYING == st && !noLength())
                 {
                     gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED);
                     g_buffer_paused = TRUE;
                 }
             }
         }
-        else if (100 == percent && g_buffering)
+        else if (g_buffering)
         {
             g_buffering = FALSE;
             if (g_playback_info.isReady && !g_user_paused &&
                 (g_buffer_paused || g_playback_info.isPaused))
             {
-                /* also the start that waited for the buffer (ASYNC_DONE) */
+                /* also the start that waited for the buffer (ASYNC_DONE);
+                 * the buffer drains into the sinks at once - the next
+                 * messages report that, not an empty network */
                 gst_element_set_state(g_gst_playbin, GST_STATE_PLAYING);
+                g_buffer_ignore = 10;
             }
             g_buffer_paused = FALSE;
         }
@@ -1009,6 +1143,22 @@ void backend_gst_poll()
     }
     gst_object_unref(bus);
     TracksPoll();
+    if (g_seek_busy)
+    {
+        /* the dvb sinks preroll without ASYNC_DONE: the seek is done once
+         * the pipeline has settled again; at the latest after 3 s */
+        GstState st = GST_STATE_NULL, pending = GST_STATE_VOID_PENDING;
+        gint64 since = getTimestamp() - g_seek_busy_since;
+        if (since >= 3000 ||
+            (since >= 100 && GST_STATE_CHANGE_SUCCESS == gst_element_get_state(g_gst_playbin, &st, &pending, 0) &&
+             GST_STATE_VOID_PENDING == pending))
+        {
+            seekDone();
+        }
+    }
+    pauseCheck();
+    windTick();
+    CcTick();
 }
 
 const PlaybackInfo_t* backend_get_playback_info()
@@ -1551,10 +1701,18 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
 {
     backend_stop();
     TracksReset();
+    CcReset();
     RadioReset();
     g_buffering = FALSE;
     g_buffer_paused = FALSE;
+    g_buffer_ignore = 0;
     g_user_paused = FALSE;
+    g_last_pos_ms = -1;
+    g_seek_target_pending = FALSE;
+    g_seek_busy = FALSE;
+    g_seek_pending_sec = -1.0;
+    g_pause_check_since = 0;
+    g_wind_speed = 0;
     g_buffer_reported = -1;
     g_filename               = filename;
     g_download_buffer_path   = download_buffer_path;
@@ -1638,11 +1796,9 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         }
         if( strstr(filename, "://") )
         {
-            if(g_ptr_http_header_fields)
-            {
-                g_signal_connect(g_gst_playbin, "notify::source", G_CALLBACK(gstSourceChangedCallback), NULL);
-                g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(gstDeepElementAddedCallback), NULL);
-            }
+            /* also without -H: ssl-strict, timeout and retries */
+            g_signal_connect(g_gst_playbin, "notify::source", G_CALLBACK(gstSourceChangedCallback), NULL);
+            g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(gstDeepElementAddedCallback), NULL);
 
 
             if (!live_datagram && (0 < ring_buffer_max_size || 0 <= buffer_duration || 0 <= buffer_size))
@@ -1857,6 +2013,7 @@ int backend_stop()
 int backend_pause()
 {
     int sts = 0;
+    windStop(FALSE);
     if (g_playback_info.isReady)
     {
         if (GST_STATE_CHANGE_FAILURE == gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED))
@@ -1869,8 +2026,41 @@ int backend_pause()
         g_playback_info.isPaused = 1;
         g_user_paused = TRUE;
         g_buffer_paused = FALSE;
+        g_pause_check_since = getTimestamp();
     }
     return sts;
+}
+
+/*
+ * A pause that did not take effect after 3 s (still PLAYING, PAUSED
+ * pending): the pipeline hangs on the audio track - selected again and a
+ * flush seek to where it is, then it pauses (servicemp3 does the same).
+ */
+static void pauseCheck(void)
+{
+    GstState st = GST_STATE_NULL, pending = GST_STATE_VOID_PENDING;
+    if (0 == g_pause_check_since || getTimestamp() - g_pause_check_since < 3000)
+    {
+        return;
+    }
+    g_pause_check_since = 0;
+    if (!g_user_paused || !isPlaybin())
+    {
+        return;
+    }
+    gst_element_get_state(g_gst_playbin, &st, &pending, 0);
+    if (GST_STATE_PLAYING == st && GST_STATE_PAUSED == pending)
+    {
+        fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"pause did not take effect, audio selected again\"}}\n");
+        if (g_audio_num > 0 && g_audio_idx >= 0)
+        {
+            SelectAudioStream(g_audio_idx);
+        }
+        if (g_last_pos_ms >= 0)
+        {
+            doSeek(g_last_pos_ms * GST_MSECOND, 0, FALSE);
+        }
+    }
 }
 
 int backend_resume()
@@ -1878,14 +2068,14 @@ int backend_resume()
     int sts = 0;
     if (g_playback_info.isReady)
     {
-        if(g_playback_info.isForwarding)
+        if(g_playback_info.isForwarding || g_playback_info.BackWard || g_wind_speed)
         {
             backend_set_speed(1.0);
         }
 
-        if (g_buffering)
+        if (g_buffering && 0 == g_playback_info.BufferingPercent && !noLength())
         {
-            /* the buffer is not full yet: it plays on at 100 % */
+            /* the buffer is empty: it plays on at 100 % */
             g_user_paused = FALSE;
             g_buffer_paused = TRUE;
             return 0;
@@ -1928,9 +2118,9 @@ int backend_seek(const double seconds)
     return -1;
 }
 
-int backend_seek_absolute_snap(const double seconds, const int after)
+/* the flush seek itself; trick: keyframe seek of fast forward / rewind */
+static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean trick)
 {
-    gint64 time_nanoseconds = (gint64)(seconds * GST_SECOND);
     GstSeekFlags flags = g_seek_flags;
     gboolean result = FALSE;
 
@@ -1938,6 +2128,11 @@ int backend_seek_absolute_snap(const double seconds, const int after)
     {
         /* the keyframe at or after the position (exteplayer3 "ga") */
         flags = (GstSeekFlags)(flags | GST_SEEK_FLAG_SNAP_AFTER);
+    }
+    if (trick)
+    {
+        flags = (GstSeekFlags)(flags | GST_SEEK_FLAG_KEY_UNIT | GST_SEEK_FLAG_TRICKMODE |
+                               GST_SEEK_FLAG_TRICKMODE_NO_AUDIO);
     }
     if (time_nanoseconds < 0)
     {
@@ -1950,7 +2145,74 @@ int backend_seek_absolute_snap(const double seconds, const int after)
                                GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE );
 
     memset(&g_eos_fix, 0, sizeof(g_eos_fix));
-    return ChangeSpeed(result, 1.0);
+    if (result)
+    {
+        g_last_pos_ms = GST_TIME_AS_MSECONDS(time_nanoseconds);
+        g_seek_target_pending = TRUE;
+        g_seek_busy = TRUE;
+        g_seek_busy_since = getTimestamp();
+    }
+    return result;
+}
+
+/* the last flush seek prerolled (ASYNC_DONE) or took too long: the newest
+ * seek that waited for it */
+static void seekDone(void)
+{
+    g_seek_busy = FALSE;
+    if (g_seek_pending_sec >= 0)
+    {
+        double sec = g_seek_pending_sec;
+        g_seek_pending_sec = -1.0;
+        doSeek((gint64)(sec * GST_SECOND), g_seek_pending_after, FALSE);
+    }
+}
+
+static void windStop(const gboolean seekBack)
+{
+    if (0 == g_wind_speed)
+    {
+        return;
+    }
+    g_wind_speed = 0;
+    g_seek_pending_sec = -1.0;
+    if (seekBack)
+    {
+        /* normal play from where the picture is (with audio again) */
+        doSeek(g_wind_target_ms * GST_MSECOND, 0, FALSE);
+    }
+    ChangeSpeed(TRUE, 1.0);
+}
+
+int backend_seek_absolute_snap(const double seconds, const int after)
+{
+    gint64 time_nanoseconds = (gint64)(seconds * GST_SECOND);
+
+    windStop(FALSE);
+    if (time_nanoseconds < 0)
+    {
+        time_nanoseconds = 0;
+    }
+    if (!g_playback_info.isReady)
+    {
+        /* before the preroll: taken like --start once it plays (dropped for
+         * a live stream; 0 is where it starts anyway) */
+        if (time_nanoseconds > 0)
+        {
+            g_start_sec = seconds;
+            g_last_pos_ms = GST_TIME_AS_MSECONDS(time_nanoseconds);
+        }
+        return 0;
+    }
+    if (g_seek_busy && getTimestamp() - g_seek_busy_since < 3000)
+    {
+        g_seek_pending_sec = time_nanoseconds / (double)GST_SECOND;
+        g_seek_pending_after = after;
+        g_last_pos_ms = GST_TIME_AS_MSECONDS(time_nanoseconds);
+        return ChangeSpeed(TRUE, 1.0);
+    }
+    g_seek_pending_sec = -1.0;
+    return ChangeSpeed(doSeek(time_nanoseconds, after, FALSE), 1.0);
 }
 
 int backend_seek_absolute(const double seconds)
@@ -1966,6 +2228,48 @@ int backend_set_start(const double seconds)
 
 int backend_set_speed(const float speed)
 {
+    if ((speed > 1.0f || speed < 0.0f) && g_playback_info.isReady)
+    {
+        /* fast forward (f<N>) / rewind (b<N>): a keyframe seek every 400 ms
+         * to start + speed x elapsed time (windTick) - a rate change does
+         * not work on the dvb sinks and rewind cannot work without a stop
+         * position. Not for a stream without a length (live). */
+        int64_t pos = 0;
+        if (noLength())
+        {
+            return -1;
+        }
+        if (0 != backend_query_position(&pos))
+        {
+            pos = g_last_pos_ms > 0 ? g_last_pos_ms : 0;
+        }
+        if (0 == g_wind_speed)
+        {
+            g_wind_start_ms = pos;
+            g_wind_target_ms = pos;
+        }
+        else
+        {
+            /* a new speed goes on from where the last one got */
+            g_wind_start_ms = g_wind_target_ms;
+        }
+        g_wind_speed = (int)speed;
+        g_wind_t0 = getTimestamp();
+        g_wind_last_tick = 0;
+        if (g_user_paused)
+        {
+            gst_element_set_state(g_gst_playbin, GST_STATE_PLAYING);
+            g_user_paused = FALSE;
+            g_playback_info.isPaused = 0;
+        }
+        return ChangeSpeed(TRUE, speed);
+    }
+    if (g_wind_speed && (1.0f == speed || 0.0f == speed))
+    {
+        windStop(TRUE);
+        return 0;
+    }
+
     GstSeekFlags seek_flags = 1.0 == speed ? g_seek_flags : GST_SEEK_FLAG_NONE;
 
     gboolean result = gst_element_seek( g_gst_playbin, speed,
@@ -1976,8 +2280,61 @@ int backend_set_speed(const float speed)
     return ChangeSpeed(result, speed);
 }
 
+static void windTick(void)
+{
+    gint64 now = getTimestamp();
+    gint64 target = 0;
+    gint64 end_ms = 0;
+    double length = 0.0;
+    gboolean last = FALSE;
+
+    if (0 == g_wind_speed || g_seek_busy || now - g_wind_last_tick < 400)
+    {
+        return;
+    }
+    g_wind_last_tick = now;
+    target = g_wind_start_ms + (gint64)g_wind_speed * (now - g_wind_t0);
+    if (0 == backend_query_duration(&length) && length > 0)
+    {
+        end_ms = (gint64)(length * 1000) - 1000;
+    }
+    if (target <= 0)
+    {
+        /* rewind reached the start: plays from there */
+        target = 0;
+        last = TRUE;
+    }
+    else if (end_ms > 0 && target >= end_ms)
+    {
+        /* never closer than 1 s to the end: plays the rest */
+        target = end_ms;
+        last = TRUE;
+    }
+    g_wind_target_ms = target;
+    if (last)
+    {
+        windStop(TRUE);
+        return;
+    }
+    doSeek(target * GST_MSECOND, 0, TRUE);
+}
+
+/* how long the main loop may wait for a command: shorter while winding */
+int backend_poll_interval_ms(void)
+{
+    /* closed captions: their pieces must reach the front end before the
+     * picture does */
+    if (g_wind_speed || g_seek_busy)
+    {
+        return 100; /* the next keyframe seek, a seek that waits */
+    }
+    return g_cc_enabled ? 250 : 1000;
+}
+
 int backend_query_position(int64_t *mseconds)
 {
+    gint64 pos_ms = -1;
+
     if(mseconds)
     {
         *mseconds = 0;
@@ -1988,28 +2345,22 @@ int backend_query_position(int64_t *mseconds)
         return -1;
     }
 
-    gboolean result = FALSE;
     GstState st;
     GstStateChangeReturn res = gst_element_get_state(g_gst_playbin, &st, 0, 0);
-    //fprintf(stderr, "{gst_element_get_state res[%d] st[%d] GST_STATE_CHANGE_SUCCESS[%d], GST_STATE_PLAYING[%d]\n}", (int)res, (int)st, GST_STATE_CHANGE_SUCCESS, GST_STATE_PLAYING) ;
+    /* also while paused: kc / kf jump from there (the decoder keeps its time) */
     if(GST_STATE_CHANGE_SUCCESS == res
-       && GST_STATE_PLAYING == st)
+       && (GST_STATE_PLAYING == st || GST_STATE_PAUSED == st))
     {
         GstFormat format    = GST_FORMAT_TIME;
         gint64 playbin_time = GST_CLOCK_TIME_NONE;
         gint64 decoder_time = GST_CLOCK_TIME_NONE;
+        gboolean from_sink  = FALSE;
 
-        result = gst_element_query_position(g_gst_playbin, format, &playbin_time);
+        gboolean result = gst_element_query_position(g_gst_playbin, format, &playbin_time);
         if(!result)
         {
             playbin_time = 0;
         }
-        /*
-        else
-        {
-            test(playbin_time);
-        }
-        */
         GstElement *timeSink = NULL;
         if (g_dvbAudioSink || g_dvbVideoSink)
         {
@@ -2035,14 +2386,19 @@ int backend_query_position(int64_t *mseconds)
         }
         if (timeSink)
         {
+            from_sink = TRUE;
             g_signal_emit_by_name(timeSink, "get-decoder-time", &decoder_time);
             gst_object_unref(timeSink);
             /* EOS fix start */
             gint64 timestamp = getTimestamp();
             if(0 == g_eos_fix.check_timestamp) g_eos_fix.check_timestamp = timestamp;
 
-            //fprintf(stderr, "{d:%lld p:%lld}\n", decoder_time, playbin_time);
-            if(decoder_time  == g_eos_fix.decoder_time &&
+            if (GST_STATE_PLAYING != st)
+            {
+                /* paused: standing still is right, the 10 s start again */
+                g_eos_fix.check_timestamp = timestamp;
+            }
+            else if(decoder_time  == g_eos_fix.decoder_time &&
                playbin_time  == g_eos_fix.playbin_time )
             {
                 if(10000 < (timestamp-g_eos_fix.check_timestamp) )
@@ -2067,33 +2423,65 @@ int backend_query_position(int64_t *mseconds)
             decoder_time = playbin_time;
         }
 
-        //fprintf(stderr, "{p:%lld result[%d]}\n", playbin_time, result);
         if (result && GST_FORMAT_TIME == format)
         {
-            result = FALSE;
-            if(GST_CLOCK_TIME_IS_VALID(decoder_time))
+            if (GST_CLOCK_TIME_IS_VALID(decoder_time) && (decoder_time > 0 || playbin_time < GST_SECOND))
             {
                 /* validate time from decoder */
                 gint64 diff = (decoder_time > playbin_time) ? decoder_time - playbin_time : playbin_time - decoder_time;
                 /* also for the DASH pipeline, whose position runs ahead by
                  * the download: it keeps out the value a dvb sink gives
                  * before its first frame (95442641 ms) */
-                if (GST_TIME_AS_SECONDS(diff) < 180)
+                /* paused or still prerolling after a seek: the decoder
+                 * keeps the old time, the target is where it is */
+                gboolean at_target = g_seek_target_pending && (GST_STATE_PAUSED == st || g_seek_busy);
+                if (GST_STATE_PAUSED == st && g_last_pos_ms < 0)
                 {
-                    result = TRUE;
-                    if(mseconds)
+                    /* the preroll before it ever played: the decoder still
+                     * has the time of the stream played before */
+                    pos_ms = GST_TIME_AS_MSECONDS(playbin_time);
+                }
+                else if (GST_TIME_AS_SECONDS(diff) < 180 && !at_target)
+                {
+                    pos_ms = GST_TIME_AS_MSECONDS(decoder_time);
+                    if (GST_STATE_PLAYING == st)
                     {
-                        *mseconds = (int)GST_TIME_AS_MSECONDS(decoder_time);
-                    }
-                    else
-                    {
-                        fprintf(stderr, "{\"J\":{\"ms\":%lld}}\n", (long long)GST_TIME_AS_MSECONDS(decoder_time));
+                        g_seek_target_pending = FALSE;
                     }
                 }
             }
+            else if (from_sink && isPlaybin() && playbin_time > 0)
+            {
+                /* the decoder gives no time (HiSilicon MP4, an audio decoder
+                 * that stays at 0): the pipeline position, as servicemp3 */
+                pos_ms = GST_TIME_AS_MSECONDS(playbin_time);
+            }
         }
     }
-    return result ? 0 : -1;
+
+    if (pos_ms >= 0)
+    {
+        g_last_pos_ms = pos_ms;
+    }
+    else if (g_last_pos_ms >= 0 && g_playback_info.isReady)
+    {
+        /* paused, just seeked (the decoder still has the old time) or no
+         * time for a moment: the last position or the seek target */
+        pos_ms = g_last_pos_ms;
+    }
+    if (pos_ms < 0)
+    {
+        return -1;
+    }
+    if(mseconds)
+    {
+        *mseconds = pos_ms;
+    }
+    else
+    {
+        fprintf(stderr, "{\"J\":{\"ms\":%lld}}\n", (long long)pos_ms);
+    }
+    return 0;
 }
 
 int backend_query_duration(double *length)

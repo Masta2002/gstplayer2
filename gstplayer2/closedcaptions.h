@@ -1,0 +1,578 @@
+/*
+ * CEA-608 closed captions (CC1) out of the video stream, as servicemp3 of
+ * openATV enigma2 does it: h264parse / h265parse / mpegvideoparse attach the
+ * A/53 caption data as GstVideoCaptionMeta, a probe on the dvb video sink's
+ * pad collects the byte pairs with their stream time, the main loop decodes
+ * them (cea608.c) and sends the text as PLAYBACK_SUBTITLE.
+ *
+ * The cues of a front end must not overlap (ServiceApp shows overlapping
+ * text cues together) and must arrive before their time. The sink reads
+ * ahead of the picture, so the decoding runs CC_REORDER_MS behind the newest
+ * video buffer and sends each text in pieces that end where the next change
+ * is or where the decoded data ends - the next piece starts there.
+ *
+ * The track appears in s_l as id CC_TRACK_ID ("CEA-608", "CC1") once caption
+ * data came; selecting it switches playbin's text stream off.
+ */
+#ifndef GSTPLAYER2_CLOSEDCAPTIONS_H
+#define GSTPLAYER2_CLOSEDCAPTIONS_H
+
+#include <gst/video/video.h>
+#include "cea608.h"
+
+/* the id exteplayer3 gives its CC1 track: front ends know it already */
+#define CC_TRACK_ID 65536
+#define CC_QUEUE_MAX 8192
+/* B frames: captions come in decode order, pairs are sorted by PTS once
+ * no earlier PTS can come any more */
+#define CC_REORDER_MS 300
+/* a caption that stays unchanged this long is taken off (as servicemp3) */
+#define CC_EXPIRE_MS 10000
+/* the shortest piece sent while a text stays */
+#define CC_PIECE_MS 500
+
+typedef struct
+{
+    gint64 ms;
+    guint16 pair;
+} CcPair_t;
+
+static GMutex g_cc_lock;
+static GstElement *g_cc_sink = NULL;     /* the sink the probe is on */
+static GstPad *g_cc_pad = NULL;
+static gulong g_cc_probe = 0;
+static GstSegment g_cc_segment;
+static gboolean g_cc_have_segment = FALSE;
+static GstClockTime g_cc_last_pts = GST_CLOCK_TIME_NONE;  /* for SEIs without a PTS */
+static GstClockTime g_cc_last_dts = GST_CLOCK_TIME_NONE;
+static CcPair_t *g_cc_queue = NULL;       /* sorted by ms */
+static guint g_cc_queued = 0;
+static gint64 g_cc_horizon = -1;          /* newest video buffer, stream ms */
+static gboolean g_cc_flushed = FALSE;     /* a flush came: reset in the main loop */
+static gint g_cc_seen = 0;                /* caption data came (atomic) */
+
+/* main thread only */
+static gboolean g_cc_enabled = FALSE;
+static Cea608Decoder g_cc_dec;
+static gchar g_cc_text[CEA608_TEXT_MAX];
+static gint64 g_cc_text_start = -1;       /* where the text began */
+static gint64 g_cc_sent_until = -1;       /* the end of the last piece */
+
+/* without a parser in front of the sink (MP4 avc goes to dvbvideosink as it
+ * is) nobody attaches the caption meta: the probe reads the A/53 SEI itself */
+static int g_cc_codec = 0;                /* 264, 265 or 0 (other) */
+static int g_cc_nal_len = 0;              /* avc / hvc length size, 0 = Annex B */
+static int g_cc_scan_misses = 0;          /* frames searched without captions */
+
+static void TracksMarkDirty(void);
+static void CcEnqueue(gint64 ms, guint16 pair);
+
+/* the video caps: codec and how the NAL units are framed */
+static void CcTakeCaps(GstCaps *caps)
+{
+    const GstStructure *s = (caps && gst_caps_get_size(caps) > 0) ? gst_caps_get_structure(caps, 0) : NULL;
+    const gchar *name = s ? gst_structure_get_name(s) : NULL;
+    GstBuffer *cd = NULL;
+    g_cc_codec = 0;
+    g_cc_nal_len = 0;
+    g_cc_scan_misses = 0;
+    if (!name)
+    {
+        return;
+    }
+    if (!strcmp(name, "video/x-h264"))
+    {
+        g_cc_codec = 264;
+    }
+    else if (!strcmp(name, "video/x-h265"))
+    {
+        g_cc_codec = 265;
+    }
+    if (g_cc_codec && gst_structure_get(s, "codec_data", GST_TYPE_BUFFER, &cd, NULL) && cd)
+    {
+        GstMapInfo map;
+        if (gst_buffer_map(cd, &map, GST_MAP_READ))
+        {
+            /* avcC: byte 4, hvcC: byte 21 - lengthSizeMinusOne in the low bits */
+            if (264 == g_cc_codec && map.size > 4)
+            {
+                g_cc_nal_len = (map.data[4] & 0x03) + 1;
+            }
+            else if (265 == g_cc_codec && map.size > 21)
+            {
+                g_cc_nal_len = (map.data[21] & 0x03) + 1;
+            }
+            gst_buffer_unmap(cd, &map);
+        }
+        gst_buffer_unref(cd); /* gst_structure_get gave a reference */
+    }
+}
+
+/* one SEI NAL (header removed, emulation prevention bytes still in it):
+ * the cc_data of user_data_registered_itu_t_t35 "GA94" type 3 */
+static gboolean CcSei(const guint8 *nal, gsize size, gint64 ms)
+{
+    guint8 rbsp[2048];
+    gsize n = 0, i, zeros = 0, pos = 0;
+    gboolean any = FALSE;
+    for (i = 0; i < size && n < sizeof(rbsp); ++i)
+    {
+        if (zeros >= 2 && 0x03 == nal[i])
+        {
+            zeros = 0;
+            continue; /* emulation prevention */
+        }
+        zeros = (0 == nal[i]) ? zeros + 1 : 0;
+        rbsp[n++] = nal[i];
+    }
+    while (pos + 2 <= n && 0x80 != rbsp[pos])
+    {
+        guint type = 0, len = 0;
+        while (pos < n && 0xFF == rbsp[pos])
+        {
+            type += 255;
+            ++pos;
+        }
+        if (pos >= n)
+        {
+            break;
+        }
+        type += rbsp[pos++];
+        while (pos < n && 0xFF == rbsp[pos])
+        {
+            len += 255;
+            ++pos;
+        }
+        if (pos >= n)
+        {
+            break;
+        }
+        len += rbsp[pos++];
+        if (pos + len > n)
+        {
+            break;
+        }
+        /* country 0xB5 (USA), provider 0x0031, "GA94", type 3 = cc_data */
+        if (4 == type && len >= 10 && 0xB5 == rbsp[pos] && 0x00 == rbsp[pos + 1] && 0x31 == rbsp[pos + 2] &&
+            !memcmp(rbsp + pos + 3, "GA94", 4) && 0x03 == rbsp[pos + 7])
+        {
+            guint count = rbsp[pos + 8] & 0x1F;
+            const guint8 *cc = rbsp + pos + 10;
+            guint16 pairs[32];
+            size_t k, got;
+            if (10 + count * 3 <= len)
+            {
+                got = cea608_extract_field1(CEA608_PAYLOAD_708_RAW, cc, count * 3, pairs, G_N_ELEMENTS(pairs));
+                for (k = 0; k < got; ++k)
+                {
+                    if (pairs[k] & 0x7f7f)
+                    {
+                        any = TRUE;
+                    }
+                    CcEnqueue(ms, pairs[k]);
+                }
+            }
+        }
+        pos += len;
+    }
+    return any;
+}
+
+/* the SEI NAL units of an access unit (lock held) */
+static gboolean CcScanAccessUnit(const guint8 *d, gsize size, gint64 ms)
+{
+    gsize pos = 0;
+    gboolean any = FALSE;
+    while (pos < size)
+    {
+        gsize start, len;
+        if (g_cc_nal_len > 0)
+        {
+            int k;
+            len = 0;
+            if (pos + (gsize)g_cc_nal_len > size)
+            {
+                break;
+            }
+            for (k = 0; k < g_cc_nal_len; ++k)
+            {
+                len = (len << 8) | d[pos + k];
+            }
+            start = pos + (gsize)g_cc_nal_len;
+            if (len > size - start)
+            {
+                break;
+            }
+            pos = start + len;
+        }
+        else
+        {
+            /* Annex B: from the start code to the next one */
+            gsize j;
+            while (pos + 3 <= size && !(0 == d[pos] && 0 == d[pos + 1] && 1 == d[pos + 2]))
+            {
+                ++pos;
+            }
+            if (pos + 3 > size)
+            {
+                break;
+            }
+            start = pos + 3;
+            for (j = start; j + 3 <= size && !(0 == d[j] && 0 == d[j + 1] && (1 == d[j + 2] || 0 == d[j + 2])); ++j)
+            {
+            }
+            if (j + 3 > size)
+            {
+                j = size;
+            }
+            len = j - start;
+            pos = j;
+        }
+        if (264 == g_cc_codec && len > 1 && 6 == (d[start] & 0x1F))
+        {
+            any |= CcSei(d + start + 1, len - 1, ms);
+        }
+        else if (265 == g_cc_codec && len > 2 && 39 == ((d[start] >> 1) & 0x3F))
+        {
+            any |= CcSei(d + start + 2, len - 2, ms);
+        }
+    }
+    return any;
+}
+
+static void CcSend(gint64 start, gint64 end)
+{
+    gchar *escaped = NULL;
+    if (!g_cc_enabled || '\0' == g_cc_text[0] || end <= start)
+    {
+        return;
+    }
+    escaped = json_escape(g_cc_text);
+    fprintf(stderr, "{\"PLAYBACK_SUBTITLE\":{\"start\":%lld, \"duration\":%lld, \"text\":\"%s\", \"cc\":1}}\n",
+            (long long)start, (long long)(end - start), escaped);
+    g_free(escaped);
+}
+
+static void CcResetDecoding(void)
+{
+    cea608_reset(&g_cc_dec);
+    g_cc_dec.changed = 0;
+    g_cc_text[0] = '\0';
+    g_cc_text_start = -1;
+    g_cc_sent_until = -1;
+}
+
+/* streaming thread: a pair in PTS order into the queue */
+static void CcEnqueue(gint64 ms, guint16 pair)
+{
+    guint i;
+    if (0 == (pair & 0x7f7f))
+    {
+        return; /* padding: a no-op for the decoder */
+    }
+    if (g_cc_queued >= CC_QUEUE_MAX)
+    {
+        return; /* keep what is about to be shown */
+    }
+    i = g_cc_queued;
+    while (i > 0 && g_cc_queue[i - 1].ms > ms)
+    {
+        g_cc_queue[i] = g_cc_queue[i - 1];
+        --i;
+    }
+    g_cc_queue[i].ms = ms;
+    g_cc_queue[i].pair = pair;
+    ++g_cc_queued;
+}
+
+static GstPadProbeReturn CcProbe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
+{
+    (void)pad;
+    (void)user_data;
+    if (info->type & GST_PAD_PROBE_TYPE_EVENT_BOTH)
+    {
+        GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
+        if (GST_EVENT_CAPS == GST_EVENT_TYPE(event))
+        {
+            GstCaps *caps = NULL;
+            gst_event_parse_caps(event, &caps);
+            g_mutex_lock(&g_cc_lock);
+            CcTakeCaps(caps);
+            g_mutex_unlock(&g_cc_lock);
+        }
+        else if (GST_EVENT_SEGMENT == GST_EVENT_TYPE(event))
+        {
+            const GstSegment *segment = NULL;
+            gst_event_parse_segment(event, &segment);
+            g_mutex_lock(&g_cc_lock);
+            gst_segment_copy_into(segment, &g_cc_segment);
+            g_cc_have_segment = TRUE;
+            g_mutex_unlock(&g_cc_lock);
+        }
+        else if (GST_EVENT_FLUSH_STOP == GST_EVENT_TYPE(event))
+        {
+            g_mutex_lock(&g_cc_lock);
+            g_cc_queued = 0;
+            g_cc_horizon = -1;
+            g_cc_last_pts = g_cc_last_dts = GST_CLOCK_TIME_NONE;
+            g_cc_flushed = TRUE;
+            g_mutex_unlock(&g_cc_lock);
+        }
+        return GST_PAD_PROBE_OK;
+    }
+    if (info->type & GST_PAD_PROBE_TYPE_BUFFER)
+    {
+        GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+        GstClockTime pts = GST_BUFFER_PTS(buffer);
+        GstClockTime dts = GST_BUFFER_DTS(buffer);
+        gpointer state = NULL;
+        GstMeta *meta = NULL;
+        gint64 ms = -1;
+        gboolean had_meta = FALSE;
+
+        g_mutex_lock(&g_cc_lock);
+        /* a parser may put the PTS only on the first NAL of an access unit:
+         * caption SEIs with the same DTS take its PTS (never the DTS itself,
+         * B frames differ) */
+        if (GST_CLOCK_TIME_IS_VALID(pts))
+        {
+            g_cc_last_pts = pts;
+            g_cc_last_dts = dts;
+        }
+        else if (GST_CLOCK_TIME_IS_VALID(dts) && dts == g_cc_last_dts)
+        {
+            pts = g_cc_last_pts;
+        }
+        if (GST_CLOCK_TIME_IS_VALID(pts) && g_cc_have_segment)
+        {
+            guint64 st = gst_segment_to_stream_time(&g_cc_segment, GST_FORMAT_TIME, pts);
+            if (GST_CLOCK_TIME_IS_VALID(st))
+            {
+                ms = (gint64)GST_TIME_AS_MSECONDS(st);
+                if (ms > g_cc_horizon)
+                {
+                    g_cc_horizon = ms;
+                }
+            }
+        }
+        while (ms >= 0 && (meta = gst_buffer_iterate_meta_filtered(buffer, &state, GST_VIDEO_CAPTION_META_API_TYPE)))
+        {
+            GstVideoCaptionMeta *cm = (GstVideoCaptionMeta *)meta;
+            guint16 pairs[64];
+            int type = -1;
+            size_t n, k;
+            had_meta = TRUE;
+            switch (cm->caption_type)
+            {
+            case GST_VIDEO_CAPTION_TYPE_CEA608_RAW:
+                type = CEA608_PAYLOAD_608_RAW;
+                break;
+            case GST_VIDEO_CAPTION_TYPE_CEA608_S334_1A:
+                type = CEA608_PAYLOAD_608_S334_1A;
+                break;
+            case GST_VIDEO_CAPTION_TYPE_CEA708_RAW:
+                type = CEA608_PAYLOAD_708_RAW;
+                break;
+            case GST_VIDEO_CAPTION_TYPE_CEA708_CDP:
+                type = CEA608_PAYLOAD_708_CDP;
+                break;
+            default:
+                break;
+            }
+            if (type < 0)
+            {
+                continue;
+            }
+            n = cea608_extract_field1(type, cm->data, cm->size, pairs, G_N_ELEMENTS(pairs));
+            for (k = 0; k < n; ++k)
+            {
+                if (pairs[k] & 0x7f7f)
+                {
+                    if (g_atomic_int_compare_and_exchange(&g_cc_seen, 0, 1))
+                    {
+                        TracksMarkDirty(); /* the CC1 track appears in s_l */
+                    }
+                }
+                CcEnqueue(ms, pairs[k]);
+            }
+        }
+        /* a stream without captions is not searched for ever: 300 frames
+         * (10 s and more) without any, and it stops */
+        if (!had_meta && ms >= 0 && g_cc_codec && (g_atomic_int_get(&g_cc_seen) || g_cc_scan_misses < 300))
+        {
+            GstMapInfo map;
+            if (gst_buffer_map(buffer, &map, GST_MAP_READ))
+            {
+                if (CcScanAccessUnit(map.data, map.size, ms))
+                {
+                    if (g_atomic_int_compare_and_exchange(&g_cc_seen, 0, 1))
+                    {
+                        TracksMarkDirty();
+                    }
+                }
+                else
+                {
+                    ++g_cc_scan_misses;
+                }
+                gst_buffer_unmap(buffer, &map);
+            }
+        }
+        g_mutex_unlock(&g_cc_lock);
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+static void CcDetach(void)
+{
+    if (g_cc_pad && g_cc_probe)
+    {
+        gst_pad_remove_probe(g_cc_pad, g_cc_probe);
+    }
+    g_cc_probe = 0;
+    if (g_cc_pad)
+    {
+        gst_object_unref(g_cc_pad);
+        g_cc_pad = NULL;
+    }
+    if (g_cc_sink)
+    {
+        gst_object_unref(g_cc_sink);
+        g_cc_sink = NULL;
+    }
+}
+
+/* the dvb video sink is known: the probe on its sink pad */
+static void CcAttach(GstElement *sink)
+{
+    if (!sink || sink == g_cc_sink)
+    {
+        return;
+    }
+    CcDetach();
+    if (!g_cc_queue)
+    {
+        g_cc_queue = g_new(CcPair_t, CC_QUEUE_MAX);
+    }
+    g_cc_pad = gst_element_get_static_pad(sink, "sink");
+    if (!g_cc_pad)
+    {
+        return;
+    }
+    g_cc_sink = GST_ELEMENT(gst_object_ref(sink));
+    g_cc_probe = gst_pad_add_probe(g_cc_pad, (GstPadProbeType)(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM |
+                                   GST_PAD_PROBE_TYPE_EVENT_FLUSH), CcProbe, NULL, NULL);
+}
+
+/* a new stream */
+static void CcReset(void)
+{
+    CcDetach();
+    g_mutex_lock(&g_cc_lock);
+    g_cc_queued = 0;
+    g_cc_horizon = -1;
+    g_cc_have_segment = FALSE;
+    g_cc_last_pts = g_cc_last_dts = GST_CLOCK_TIME_NONE;
+    g_cc_flushed = FALSE;
+    g_mutex_unlock(&g_cc_lock);
+    g_atomic_int_set(&g_cc_seen, 0);
+    g_cc_enabled = FALSE;
+    CcResetDecoding();
+}
+
+static gboolean CcAvailable(void)
+{
+    return g_atomic_int_get(&g_cc_seen) ? TRUE : FALSE;
+}
+
+static void CcEnable(const gboolean on)
+{
+    if (on && !g_cc_enabled)
+    {
+        /* decoding starts with the pairs still queued: the sink reads far
+         * ahead, what lies before the picture's position the front end
+         * drops as past */
+        CcResetDecoding();
+    }
+    g_cc_enabled = on;
+}
+
+/* main loop: decode what is safe and send the pieces of the text */
+static void CcTick(void)
+{
+    gint64 safe = -1;
+    gchar text[CEA608_TEXT_MAX];
+
+    if (!g_cc_queue)
+    {
+        return;
+    }
+    g_mutex_lock(&g_cc_lock);
+    if (g_cc_flushed)
+    {
+        g_cc_flushed = FALSE;
+        CcResetDecoding();
+    }
+    if (!g_cc_enabled)
+    {
+        /* not shown: nothing decoded (the sink may have read the whole
+         * file, the captions must still come once CC1 is chosen); only what
+         * lies well behind the picture goes, to keep room in the queue */
+        gint64 keep = (g_last_pos_ms > CC_EXPIRE_MS) ? g_last_pos_ms - CC_EXPIRE_MS : -1;
+        guint drop = 0;
+        while (keep >= 0 && drop < g_cc_queued && g_cc_queue[drop].ms < keep)
+        {
+            ++drop;
+        }
+        if (drop > 0)
+        {
+            g_cc_queued -= drop;
+            memmove(g_cc_queue, g_cc_queue + drop, g_cc_queued * sizeof(CcPair_t));
+        }
+        g_mutex_unlock(&g_cc_lock);
+        return;
+    }
+    if (g_cc_horizon >= 0)
+    {
+        safe = g_cc_horizon - CC_REORDER_MS;
+    }
+    while (safe >= 0 && g_cc_queued > 0 && g_cc_queue[0].ms <= safe)
+    {
+        CcPair_t p = g_cc_queue[0];
+        --g_cc_queued;
+        memmove(g_cc_queue, g_cc_queue + 1, g_cc_queued * sizeof(CcPair_t));
+        cea608_process_pair(&g_cc_dec, (guint8)(p.pair >> 8), (guint8)(p.pair & 0xff));
+        if (g_cc_dec.changed)
+        {
+            g_cc_dec.changed = 0;
+            cea608_build_text(&g_cc_dec, text, sizeof(text));
+            if (strcmp(text, g_cc_text))
+            {
+                /* the old text ends where the new one starts */
+                CcSend(g_cc_sent_until, p.ms);
+                g_strlcpy(g_cc_text, text, sizeof(g_cc_text));
+                g_cc_text_start = p.ms;
+                g_cc_sent_until = p.ms;
+            }
+        }
+    }
+    g_mutex_unlock(&g_cc_lock);
+
+    if (safe < 0 || '\0' == g_cc_text[0])
+    {
+        return;
+    }
+    if (safe - g_cc_text_start >= CC_EXPIRE_MS)
+    {
+        CcSend(g_cc_sent_until, g_cc_text_start + CC_EXPIRE_MS);
+        g_cc_text[0] = '\0';
+        g_cc_sent_until = g_cc_text_start + CC_EXPIRE_MS;
+        return;
+    }
+    if (safe - g_cc_sent_until >= CC_PIECE_MS)
+    {
+        CcSend(g_cc_sent_until, safe);
+        g_cc_sent_until = safe;
+    }
+}
+
+#endif

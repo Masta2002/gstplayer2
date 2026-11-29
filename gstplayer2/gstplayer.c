@@ -52,8 +52,9 @@ static int WaitForCommand()
     int nfds = 1;
 
     fd_set read_fd;
-    tv.tv_sec  = 1;
-    tv.tv_usec = 0;
+    /* 1 s, shorter while fast forward / rewind runs on its timer */
+    tv.tv_sec  = backend_poll_interval_ms() / 1000;
+    tv.tv_usec = (backend_poll_interval_ms() % 1000) * 1000;
 
     FD_ZERO(&read_fd);
     FD_SET(0, &read_fd);
@@ -172,9 +173,10 @@ static int HandleTracks(const char *argvBuff)
             {
                 /* the answer names the type by a constant, never by the input */
                 const char type = ('a' == argvBuff[0]) ? 'a' : 's';
-                int id = -1;
+                int id = -2;
                 sscanf(argvBuff+1, "%d", &id);
-                if(id >= 0)
+                /* s-1: subtitles off (also the closed captions), as exteplayer3 */
+                if(id >= 0 || ('s' == type && -1 == id))
                 {
                     commandRetVal = backend_set_track(type, id);
                     fprintf(stderr, "{\"%s\":{\"id\":%d,\"sts\":%d}}\n", ('a' == type) ? "a_s" : "s_s", id, commandRetVal);
@@ -222,7 +224,7 @@ int main(int argc,char* argv[])
 #if GST_VERSION_MAJOR < 1
     int ver = 20;
 #else
-    int ver = 10025;
+    int ver = 10026;
 #endif
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
@@ -407,6 +409,12 @@ int main(int argc,char* argv[])
             }
             case 'm':
             {
+                /* slow motion m<N>: 1/N of the speed */
+                int ratio = 0;
+                sscanf(argvBuff+1, "%d", &ratio);
+                commandRetVal = (ratio > 1) ? backend_set_speed(1.0f / (float)ratio) : backend_set_speed(1.0f);
+                fprintf(stderr, "{\"PLAYBACK_SLOWMOTION\":{\"speed\":%d, \"sts\":%d}}\n", ratio, commandRetVal);
+                break;
             }
             case 'f':
             {
@@ -419,6 +427,16 @@ int main(int argc,char* argv[])
             }
             case 'b':
             {
+                /* rewind b<N>: N times backwards (it fell through to "g") */
+                int speed = 0;
+                sscanf(argvBuff+1, "%d", &speed);
+                if (speed < 0)
+                {
+                    speed = -speed;
+                }
+                commandRetVal = (speed > 0) ? backend_set_speed(-(float)speed) : -1;
+                fprintf(stderr, "{\"PLAYBACK_FASTBACKWARD\":{\"speed\":%d, \"sts\":%d}}\n", speed, commandRetVal);
+                break;
             }
             case 'g':
             {

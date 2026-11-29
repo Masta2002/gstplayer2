@@ -97,6 +97,7 @@ int  backend_set_playbin3(const int enable);
 /* c_l: the chapter list (TOC) again */
 void backend_send_chapters(void);
 int  backend_set_speed(const float speed);
+int  backend_poll_interval_ms(void);
 int  backend_reset();
 int  backend_pause();
 int  backend_resume();
