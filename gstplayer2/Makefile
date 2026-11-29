@@ -9,14 +9,14 @@ PKG_CONFIG ?= pkg-config
 prefix     ?= /usr
 bindir     ?= $(prefix)/bin
 
-GST_PKGS   := gstreamer-1.0 gstreamer-pbutils-1.0
+GST_PKGS   := gstreamer-1.0 gstreamer-pbutils-1.0 gstreamer-video-1.0
 GST_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(GST_PKGS))
 GST_LIBS   := $(shell $(PKG_CONFIG) --libs $(GST_PKGS))
 
 PROG       ?= gstplayer2
 
-SRCS := gstplayer.c gst-backend.c
-HDRS := gst-backend.h tracks.h
+SRCS := gstplayer.c gst-backend.c cea608.c
+HDRS := gst-backend.h tracks.h closedcaptions.h cea608.h
 
 all: $(PROG)
 
