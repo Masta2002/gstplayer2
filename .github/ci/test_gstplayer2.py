@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10026
+VERSION = 10027
 FAILED = []
 
 

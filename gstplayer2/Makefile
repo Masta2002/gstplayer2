@@ -4,6 +4,8 @@
 #   make PROG=gstplayer2-asan CFLAGS=... another build next to it (CI: ASan)
 # CC, CFLAGS, CPPFLAGS, LDFLAGS and PKG_CONFIG come from the environment
 # (the OE cross toolchain sets them), WARNFLAGS adds the warnings of the CI.
+# CSTD: the language level, GNU C17 (every GCC of OE-A has it; the code is
+# also clean as GNU C23, the default of GCC 15).
 
 PKG_CONFIG ?= pkg-config
 prefix     ?= /usr
@@ -14,20 +16,21 @@ GST_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(GST_PKGS))
 GST_LIBS   := $(shell $(PKG_CONFIG) --libs $(GST_PKGS))
 
 PROG       ?= gstplayer2
+CSTD       ?= -std=gnu17
 
-SRCS := gstplayer.c gst-backend.c cea608.c
-HDRS := gst-backend.h tracks.h closedcaptions.h cea608.h
+SRCS := gstplayer.c gst-backend.c tracks.c closedcaptions.c cea608.c
+HDRS := gst-backend.h backend-internal.h cea608.h
 
 all: $(PROG)
 
 $(PROG): $(SRCS) $(HDRS)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I. $(GST_CFLAGS) $(SRCS) -o $@ $(LDFLAGS) $(GST_LIBS)
+	$(CC) $(CSTD) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I. $(GST_CFLAGS) $(SRCS) -o $@ $(LDFLAGS) $(GST_LIBS)
 
 install: $(PROG)
 	install -d $(DESTDIR)$(bindir)
 	install -m 0755 $(PROG) $(DESTDIR)$(bindir)/gstplayer2
 
 clean:
-	rm -f gstplayer2 gstplayer2-asan
+	rm -f gstplayer2 gstplayer2-asan gstplayer2-c23
 
 .PHONY: all install clean

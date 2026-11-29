@@ -14,14 +14,13 @@
  * The track appears in s_l as id CC_TRACK_ID ("CEA-608", "CC1") once caption
  * data came; selecting it switches playbin's text stream off.
  */
-#ifndef GSTPLAYER2_CLOSEDCAPTIONS_H
-#define GSTPLAYER2_CLOSEDCAPTIONS_H
-
+#include <stdio.h>
+#include <string.h>
 #include <gst/video/video.h>
+
+#include "backend-internal.h"
 #include "cea608.h"
 
-/* the id exteplayer3 gives its CC1 track: front ends know it already */
-#define CC_TRACK_ID 65536
 #define CC_QUEUE_MAX 8192
 /* B frames: captions come in decode order, pairs are sorted by PTS once
  * no earlier PTS can come any more */
@@ -52,7 +51,7 @@ static gboolean g_cc_flushed = FALSE;     /* a flush came: reset in the main loo
 static gint g_cc_seen = 0;                /* caption data came (atomic) */
 
 /* main thread only */
-static gboolean g_cc_enabled = FALSE;
+gboolean g_cc_enabled = FALSE;
 static Cea608Decoder g_cc_dec;
 static gchar g_cc_text[CEA608_TEXT_MAX];
 static gint64 g_cc_text_start = -1;       /* where the text began */
@@ -64,7 +63,6 @@ static int g_cc_codec = 0;                /* 264, 265 or 0 (other) */
 static int g_cc_nal_len = 0;              /* avc / hvc length size, 0 = Annex B */
 static int g_cc_scan_misses = 0;          /* frames searched without captions */
 
-static void TracksMarkDirty(void);
 static void CcEnqueue(gint64 ms, guint16 pair);
 
 /* the video caps: codec and how the NAL units are framed */
@@ -422,7 +420,7 @@ static GstPadProbeReturn CcProbe(GstPad *pad, GstPadProbeInfo *info, gpointer us
     return GST_PAD_PROBE_OK;
 }
 
-static void CcDetach(void)
+void CcDetach(void)
 {
     if (g_cc_pad && g_cc_probe)
     {
@@ -442,7 +440,7 @@ static void CcDetach(void)
 }
 
 /* the dvb video sink is known: the probe on its sink pad */
-static void CcAttach(GstElement *sink)
+void CcAttach(GstElement *sink)
 {
     if (!sink || sink == g_cc_sink)
     {
@@ -464,7 +462,7 @@ static void CcAttach(GstElement *sink)
 }
 
 /* a new stream */
-static void CcReset(void)
+void CcReset(void)
 {
     CcDetach();
     g_mutex_lock(&g_cc_lock);
@@ -479,12 +477,12 @@ static void CcReset(void)
     CcResetDecoding();
 }
 
-static gboolean CcAvailable(void)
+gboolean CcAvailable(void)
 {
     return g_atomic_int_get(&g_cc_seen) ? TRUE : FALSE;
 }
 
-static void CcEnable(const gboolean on)
+void CcEnable(const gboolean on)
 {
     if (on && !g_cc_enabled)
     {
@@ -497,7 +495,7 @@ static void CcEnable(const gboolean on)
 }
 
 /* main loop: decode what is safe and send the pieces of the text */
-static void CcTick(void)
+void CcTick(void)
 {
     gint64 safe = -1;
     gchar text[CEA608_TEXT_MAX];
@@ -574,5 +572,3 @@ static void CcTick(void)
         g_cc_sent_until = safe;
     }
 }
-
-#endif

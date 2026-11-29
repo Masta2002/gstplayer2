@@ -22,7 +22,7 @@ Based on:
 - https://github.com/OpenViX/enigma2/blob/master/lib/service/servicemp3.cpp
 */
 
-#include "gst-backend.h"
+#include "backend-internal.h"
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
@@ -33,7 +33,7 @@ Based on:
 #include <fcntl.h>
 #include <ctype.h>
 
-static GstElement *g_gst_playbin = NULL;
+GstElement *g_gst_playbin = NULL;
 static GstElement *g_dvbAudioSink   = NULL;
 static GstElement *g_dvbVideoSink   = NULL;
 static GstElement *g_subsink = NULL;
@@ -45,10 +45,10 @@ static GstPlayFlags g_playbin_flags = ( GST_PLAY_FLAG_VIDEO | GST_PLAY_FLAG_AUDI
 static GstPlayFlags g_playbin_flags = ( GST_PLAY_FLAG_VIDEO | GST_PLAY_FLAG_AUDIO | GST_PLAY_FLAG_NATIVE_VIDEO); // 0x47 - GST_PLAY_FLAG_TEXT;
 #endif
 
-static PlaybackInfo_t g_playback_info;
+PlaybackInfo_t g_playback_info;
 
 static gboolean g_is_local_file = 0;
-static gint64  g_duration = 0;
+gint64  g_duration = 0;
 static gchar  *g_filename = NULL;
 static gchar  *g_download_buffer_path = NULL;
 static guint64 g_ring_buffer_max_size = -0;
@@ -66,7 +66,7 @@ static gboolean g_is_live = TRUE;
 static gboolean g_buffering = FALSE;      /* below 100 % now */
 static gboolean g_buffer_paused = FALSE;  /* paused by the buffering, not by "p" */
 static gint g_buffer_ignore = 0;          /* messages after a resume that cannot pause */
-static gint64 g_last_pos_ms = -1;         /* last position, or the target of a seek */
+gint64 g_last_pos_ms = -1;         /* last position, or the target of a seek */
 /* a seek went to g_last_pos_ms and the decoder has not played from there
  * yet (while paused it keeps the old time) */
 static gboolean g_seek_target_pending = FALSE;
@@ -115,33 +115,9 @@ static struct
     gint64 playbin_time;
 } g_eos_fix;
 
-/* DASH pipeline (createDashPlaybackPipeline): the demuxer's pads show up
- * from its streaming thread, so everything below is guarded by g_dash_lock */
-static GMutex g_dash_lock;
-static struct
-{
-    GstElement *demux;
-    GstElement *vsink;
-    GstElement *asink;
-    const gchar *vsinkFactory;
-    const gchar *asinkFactory;
-    GPtrArray  *audioPads;      /* dashdemux audio_* pads in the order they appear */
-    gint        audioLinked;    /* index into audioPads of the played one, -1 none */
-    gint        audioWanted;    /* -i, taken at the start: g_audio_idx follows the
-                                 * linked set and changes while the pads show up */
-    gboolean    videoLinked;
-    gboolean    noMorePads;     /* every adaptation set has its pad */
-    GstElement *aQueue;         /* the audio branch queue ! parsebin [! capsfilter] ! asink, */
-    GstElement *aParse;         /* taken down for another audio set */
-    GstElement *aFilter;
-    gchar      *videoEncoding;
-    gchar      *audioEncoding;
-    gint        videoWidth;
-    gint        videoHeight;
-    guint       videoFrameRate; /* fps * 1000 like the playbin tracks */
-    gint        maxWidth;       /* -M, 0 = no limit */
-    gint        maxHeight;
-} g_dash = { .audioLinked = -1 };
+/* DASH pipeline: see DashState_t */
+GMutex g_dash_lock;
+DashState_t g_dash = { .audioLinked = -1 };
 
 /* --playbin3: playbin3 (decodebin3, stream collections, hlsdemux2 /
  * dashdemux2 when installed) for every URI instead of playbin and the own
@@ -149,13 +125,13 @@ static struct
 static int g_use_pb3 = 0;    /* 0 playbin, 1 playbin3 (--playbin3) */
 static gboolean g_is_pb3 = FALSE;
 
-/* tracks.h uses playbin properties; the DASH pipeline is a plain GstPipeline */
-static gboolean isPlaybin(void)
+/* tracks.c uses playbin properties; the DASH pipeline is a plain GstPipeline */
+gboolean isPlaybin(void)
 {
     return (g_gst_playbin && !g_is_pb3 && g_object_class_find_property(G_OBJECT_GET_CLASS(g_gst_playbin), "n-audio")) ? TRUE : FALSE;
 }
 
-static gboolean isPlaybin3(void)
+gboolean isPlaybin3(void)
 {
     return (g_gst_playbin && g_is_pb3) ? TRUE : FALSE;
 }
@@ -177,20 +153,10 @@ static gboolean noLength(void)
     return duration <= 0;
 }
 
-/* DASH pipeline: play another audio adaptation set (tracks.h "a<N>") */
-static int dashSwitchAudio(int i);
-/* playbin3: the stream collection of tracks.h */
-static void Pb3Reset(void);
-static void Pb3TakeCollection(GstMessage *msg);
-static void Pb3TakeSelected(GstMessage *msg);
-
-/* Include common functions */
-#include "closedcaptions.h"
-#include "tracks.h"
 
 /* return monotonic timestamp in miliseconds (the wall clock jumps when the
  * box syncs its time, which made the EOS fix stop playback) */
-static gint64 getTimestamp()
+static gint64 getTimestamp(void)
 {
     return g_get_monotonic_time() / 1000;
 }
@@ -236,7 +202,7 @@ static gint match_sinktype(const GValue *velement, const gchar *type)
     return strcmp(g_type_name(G_OBJECT_TYPE(element)), type);
 }
 
-static void InfoStructChanged()
+static void InfoStructChanged(void)
 {
     PlaybackInfo_t *ptrP = &g_playback_info;
 
@@ -289,21 +255,17 @@ static int ChangeSpeed(const gboolean result, const float fSpeed)
     return -1;
 }
 
-static void gstCBsubtitleAvail(GstElement *subsink, GstBuffer *buffer, gpointer user_data)
+static void gstCBsubtitleAvail(GstElement *subsink, GstBuffer *buffer, G_GNUC_UNUSED gpointer user_data)
 {
     if (!buffer)
         return;
 
     /* picture subtitles are taken only so they do not stop the stream */
-    GstPad *pad = gst_element_get_static_pad(subsink, "sink");
-    GstCaps *caps = pad ? gst_pad_get_current_caps(pad) : NULL;
+    g_autoptr(GstPad) pad = gst_element_get_static_pad(subsink, "sink");
+    g_autoptr(GstCaps) caps = pad ? gst_pad_get_current_caps(pad) : NULL;
     gboolean text = TRUE;
     if (caps && gst_caps_get_size(caps) > 0)
         text = g_str_has_prefix(gst_structure_get_name(gst_caps_get_structure(caps, 0)), "text/");
-    if (caps)
-        gst_caps_unref(caps);
-    if (pad)
-        gst_object_unref(pad);
     if (!text)
     {
         gst_buffer_unref(buffer);
@@ -345,7 +307,7 @@ static void gstCBsubsinkSync(GObject *subsink, GParamSpec *pspec, gpointer user_
         g_object_set(subsink, "sync", FALSE, NULL);
 }
 
-static void gstAboutToFinishCallback(GstElement* object, gpointer userdata)
+static void gstAboutToFinishCallback(G_GNUC_UNUSED GstElement* object, G_GNUC_UNUSED gpointer userdata)
 {
     //g_playback_info.isPlaying = 0;
 
@@ -354,7 +316,7 @@ static void gstAboutToFinishCallback(GstElement* object, gpointer userdata)
      */
 }
 
-static void gsElementAddedCallback(GstBin *bin, GstElement *element, gpointer data)
+static void gsElementAddedCallback(G_GNUC_UNUSED GstBin *bin, GstElement *element, gpointer data)
 {
 
     gchar *elementname = gst_element_get_name(element);
@@ -454,7 +416,7 @@ static void gstApplyHttpHeaders(GstElement *element)
         {
             /* one entry: souphttpsrc sends each entry as its own Cookie
              * value, so "a=1; b=2" must not be split (and never at ',') */
-            gchar *cookies[] = { (gchar *) val, NULL };
+            const gchar *cookies[] = { val, NULL };
             g_object_set(element, "cookies", cookies, NULL);
         }
         else
@@ -470,7 +432,8 @@ static void gstApplyHttpHeaders(GstElement *element)
     gst_structure_free(extraHeaders);
 }
 
-static void gstSourceChangedCallback(GObject *object, GParamSpec *pspec, gpointer data)
+static void gstSourceChangedCallback(G_GNUC_UNUSED GObject *object, G_GNUC_UNUSED GParamSpec *pspec,
+                                     G_GNUC_UNUSED gpointer data)
 {
     GstElement* element = NULL;
 
@@ -500,7 +463,8 @@ static void gstSetupIFDSrc(GstElement *element)
     g_object_set(G_OBJECT(g_gstIFDSrc), "is_live", g_is_live, NULL);
 }
 
-static void gstDeepElementAddedCallback(GstBin *bin, GstBin *subBin, GstElement *element, gpointer data)
+static void gstDeepElementAddedCallback(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element,
+                                        G_GNUC_UNUSED gpointer data)
 {
     gstApplyHttpHeaders(element);
     if (g_iptv_download_timeout > 0)
@@ -509,7 +473,8 @@ static void gstDeepElementAddedCallback(GstBin *bin, GstBin *subBin, GstElement 
     }
 }
 
-static GstBusSyncReply gstBusSyncHandler(GstBus *bus, GstMessage *message, gpointer user_data)
+static GstBusSyncReply gstBusSyncHandler(G_GNUC_UNUSED GstBus *bus, G_GNUC_UNUSED GstMessage *message,
+                                         G_GNUC_UNUSED gpointer user_data)
 {
     if(0 < g_sfd)
     {
@@ -618,13 +583,10 @@ static void RadioTitleSend(void)
         a = g_strdup(g_radio_artist ? g_radio_artist : "");
     }
     {
-        gchar *ert = json_escape(rt);
-        gchar *et = json_escape(t);
-        gchar *ea = json_escape(a);
+        g_autofree gchar *ert = json_escape(rt);
+        g_autofree gchar *et = json_escape(t);
+        g_autofree gchar *ea = json_escape(a);
         line = g_strdup_printf("{\"m_t\":{\"rt\":\"%s\",\"t\":\"%s\",\"a\":\"%s\"}}", ert, et, ea);
-        g_free(ert);
-        g_free(et);
-        g_free(ea);
     }
     if (g_strcmp0(line, g_radio_line))
     {
@@ -680,7 +642,7 @@ static void RadioReset(void)
     g_chapters_line = NULL;
 }
 
-static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
+static gboolean gstBusCall(G_GNUC_UNUSED GstBus *bus, GstMessage *msg)
 {
     switch (GST_MESSAGE_TYPE(msg))
     {
@@ -863,7 +825,7 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
             const GstStructure *details = NULL;
             guint http = 0;
             const gchar *domain = "other";
-            gchar *src = GST_MESSAGE_SRC(msg) ? gst_object_get_name(GST_MESSAGE_SRC(msg)) : NULL;
+            g_autofree gchar *src = GST_MESSAGE_SRC(msg) ? gst_object_get_name(GST_MESSAGE_SRC(msg)) : NULL;
             gboolean fatal = TRUE;
 
             gst_message_parse_error(msg, &err, &debug);
@@ -898,13 +860,10 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
                 fatal = FALSE;
             }
 
-            gchar *escapedMsg = json_escape(err->message);
-            gchar *escapedSrc = json_escape(src ? src : "");
+            g_autofree gchar *escapedMsg = json_escape(err->message);
+            g_autofree gchar *escapedSrc = json_escape(src ? src : "");
             fprintf(stderr, "{\"GST_ERROR\":{\"msg\":\"%s\",\"code\":%i,\"domain\":\"%s\",\"src\":\"%s\",\"http\":%u,\"fatal\":%d}}\n",
                     escapedMsg, err->code, domain, escapedSrc, http, fatal ? 1 : 0);
-            g_free(escapedMsg);
-            g_free(escapedSrc);
-            g_free(src);
             g_error_free(err);
 
             if (fatal)
@@ -992,10 +951,9 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
                         mcaps = gst_structure_get_name(gst_caps_get_structure(detail, 0));
                     }
                 }
-                gchar *escapedDesc = json_escape(description);
+                g_autofree gchar *escapedDesc = json_escape(description);
                 fprintf(stderr, "{\"GST_MISSING_PLUGIN\":{\"msg\":\"%s\",\"type\":\"%s\",\"caps\":\"%s\"}}\n",
                         escapedDesc, mtype ? mtype : "", mcaps);
-                g_free(escapedDesc);
                 if (detail)
                 {
                     gst_caps_unref(detail);
@@ -1118,9 +1076,8 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
                 gst_structure_get_clock_time(msgstruct, "start", &start);
                 gst_structure_get_clock_time(msgstruct, "duration", &duration);
                 text = gst_structure_get_string(msgstruct, "text");
-                gchar *escapedText = json_escape(text);
+                g_autofree gchar *escapedText = json_escape(text);
                 fprintf(stderr, "{\"PLAYBACK_SUBTITLE\":{\"start\":%lld, \"duration\":%lld, \"text\":\"%s\"}}\n", (long long)GST_TIME_AS_MSECONDS(start), (long long)GST_TIME_AS_MSECONDS(duration), escapedText);
-                g_free(escapedText);
             }
         }
         break;
@@ -1132,7 +1089,7 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
     return TRUE;
 }
 
-void backend_gst_poll()
+void backend_gst_poll(void)
 {
     GstBus *bus = gst_pipeline_get_bus(GST_PIPELINE(g_gst_playbin));
     GstMessage *message = NULL;
@@ -1161,7 +1118,7 @@ void backend_gst_poll()
     CcTick();
 }
 
-const PlaybackInfo_t* backend_get_playback_info()
+const PlaybackInfo_t* backend_get_playback_info(void)
 {
     return &g_playback_info;
 }
@@ -1239,7 +1196,7 @@ static void dashStoreVideoCaps(const GstStructure *s)
 
 /* dashdemux switches representations (720p -> 1080p) on the same pad: keep
  * the size of the played video up to date */
-static GstPadProbeReturn dashVideoCapsProbe(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+static GstPadProbeReturn dashVideoCapsProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, G_GNUC_UNUSED gpointer data)
 {
     GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
     if (event && GST_EVENT_CAPS == GST_EVENT_TYPE(event))
@@ -1312,20 +1269,18 @@ static void dashParsedPadAdded(GstElement *parsebin, GstPad *pad, gpointer data)
     /* keep the stream formats the hardware sinks got before */
     if (isVideo && !strcmp(media, "video/x-h264"))
     {
-        GstCaps *fcaps = gst_caps_from_string("video/x-h264,stream-format=avc,alignment=au");
+        g_autoptr(GstCaps) fcaps = gst_caps_from_string("video/x-h264,stream-format=avc,alignment=au");
         filter = gst_element_factory_make("capsfilter", NULL);
         g_object_set(G_OBJECT(filter), "caps", fcaps, NULL);
-        gst_caps_unref(fcaps);
     }
     else if (!isVideo && !strcmp(media, "audio/mpeg"))
     {
         gint mpegversion = 0;
         if (gst_structure_get_int(s, "mpegversion", &mpegversion) && 4 == mpegversion)
         {
-            GstCaps *fcaps = gst_caps_from_string("audio/mpeg,mpegversion=4,framed=true,stream-format=raw");
+            g_autoptr(GstCaps) fcaps = gst_caps_from_string("audio/mpeg,mpegversion=4,framed=true,stream-format=raw");
             filter = gst_element_factory_make("capsfilter", NULL);
             g_object_set(G_OBJECT(filter), "caps", fcaps, NULL);
-            gst_caps_unref(fcaps);
         }
     }
 
@@ -1419,7 +1374,7 @@ static void dashLinkBranch(GstPad *pad, gboolean isVideo)
 
 /* remember the language of an audio adaptation set: later tag events on
  * a played pad replace the one that carried it */
-static GstPadProbeReturn dashTagProbe(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+static GstPadProbeReturn dashTagProbe(GstPad *pad, GstPadProbeInfo *info, G_GNUC_UNUSED gpointer data)
 {
     GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
     if (event && GST_EVENT_TAG == GST_EVENT_TYPE(event) && !g_object_get_data(G_OBJECT(pad), "e2i-lang"))
@@ -1442,7 +1397,7 @@ static GstPadProbeReturn dashTagProbe(GstPad *pad, GstPadProbeInfo *info, gpoint
  * first) get played; the others stay unlinked, so the demuxer stops
  * downloading them.
  */
-static void dashDemuxPadAdded(GstElement *demux, GstPad *pad, gpointer data)
+static void dashDemuxPadAdded(G_GNUC_UNUSED GstElement *demux, GstPad *pad, G_GNUC_UNUSED gpointer data)
 {
     const gchar *name = GST_PAD_NAME(pad);
     gboolean linkVideo = FALSE;
@@ -1475,7 +1430,7 @@ static void dashDemuxPadAdded(GstElement *demux, GstPad *pad, gpointer data)
     TracksMarkDirty();
 }
 
-static void dashDemuxNoMorePads(GstElement *demux, gpointer data)
+static void dashDemuxNoMorePads(G_GNUC_UNUSED GstElement *demux, G_GNUC_UNUSED gpointer data)
 {
     GstPad *pad = NULL;
 
@@ -1504,7 +1459,7 @@ static void dashDemuxNoMorePads(GstElement *demux, gpointer data)
  * and a flush seek to the current position makes dashdemux download the
  * newly linked stream from there. Main thread.
  */
-static int dashSwitchAudio(int i)
+int dashSwitchAudio(int i)
 {
     GstPad *newPad = NULL;
     GstPad *oldPad = NULL;
@@ -1774,14 +1729,13 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
     {
         /* compressed streams to the receiver's sinks, no software decoders
          * for what the sinks take */
-        GstCaps *stop = Pb3StopCaps(videosink, audiosink);
+        g_autoptr(GstCaps) stop = Pb3StopCaps(videosink, audiosink);
         GstElement *udb = gst_bin_get_by_name(GST_BIN(g_gst_playbin), "uridecodebin3");
         if (udb)
         {
             g_object_set(G_OBJECT(udb), "caps", stop, NULL);
             gst_object_unref(udb);
         }
-        gst_caps_unref(stop);
         /* no NATIVE_AUDIO (like playbin): audio decoded in software (Vorbis
          * gives F32) still needs audioconvert in front of dvbaudiosink */
         g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(Pb3ElementAdded), NULL);
@@ -1956,7 +1910,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
     return -1;
 }
 
-int backend_stop()
+int backend_stop(void)
 {
     int ret = 0;
     if (g_dvbAudioSink)
@@ -2010,7 +1964,7 @@ int backend_stop()
     return ret;
 }
 
-int backend_pause()
+int backend_pause(void)
 {
     int sts = 0;
     windStop(FALSE);
@@ -2063,7 +2017,7 @@ static void pauseCheck(void)
     }
 }
 
-int backend_resume()
+int backend_resume(void)
 {
     int sts = 0;
     if (g_playback_info.isReady)
@@ -2094,7 +2048,7 @@ int backend_resume()
     return sts;
 }
 
-int backend_reset()
+int backend_reset(void)
 {
     gboolean result = gst_element_seek( g_gst_playbin, 1.0,
                                         GST_FORMAT_TIME,
@@ -2102,20 +2056,6 @@ int backend_reset()
                                         GST_SEEK_TYPE_SET, 0,
                                         GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE );
     return ChangeSpeed(result, 1.0);
-}
-
-int backend_seek(const double seconds)
-{
-    /*
-    gint64 time_nanoseconds = (gint64)(seconds * GST_SECOND);
-    gboolean result = gst_element_seek( g_gst_playbin, 1.0,
-                                        GST_FORMAT_TIME,
-                                        g_seek_flags,
-                                        GST_SEEK_TYPE_CUR, time_nanoseconds,
-                                        GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE );
-    return ChangeSpeed(result, 1.0);
-    */
-    return -1;
 }
 
 /* the flush seek itself; trick: keyframe seek of fast forward / rewind */
@@ -2514,7 +2454,7 @@ int backend_query_duration(double *length)
     return 0;
 }
 
-void backend_deinit()
+void backend_deinit(void)
 {
     backend_stop();
     g_sfd = -1;
@@ -2537,9 +2477,9 @@ int backend_set_dash_max_video(const int width, const int height)
     return 0;
 }
 
-int backend_set_is_live(const uint8_t live)
+int backend_set_is_live(const gboolean live)
 {
-    g_is_live = live > 0 ? TRUE : FALSE;
+    g_is_live = live ? TRUE : FALSE;
     if (NULL != g_gstIFDSrc)
     {
         g_object_set(G_OBJECT(g_gstIFDSrc), "is_live", g_is_live, NULL);

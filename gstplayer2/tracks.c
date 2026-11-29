@@ -1,8 +1,11 @@
-#ifndef GST_TRACKS_COMMON_FUNCTIONS
-#define GST_TRACKS_COMMON_FUNCTIONS
+/*
+ * Tracks: the audio / video / subtitle lists and the current tracks as
+ * JSON, the switches, playbin3's stream collection.
+ */
+#include "backend-internal.h"
 
-#include "gst-backend.h"
-
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -82,7 +85,7 @@ static struct
 
 static TrackDescription_t* ReportCurrentTrack(const char type, gboolean force);
 
-static TrackDescription_t* GetVideoTrackForUpdate()
+static TrackDescription_t* GetVideoTrackForUpdate(void)
 {
     /* the list skips streams without caps, g_video_idx is the playbin index */
     int i;
@@ -96,7 +99,7 @@ static TrackDescription_t* GetVideoTrackForUpdate()
     return NULL;
 }
 
-void UpdateVideoTrackInf_1(const int aspect, const int width, const int height)
+void UpdateVideoTrackInf_1(G_GNUC_UNUSED const int aspect, const int width, const int height)
 {
     TrackDescription_t *pVidTrack = GetVideoTrackForUpdate();
     g_video_sink_inf.width = width;
@@ -136,7 +139,7 @@ void UpdateVideoTrackInf_3(const unsigned int progressive)
 static int g_audio_switch_deferred = -2;
 static int g_text_switch_deferred = -2;
 
-static void TracksMarkDirty(void)
+void TracksMarkDirty(void)
 {
     /* one wake-up per batch of changes; the main loop reads the tracks */
     if (g_atomic_int_compare_and_exchange(&g_tracks_dirty, 0, 1) && g_gst_playbin)
@@ -146,7 +149,7 @@ static void TracksMarkDirty(void)
     }
 }
 
-static void TracksCapsNotify(GObject *pad, GParamSpec *pspec, gpointer data)
+static void TracksCapsNotify(G_GNUC_UNUSED GObject *pad, G_GNUC_UNUSED GParamSpec *pspec, G_GNUC_UNUSED gpointer data)
 {
     TracksMarkDirty();
 }
@@ -164,7 +167,7 @@ static void TracksWatchCaps(GstPad *pad)
 }
 
 /* fps * 1000 as the dvb sinks report it (30000/1001 -> 29970) */
-static guint TracksFrameRate(const GstStructure *str)
+guint TracksFrameRate(const GstStructure *str)
 {
     gint num = 0;
     gint denom = 0;
@@ -287,7 +290,7 @@ static gchar *AudioExtra(const GstStructure *s, GstTagList *tags)
     const gchar *desc = AudioDescription(s);
     const gchar *tagDesc = NULL;
     gboolean decoded = FALSE;
-    gchar *et = json_escape(title ? title : "");
+    g_autofree gchar *et = json_escape(title ? title : "");
     gchar *ed = NULL;
     gchar *out = NULL;
     if (s && !strcmp(gst_structure_get_name(s), "audio/x-raw") && NULL != (tagDesc = AudioDescriptionFromTag(codec)))
@@ -313,7 +316,7 @@ static gchar *AudioExtra(const GstStructure *s, GstTagList *tags)
         if (format && (format[0] == 'S' || format[0] == 'U' || format[0] == 'F'))
         {
             /* S16LE, S24_32BE, F32LE, ... */
-            bps = atoi(format + 1);
+            bps = (int)strtol(format + 1, NULL, 10); /* the leading digits */
         }
         if (decoded)
         {
@@ -324,7 +327,6 @@ static gchar *AudioExtra(const GstStructure *s, GstTagList *tags)
                           channels, ed, et, rate, TagBitrate(tags), ChannelLayout(channels), bps);
     g_free(title);
     g_free(codec);
-    g_free(et);
     g_free(ed);
     return out;
 }
@@ -393,24 +395,24 @@ static gchar *VideoExtra(const GstStructure *s, GstTagList *tags)
 static gchar *SubtitleExtra(GstTagList *tags)
 {
     gchar *title = TagString(tags, GST_TAG_TITLE);
-    gchar *et = json_escape(title ? title : "");
+    g_autofree gchar *et = json_escape(title ? title : "");
     gchar *out = g_strdup_printf(",\"f\":0,\"t\":\"%s\"", et);
     g_free(title);
-    g_free(et);
     return out;
 }
 
-static void TracksStreamsChangedCallback(GstElement *playbin, gpointer data)
+static void TracksStreamsChangedCallback(G_GNUC_UNUSED GstElement *playbin, G_GNUC_UNUSED gpointer data)
 {
     TracksMarkDirty();
 }
 
-static void TracksTagsChangedCallback(GstElement *playbin, gint stream, gpointer data)
+static void TracksTagsChangedCallback(G_GNUC_UNUSED GstElement *playbin, G_GNUC_UNUSED gint stream,
+                                      G_GNUC_UNUSED gpointer data)
 {
     TracksMarkDirty();
 }
 
-static void TracksConnectPlaybin(GstElement *playbin)
+void TracksConnectPlaybin(GstElement *playbin)
 {
     g_signal_connect(playbin, "audio-changed", G_CALLBACK(TracksStreamsChangedCallback), NULL);
     g_signal_connect(playbin, "video-changed", G_CALLBACK(TracksStreamsChangedCallback), NULL);
@@ -420,7 +422,7 @@ static void TracksConnectPlaybin(GstElement *playbin)
     g_signal_connect(playbin, "text-tags-changed", G_CALLBACK(TracksTagsChangedCallback), NULL);
 }
 
-static void TracksReset(void)
+void TracksReset(void)
 {
     g_audio_switch_deferred = -2;
     g_text_switch_deferred = -2;
@@ -458,7 +460,7 @@ static GPtrArray *g_pb3_selected = NULL;   /* stream ids (gchar *) playbin3 play
  * parser tags once the stream plays */
 static GHashTable *g_pb3_lang = NULL;
 
-static void Pb3Reset(void)
+void Pb3Reset(void)
 {
     if (g_pb3_lang)
     {
@@ -561,25 +563,25 @@ static int Pb3Select(GstStreamType type, int n)
         }
         if (s && !(gst_stream_get_stream_type(s) & type))
         {
-            ids = g_list_append(ids, (gpointer)id);
+            ids = g_list_append(ids, g_strdup(id));
         }
     }
     if (!g_pb3_selected && type != GST_STREAM_TYPE_VIDEO && Pb3Stream(GST_STREAM_TYPE_VIDEO, 0))
     {
         /* nothing selected yet (-i before the first streams-selected): keep
          * the video, the default selection would have it */
-        ids = g_list_append(ids, (gpointer)gst_stream_get_stream_id(Pb3Stream(GST_STREAM_TYPE_VIDEO, 0)));
+        ids = g_list_append(ids, g_strdup(gst_stream_get_stream_id(Pb3Stream(GST_STREAM_TYPE_VIDEO, 0))));
     }
     if (want)
     {
-        ids = g_list_append(ids, (gpointer)gst_stream_get_stream_id(want));
+        ids = g_list_append(ids, g_strdup(gst_stream_get_stream_id(want)));
     }
     if (!ids)
     {
         return -1;
     }
     gst_element_send_event(g_gst_playbin, gst_event_new_select_streams(ids));
-    g_list_free(ids);
+    g_list_free_full(ids, g_free); /* the event copied the ids */
     return 0;
 }
 
@@ -603,7 +605,7 @@ static gchar *Pb3Lang(GstStream *s, GstTagList *tags)
     return lang;
 }
 
-static void Pb3TakeCollection(GstMessage *msg)
+void Pb3TakeCollection(GstMessage *msg)
 {
     GstStreamCollection *collection = NULL;
     gst_message_parse_stream_collection(msg, &collection);
@@ -629,7 +631,7 @@ static void Pb3TakeCollection(GstMessage *msg)
     }
 }
 
-static void Pb3TakeSelected(GstMessage *msg)
+void Pb3TakeSelected(GstMessage *msg)
 {
     guint i;
     guint n = gst_message_streams_selected_get_size(msg);
@@ -891,7 +893,7 @@ static int SelectSubtitleTrack(unsigned int i)
 }
 
 
-static int SelectAudioStream(int i)
+int SelectAudioStream(int i)
 {
     int n_audio = 0;
     g_object_get (G_OBJECT (g_gst_playbin), "n-audio", &n_audio, NULL);
@@ -966,7 +968,7 @@ static int SelectAudioTrack(unsigned int i)
 }
 
 /* the pipeline reached PLAYING: switches that had to wait */
-static void TracksApplyDeferred(void)
+void TracksApplyDeferred(void)
 {
     int i;
     if (!isPlaybin())
@@ -1005,7 +1007,7 @@ static int SetStr(char **set, const char *val)
     return ret;
 }
 
-static void FillAudioTracks()
+static void FillAudioTracks(void)
 {
     gint i = 0;
     gint n_audio = 0;
@@ -1151,7 +1153,7 @@ static gboolean TrackListReady(const int num, const int total, gint64 *since)
     return (now - *since >= 2000) ? TRUE : FALSE;
 }
 
-static void FillVideoTracks()
+static void FillVideoTracks(void)
 {
     GstPad *videopad = NULL;
     int n_video = 0;
@@ -1216,7 +1218,7 @@ static void FillVideoTracks()
                         TrackDescription_t *track = &g_video_tracks[j];
                         track->Id = i;
                         SetStr(&(track->Name), "und");
-                        SetStr(&(track->Encoding), (char *)g_type);
+                        SetStr(&(track->Encoding), g_type);
 
                         gst_structure_get_int(str, "width",  &track->width);
                         gst_structure_get_int(str, "height", &track->height);
@@ -1266,7 +1268,7 @@ static void FillVideoTracks()
     }
 }
 
-static void FillSubtitlesTracks()
+static void FillSubtitlesTracks(void)
 {
     gint i = 0;
     gint n_subtitles = 0;
@@ -1367,12 +1369,10 @@ static gchar* TracksListLine(const char type, const TrackDescription_t *pTracks,
     g_string_append_printf(out, "{\"%c_l\": [", type);
     for (i = 0; i < num; ++i)
     {
-        gchar *e = json_escape(pTracks[i].Encoding);
-        gchar *n = json_escape(pTracks[i].Name);
+        g_autofree gchar *e = json_escape(pTracks[i].Encoding);
+        g_autofree gchar *n = json_escape(pTracks[i].Name);
         g_string_append_printf(out, "%s{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"%s}", (0 < i) ? ", " : "", pTracks[i].Id, e, n,
                                pTracks[i].Extra ? pTracks[i].Extra : "");
-        g_free(e);
-        g_free(n);
     }
     g_string_append(out, "]}");
     return g_string_free(out, FALSE);
@@ -1422,7 +1422,7 @@ static void TrackLineSend(const int slot, gchar *line, const gboolean force)
  * A track chosen before the list was known (-i, or "a<N>" too early) is
  * selected once the list is there.
  */
-static void TracksRefresh(void)
+void TracksRefresh(void)
 {
     int wanted = -1;
 
@@ -1478,14 +1478,14 @@ static void TracksRefresh(void)
 }
 
 /* the stream runs: look at the tracks again 0.5, 1.5, 3.5, ... 31.5 s later */
-static void TracksStartRetries(void)
+void TracksStartRetries(void)
 {
     g_tracks_retry_step = 500;
     g_tracks_retry_at = g_get_monotonic_time() / 1000 + g_tracks_retry_step;
 }
 
 /* main loop, after the bus messages */
-static void TracksPoll(void)
+void TracksPoll(void)
 {
     gboolean due = g_atomic_int_compare_and_exchange(&g_tracks_dirty, 1, 0);
     if (g_tracks_retry_at > 0)
@@ -1588,8 +1588,8 @@ static TrackDescription_t* ReportCurrentTrack(const char type, gboolean force)
 
     if (NULL != track)
     {
-        gchar *e = json_escape(track->Encoding);
-        gchar *n = json_escape(track->Name);
+        g_autofree gchar *e = json_escape(track->Encoding);
+        g_autofree gchar *n = json_escape(track->Name);
         gchar *line = NULL;
         if ('a' == type || 's' == type)
         {
@@ -1603,8 +1603,6 @@ static TrackDescription_t* ReportCurrentTrack(const char type, gboolean force)
                                    track->Extra ? track->Extra : "");
         }
         TrackLineSend(slot, line, force);
-        g_free(e);
-        g_free(n);
     }
     else if (force)
     {
@@ -1651,7 +1649,3 @@ int backend_set_track(const char type, const int id)
     }
     return ret;
 }
-
-#else
-#error
-#endif //GST_TRACKS_COMMON_FUNCTIONS

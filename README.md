@@ -117,7 +117,7 @@ This repository continues gstplayer2 and gst-ifdsrc of
 
 | Directory | What | OE recipe |
 |---|---|---|
-| [`gstplayer2/`](gstplayer2) | **gstplayer2**: `gstplayer.c` main loop and commands, `tracks.h` track lists, `gst-backend.c` the GStreamer 1.x part (playbin, the own DASH pipeline, position, seeks) | `gstplayer2` |
+| [`gstplayer2/`](gstplayer2) | **gstplayer2**: `gstplayer.c` main loop and commands, `gst-backend.c` the GStreamer 1.x part (playbin, the own DASH pipeline, position, seeks), `tracks.c` track lists and switches, `closedcaptions.c` + `cea608.c` closed captions, `backend-internal.h` what they share | `gstplayer2` |
 | [`gst-ifdsrc/`](gst-ifdsrc) | **gst-ifdsrc**: GStreamer source element `ifd://<fd>` that reads a file which is still being downloaded (E2iPlayer's buffering download), waiting for new data instead of ending | `gst-ifdsrc` |
 | [`recipes/`](recipes) | the OE recipes of both ([`gstplayer2_git.bb`](recipes/gstplayer2_git.bb), [`gst-ifdsrc_git.bb`](recipes/gst-ifdsrc_git.bb)), as a template for the images | - |
 
@@ -273,6 +273,7 @@ and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiv
 
 | Version | Changes |
 |---|---|
+| 10027 | code: GNU C17 (clean as C23, CI builds both, `-Wextra`), `poll()`, `strtol`, prototypes, `g_autofree` / `g_autoptr`; `tracks.c`, `closedcaptions.c` own translation units with `backend-internal.h` |
 | 10026 | buffering: no pause without a length (HLS live played), pause only on an empty buffer. From servicemp3 (openATV): position fallback and position while paused / after a seek, ssl-strict / timeout / retries without `-H`, track switches deferred to PLAYING and in the right order (1.28 selector deadlock), `GST_ERROR` `domain` / `src` / `http` / `fatal`, `GST_MISSING_PLUGIN` `type` / `caps`, seek queue, seeks before the start, recovery of a pause that hangs, fast forward / rewind on a timer (`b<n>` fell through to `g`, `m<n>` to `f`), closed captions CEA-608 CC1 (`s65536`, `s-1`) |
 | 10025 | `--playbin3` / `GSTPLAYER2_PLAYBIN3=1`: playbin3 with the stream collection (tracks, audio / subtitle switch by select-streams), the hardware sinks' caps as the decode stop, the hardware sinks set explicitly, `-M` for hlsdemux2 / dashdemux2; `PLAYBIN` message |
 | 10024 | track lists without holes (TS with MP2 + AC-3), audio switch answers, a closed stdin stops the player, DASH: position from the decoder and audio switch while playing, network buffering, the exteplayer3 v188 keys: `--start`, `seekms` / `ga`, chapters `c_l` / `cl`, radio title `m_t`, the track details; relative jumps near the end fixed |
