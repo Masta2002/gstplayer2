@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10025
+VERSION = 10026
 FAILED = []
 
 
@@ -482,6 +482,35 @@ def test_playbin3(tmp, base):
     check('env-pb2: PLAYBIN v 2', run.events('PLAYBIN') == [{'v': 2}], repr(run.events('PLAYBIN')))
 
 
+def test_controls(tmp, base):
+    # 10026: rewind on its timer, subtitles off, a seek before the preroll,
+    # the details of an HTTP error
+    print('rewind b4, subtitles off s-1')
+    run = Run([os.path.join(MEDIA, 'chapters.mkv')] + SYNC_SINKS, timeout=40,
+              commands=[(2, 'gf8'), (1.5, 'j'), (0.2, 'b4'), (1.2, 'j'), (0.2, 'c'), (0.8, 's-1'), (0.5, 'q')])
+    common_checks('controls', run, expect_eos=False)
+    back = run.events('PLAYBACK_FASTBACKWARD')
+    check('controls: PLAYBACK_FASTBACKWARD sts 0', bool(back) and back[0].get('sts') == 0, repr(back))
+    js = [j.get('ms', 0) for j in run.events('J')]
+    peak = max(js) if js else 0
+    after = js[js.index(peak) + 1:] if js else []
+    check('controls: rewind goes back (2 s or more below the highest position)',
+          any(v <= peak - 2000 for v in after), repr(js) + '\n' + run.dump())
+    check('controls: s-1 answered', {'id': -1, 'sts': 0} in run.events('s_s'), repr(run.events('s_s')))
+    print('seek before the preroll')
+    run = Run([os.path.join(MEDIA, 'chapters.mkv')] + SYNC_SINKS, timeout=30,
+              commands=[(0, 'gf6'), (2.5, 'j'), (0.2, 'q')])
+    js = [j.get('ms', 0) for j in run.events('J')]
+    check('early-seek: taken once it plays', bool(js) and js[-1] >= 6000, repr(js) + '\n' + run.dump())
+    print('HTTP 404: GST_ERROR with domain and status')
+    run = Run(['%s/missing.mp4' % base] + SINKS, timeout=30)
+    errors = run.events('GST_ERROR')
+    check('http-404: GST_ERROR resource / 404 / fatal',
+          any(e.get('domain') == 'resource' and e.get('http') == 404 and e.get('fatal') == 1 for e in errors),
+          repr(errors))
+    check('http-404: ends by itself', not run.timed_out)
+
+
 def test_mpd_in_query(tmp, base):
     print('HLS URL with ".mpd" in the query (must not use the DASH pipeline)')
     run = Run(['%s/hls/index.m3u8?src=file.mpd' % base] + SINKS, timeout=60)
@@ -508,6 +537,7 @@ def main():
     test_radio_title(tmp)
     test_mpd_in_query(tmp, base)
     test_playbin3(tmp, base)
+    test_controls(tmp, base)
     test_tracks_local(tmp)
     test_tracks_dash(tmp, base)
     test_tracks_ifd_live_mkv(tmp)
