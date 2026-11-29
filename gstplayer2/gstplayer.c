@@ -16,6 +16,9 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
  *
  */
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -46,49 +49,37 @@ static void SigHandler (int signum)
    _exit(-1);
 }
 
-static int WaitForCommand()
+/* wait for a command on stdin or a message on the bus (the bus sync handler
+ * writes to g_pfd): 1 = stdin, 2 = bus, 0 = timeout / interrupted */
+static int WaitForCommand(void)
 {
-    struct timeval tv;
-    int nfds = 1;
+    struct pollfd fds[2] = {
+        { .fd = STDIN_FILENO, .events = POLLIN },
+        { .fd = g_pfd[0], .events = POLLIN },
+    };
 
-    fd_set read_fd;
-    /* 1 s, shorter while fast forward / rewind runs on its timer */
-    tv.tv_sec  = backend_poll_interval_ms() / 1000;
-    tv.tv_usec = (backend_poll_interval_ms() % 1000) * 1000;
-
-    FD_ZERO(&read_fd);
-    FD_SET(0, &read_fd);
-    FD_SET(g_pfd[0], &read_fd);
-
-    /* Get max file descriptor number for selecy */
-    if(nfds < g_pfd[0] + 1)
+    /* 1 s, shorter while fast forward / rewind or closed captions run */
+    if (poll(fds, 2, backend_poll_interval_ms()) <= 0)
     {
-        nfds = g_pfd[0] + 1;
-    }
-
-    if(-1 == select(nfds, &read_fd, NULL, NULL, &tv))
-    {
-        /* Probably some interrupt occur */
         return 0;
     }
-
-    if(FD_ISSET(g_pfd[0], &read_fd))
+    if (fds[1].revents & POLLIN)
     {
-        /* The new message in the gst bus is available */
-        char tmp = 0;
-        while(-1 < read(g_pfd[0], &tmp, 1) ); /* Flush pipe */
+        char tmp[64];
+        while (read(g_pfd[0], tmp, sizeof(tmp)) > 0)
+        {
+            /* empty the pipe */
+        }
         return 2;
     }
-    else if(FD_ISSET(0, &read_fd))
+    if (fds[0].revents & (POLLIN | POLLHUP))
     {
         return 1;
     }
-
-    /* This should not happen */
     return 0;
 }
 
-static void InitInOut()
+static void InitInOut(void)
 {
     static char buff_stderr[2048];
     static char buff_stdout[2048];
@@ -98,9 +89,9 @@ static void InitInOut()
     setvbuf(stderr, buff_stderr, _IOLBF, sizeof(buff_stderr));
     setvbuf(stdout, buff_stdout, _IOLBF, sizeof(buff_stdout));
 
-    // Make fgets not blocking
-    int flags = fcntl(stdin->_fileno, F_GETFL, 0);
-    fcntl(stdin->_fileno, F_SETFL, flags | O_NONBLOCK);
+    /* fgets must not block (stdin->_fileno was a glibc internal) */
+    int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
 
     /* Make read and write ends of g_pfd nonblocking */
     if (pipe(g_pfd) < 0)
@@ -189,6 +180,34 @@ static int HandleTracks(const char *argvBuff)
     return commandRetVal;
 }
 
+/* a whole number: TRUE and *out set only when all of str is one (atoi took
+ * "abc" for 0 and "12x" for 12) */
+static gboolean ParseInt(const char *str, int *out)
+{
+    char *end = NULL;
+    long val;
+    if (!str || !*str)
+    {
+        return FALSE;
+    }
+    errno = 0;
+    val = strtol(str, &end, 10);
+    if (errno || end == str || *end || val < INT_MIN || val > INT_MAX)
+    {
+        return FALSE;
+    }
+    *out = (int)val;
+    return TRUE;
+}
+
+static void PrintUsage(void)
+{
+    printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] "
+           "[-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] "
+           "[-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds] "
+           "[--playbin3|--playbin]\n");
+}
+
 int main(int argc,char* argv[])
 {
     char argvBuff[1024];
@@ -224,7 +243,7 @@ int main(int argc,char* argv[])
 #if GST_VERSION_MAJOR < 1
     int ver = 20;
 #else
-    int ver = 10026;
+    int ver = 10027;
 #endif
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
@@ -237,7 +256,7 @@ int main(int argc,char* argv[])
     int usedArgs = 2;
     if(usedArgs > argc)
     {
-        printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] [-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] [-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds] [--playbin3|--playbin]\n");
+        PrintUsage();
         exit(1);
     }
     filename = g_strdup(argv[1]);
@@ -252,8 +271,13 @@ int main(int argc,char* argv[])
     /* playbin unless --playbin3 (--playbin = default, explicit);
      * GSTPLAYER2_PLAYBIN3=1 / =0 for front ends that cannot pass options */
     int usePlaybin3 = 0;
-    if (getenv("GSTPLAYER2_PLAYBIN3") && *getenv("GSTPLAYER2_PLAYBIN3"))
-        usePlaybin3 = atoi(getenv("GSTPLAYER2_PLAYBIN3")) > 0 ? 1 : 0;
+    {
+        int env = 0;
+        if (ParseInt(getenv("GSTPLAYER2_PLAYBIN3"), &env))
+        {
+            usePlaybin3 = env > 0 ? 1 : 0;
+        }
+    }
     while ((c = getopt_long (argc-1, argv+1, "i:r:s:d:p:t:l:v:a:eH:M:", longOptions, NULL)) != -1)
         switch (c)
         {
@@ -275,27 +299,34 @@ int main(int argc,char* argv[])
             }
             break;
         }
+        /* a number that is none keeps the default (as before for -r/-s/-d/-t;
+         * -i abc was track 0, -l abc was 0) */
         case 'i':
-            audioTrackIdx = atoi(optarg);
+            if (!ParseInt(optarg, &audioTrackIdx))
+                audioTrackIdx = -1;
             break;
         case 'r':
-            sscanf(optarg, "%d", &ringBufferMaxSize);
+            (void)ParseInt(optarg, &ringBufferMaxSize);
             break;
         case 's':
-            sscanf(optarg, "%d", &bufferSize);
+            (void)ParseInt(optarg, &bufferSize);
             break;
         case 'd':
-            sscanf(optarg, "%d", &bufferDuration);
+            (void)ParseInt(optarg, &bufferDuration);
             break;
         case 'p':
             downloadBufferPath = g_strdup(optarg);
             break;
         case 't':
-            sscanf(optarg, "%d", &downloadTimeout);
+            (void)ParseInt(optarg, &downloadTimeout);
             break;
         case 'l':
-            isLive = atoi(optarg) ? 1 : 0;
+        {
+            int live = 0;
+            if (ParseInt(optarg, &live))
+                isLive = live ? 1 : 0;
             break;
+        }
         case 'v':
             videoSinkName = g_strdup(optarg);
             break;
@@ -316,7 +347,7 @@ int main(int argc,char* argv[])
             break;
         case '?':
         default:
-            printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] [-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] [-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds] [--playbin3|--playbin]\n");
+            PrintUsage();
             exit(1);
         }
 
@@ -337,9 +368,8 @@ int main(int argc,char* argv[])
 
     commandRetVal = backend_play(filename, downloadBufferPath, ringBufferMaxSize, bufferDuration, bufferSize, pHeaderFields, videoSinkName, audioSinkName, subtitlesEnabled);
     {
-        gchar *escapedFile = json_escape(argv[1]);
+        g_autofree gchar *escapedFile = json_escape(argv[1]);
         fprintf(stderr, "{\"PLAYBACK_PLAY\":{\"file\":\"%s\", \"sts\":%d}}\n", escapedFile, commandRetVal);
-        g_free(escapedFile);
     }
     if (0 == commandRetVal && audioTrackIdx >= 0)
     {

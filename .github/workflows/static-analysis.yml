@@ -69,8 +69,8 @@ jobs:
         sudo apt-get install -y -q cppcheck
         cppcheck --version
 
-    # gstplayer2 is one translation unit per .c (tracks.h is included by
-    # gst-backend.c); GST_VERSION_MAJOR=1 picks the 1.x branches
+    # one translation unit per .c (gstplayer.c, gst-backend.c, tracks.c,
+    # closedcaptions.c, cea608.c); GST_VERSION_MAJOR=1 picks the 1.x branches
     - name: cppcheck
       run: |
         out="$RUNNER_TEMP/cppcheck"
@@ -136,9 +136,9 @@ jobs:
       run: |
         # PACKAGE / VERSION / HAVE_*: what configure.ac of gst-ifdsrc defines
         # (single quotes: shlex below keeps the C string quotes)
-        FLAGS="-std=gnu11 -Wall -Igstplayer2 -DPACKAGE='\"gst-ifdsrc\"' -DVERSION='\"1.1.1\"'"
+        FLAGS="-std=gnu17 -Wall -Igstplayer2 -DPACKAGE='\"gst-ifdsrc\"' -DVERSION='\"1.1.1\"'"
         FLAGS="$FLAGS -DHAVE_UNISTD_H=1 -DHAVE_SYS_SOCKET_H=1"
-        FLAGS="$FLAGS $(pkg-config --cflags gstreamer-1.0 gstreamer-pbutils-1.0 gstreamer-base-1.0)"
+        FLAGS="$FLAGS $(pkg-config --cflags gstreamer-1.0 gstreamer-pbutils-1.0 gstreamer-video-1.0 gstreamer-base-1.0)"
         FLAGS="$FLAGS" python3 - <<'EOF'
         import glob, json, os, shlex
         flags = shlex.split(os.environ["FLAGS"])

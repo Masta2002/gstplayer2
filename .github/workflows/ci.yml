@@ -28,10 +28,16 @@ jobs:
       - name: build gstplayer2 (make, as the recipe)
         working-directory: gstplayer2
         run: |
-          make WARNFLAGS="-Wall -Werror=implicit-function-declaration -Werror=return-type -Werror=int-conversion \
-            -Werror=incompatible-pointer-types -Werror=format -Werror=switch -Werror=unused-variable" 2>&1 | tee build.log
+          W="-Wall -Wextra -Wcast-qual -Wmissing-prototypes -Wstrict-prototypes"
+          W="$W -Werror=implicit-function-declaration -Werror=return-type -Werror=int-conversion"
+          W="$W -Werror=incompatible-pointer-types -Werror=format -Werror=switch -Werror=unused-variable"
+          make WARNFLAGS="$W" 2>&1 | tee build.log
           # no warnings at all, so new ones show up
           ! grep -q "warning:" build.log
+          # GNU C23 (the default of GCC 15): the same code, no warning either
+          make PROG=gstplayer2-c23 CSTD=-std=gnu2x WARNFLAGS="$W" 2>&1 | tee build-c23.log
+          ! grep -q "warning:" build-c23.log
+          rm -f gstplayer2-c23
           ./gstplayer2 2>&1 | head -3 || true
           make install DESTDIR="$RUNNER_TEMP/inst"
           test -x "$RUNNER_TEMP/inst/usr/bin/gstplayer2"
