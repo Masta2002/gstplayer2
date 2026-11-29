@@ -1,0 +1,95 @@
+/*
+ * What gst-backend.c, tracks.c and closedcaptions.c share - nothing else of
+ * one file is visible to the others. Not for the front end (gstplayer.c
+ * sees only gst-backend.h).
+ */
+#ifndef GSTPLAYER2_BACKEND_INTERNAL_H
+#define GSTPLAYER2_BACKEND_INTERNAL_H
+
+#include "gst-backend.h"
+
+/* the id exteplayer3 gives its closed caption track: front ends know it */
+#define CC_TRACK_ID 65536
+
+/* ---- gst-backend.c ---- */
+
+/* DASH pipeline (createDashPlaybackPipeline): the demuxer's pads show up
+ * from its streaming thread, so everything in it is guarded by g_dash_lock */
+typedef struct
+{
+    GstElement *demux;
+    GstElement *vsink;
+    GstElement *asink;
+    const gchar *vsinkFactory;
+    const gchar *asinkFactory;
+    GPtrArray  *audioPads;      /* dashdemux audio_* pads in the order they appear */
+    gint        audioLinked;    /* index into audioPads of the played one, -1 none */
+    gint        audioWanted;    /* -i, taken at the start: g_audio_idx follows the
+                                 * linked set and changes while the pads show up */
+    gboolean    videoLinked;
+    gboolean    noMorePads;     /* every adaptation set has its pad */
+    GstElement *aQueue;         /* the audio branch queue ! parsebin [! capsfilter] ! asink, */
+    GstElement *aParse;         /* taken down for another audio set */
+    GstElement *aFilter;
+    gchar      *videoEncoding;
+    gchar      *audioEncoding;
+    gint        videoWidth;
+    gint        videoHeight;
+    guint       videoFrameRate; /* fps * 1000 like the playbin tracks */
+    gint        maxWidth;       /* -M, 0 = no limit */
+    gint        maxHeight;
+} DashState_t;
+
+extern GstElement *g_gst_playbin;
+extern PlaybackInfo_t g_playback_info;
+extern gint64 g_duration;
+extern gint64 g_last_pos_ms;         /* last position, or the target of a seek */
+extern GMutex g_dash_lock;
+extern DashState_t g_dash;
+
+gboolean isPlaybin(void);
+gboolean isPlaybin3(void);
+/* DASH pipeline: play another audio adaptation set */
+int dashSwitchAudio(int i);
+
+/* ---- tracks.c ---- */
+
+extern TrackDescription_t *g_audio_tracks;
+extern TrackDescription_t *g_video_tracks;
+extern TrackDescription_t *g_subtitle_tracks;
+extern int g_audio_num;
+extern int g_video_num;
+extern int g_subtitle_num;
+extern int g_audio_idx;
+extern int g_video_idx;
+extern int g_subtitle_idx;
+
+void TracksReset(void);
+void TracksRefresh(void);
+void TracksPoll(void);
+void TracksStartRetries(void);
+void TracksMarkDirty(void);
+void TracksConnectPlaybin(GstElement *playbin);
+void TracksApplyDeferred(void);
+guint TracksFrameRate(const GstStructure *str);
+void UpdateVideoTrackInf_1(const int aspect, const int width, const int height);
+void UpdateVideoTrackInf_2(const unsigned int framerate);
+void UpdateVideoTrackInf_3(const unsigned int progressive);
+int SelectAudioStream(int i);
+/* playbin3: the stream collection */
+void Pb3Reset(void);
+void Pb3TakeCollection(GstMessage *msg);
+void Pb3TakeSelected(GstMessage *msg);
+
+/* ---- closedcaptions.c ---- */
+
+extern gboolean g_cc_enabled;
+
+void CcAttach(GstElement *sink);
+void CcDetach(void);
+void CcReset(void);
+void CcTick(void);
+gboolean CcAvailable(void);
+void CcEnable(const gboolean on);
+
+#endif

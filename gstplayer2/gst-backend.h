@@ -83,10 +83,9 @@ typedef struct TrackDescription_s
 } TrackDescription_t;
 
 void backend_init(int *argc, char **argv[], const int sfd);
-void backend_deinit();
+void backend_deinit(void);
 int  backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buffer_max_size, gint64 buffer_duration, gint buffer_size, StrPair_t **http_header_fields, gchar *video_sink_name, gchar *audio_sink_name, gboolean subtitles_enabled);
-int  backend_stop();
-int  backend_seek(const double seconds);
+int  backend_stop(void);
 int  backend_seek_absolute(const double seconds);
 /* after != 0: land on the first keyframe at or after the position */
 int  backend_seek_absolute_snap(const double seconds, const int after);
@@ -98,18 +97,18 @@ int  backend_set_playbin3(const int enable);
 void backend_send_chapters(void);
 int  backend_set_speed(const float speed);
 int  backend_poll_interval_ms(void);
-int  backend_reset();
-int  backend_pause();
-int  backend_resume();
+int  backend_reset(void);
+int  backend_pause(void);
+int  backend_resume(void);
 int  backend_query_position(int64_t *ms);
 int  backend_query_duration(double *length);
 TrackDescription_t* backend_get_tracks_list(const char type, int *num);
 TrackDescription_t* backend_get_current_track(const char type);
 int backend_set_track(const char type, const int id);
-const PlaybackInfo_t* backend_get_playback_info();
-void backend_gst_poll();
+const PlaybackInfo_t* backend_get_playback_info(void);
+void backend_gst_poll(void);
 int backend_set_download_timeout(const uint64_t mseconds);
-int backend_set_is_live(const uint8_t live);
+int backend_set_is_live(const gboolean live);
 /* DASH: limit the video representation (0 = no limit) */
 int backend_set_dash_max_video(const int width, const int height);
 /* returns a newly allocated copy of str escaped for a JSON string value (g_free it) */
