@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10027
+VERSION = 10028
 FAILED = []
 
 
@@ -146,8 +146,8 @@ def common_checks(tag, run, expect_eos=True):
     check('%s: no invalid JSON lines' % tag, not run.bad_json, repr(run.bad_json[:3]))
     ext = run.events('GSTPLAYER_EXTENDED')
     check('%s: version %d' % (tag, VERSION), [e.get('version') for e in ext] == [VERSION], repr(ext))
-    check('%s: feature keys start, c_l, seekms, playbin3' % tag,
-          bool(ext) and all(ext[0].get(k) == 1 for k in ('start', 'c_l', 'seekms', 'playbin3')), repr(ext))
+    check('%s: feature keys start, c_l, seekms, playbin3, drmkey' % tag,
+          bool(ext) and all(ext[0].get(k) == 1 for k in ('start', 'c_l', 'seekms', 'playbin3', 'drmkey')), repr(ext))
     glib = [line for line in run.lines if 'CRITICAL' in line or 'GLib-GObject-WARNING' in line]
     check('%s: no GLib CRITICAL lines' % tag, not glib, repr(glib[:2]))
     play = run.events('PLAYBACK_PLAY')
@@ -511,6 +511,36 @@ def test_controls(tmp, base):
     check('http-404: ends by itself', not run.timed_out)
 
 
+def test_cenc(tmp):
+    # 10028: --key kid:key, the decryptor of the player; software decoders
+    # behind it (SYNC_SINKS take only raw video / audio), so a wrong key
+    # would not decode
+    enc = os.path.join(MEDIA, 'enc.mp4')
+    print('CENC MP4 with --key')
+    run = Run([enc, '--key', 'ffeeddccbbaa99887766554433221100:a0b1c2d3e4f5061728394a5b6c7d8e9f'] + SYNC_SINKS,
+              timeout=60)
+    missing = [line for line in run.lines if 'GST_MISSING_PLUGIN' in line]
+    check('cenc-key: the decryptor is plugged (no missing plugin)', not missing, repr(missing[:2]))
+    noinfo = any('without encryption info' in w.get('msg', '') for w in run.events('GST_WARNING'))
+    if noinfo:
+        # qtdemux before 1.28 gives no sample info (IV, subsamples) for this
+        # ffmpeg file: nobody can decrypt it there - the decryptor says so;
+        # the decryption itself is checked on GStreamer 1.28 (receiver)
+        print('  [note] qtdemux of this GStreamer gives no CENC sample info: decryption not checked here')
+    else:
+        common_checks('cenc-key', run)
+        lengths = [e.get('length', 0) for e in run.events('PLAYBACK_LENGTH')]
+        check('cenc-key: duration reported', any(3.5 < length < 4.5 for length in lengths), repr(lengths))
+    print('CENC MP4 without a key: an error, no hang')
+    run = Run([enc] + SYNC_SINKS, timeout=60)
+    check('cenc-nokey: GST_ERROR', bool(run.events('GST_ERROR')), run.dump())
+    check('cenc-nokey: ends by itself', not run.timed_out)
+    print('--key with an invalid value')
+    run = Run([enc, '--key', 'nothex'] + SINKS, timeout=20)
+    check('cenc-badarg: "Invalid --key value"', any('Invalid --key value' in line for line in run.lines) or
+          run.returncode != 0, run.dump())
+
+
 def test_mpd_in_query(tmp, base):
     print('HLS URL with ".mpd" in the query (must not use the DASH pipeline)')
     run = Run(['%s/hls/index.m3u8?src=file.mpd' % base] + SINKS, timeout=60)
@@ -538,6 +568,7 @@ def main():
     test_mpd_in_query(tmp, base)
     test_playbin3(tmp, base)
     test_controls(tmp, base)
+    test_cenc(tmp)
     test_tracks_local(tmp)
     test_tracks_dash(tmp, base)
     test_tracks_ifd_live_mkv(tmp)

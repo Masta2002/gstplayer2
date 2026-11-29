@@ -23,6 +23,8 @@ Based on:
 */
 
 #include "backend-internal.h"
+#include <signal.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
@@ -89,11 +91,29 @@ static gint64 g_wind_start_ms = 0;        /* position when it started */
 static gint64 g_wind_t0 = 0;              /* getTimestamp() when it started */
 static gint64 g_wind_last_tick = 0;
 static gint64 g_wind_target_ms = 0;
+
+/* restart after a stream error (recoverTick): the arguments of the start */
+static int g_recover_count = 0;
+static gint64 g_recover_at = 0;           /* getTimestamp() of the next restart, 0 none */
+static gint64 g_recover_ok_since = 0;     /* playing without an error since */
+static struct
+{
+    gboolean set;
+    gchar *path;
+    guint64 ringSize;
+    gint64 duration;
+    gint size;
+    StrPair_t **headers;
+    gchar *vsink;
+    gchar *asink;
+    gboolean subtitles;
+} g_play_args;
 static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean trick);
 static void seekDone(void);
 static void windStop(const gboolean seekBack);
 static void windTick(void);
 static void pauseCheck(void);
+static void recoverTick(void);
 static gboolean g_user_paused = FALSE;    /* "p" without "c" yet */
 static gint g_buffer_reported = -1;       /* last PLAYBACK_BUFFERING percent */
 
@@ -452,6 +472,117 @@ static void gstSourceChangedCallback(G_GNUC_UNUSED GObject *object, G_GNUC_UNUSE
     }
 }
 
+/*
+ * The real bitrate of the played video / audio (streams rarely tag it):
+ * bytes over the PTS span at the hardware sinks' pads. Not bytes per wall
+ * clock second - the sinks read files far ahead (OpenViX counts per second).
+ */
+typedef struct
+{
+    guint64 bytes;
+    GstClockTime first;
+    GstClockTime last;
+} BrCount_t;
+
+static GMutex g_br_lock;
+static BrCount_t g_br[2];                 /* 0 video, 1 audio */
+static gulong g_br_probe[2];
+static GstPad *g_br_pad[2];
+static gint64 g_br_reported_at = 0;
+static int g_br_last[2] = { -1, -1 };
+
+static GstPadProbeReturn brProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    BrCount_t *c = &g_br[GPOINTER_TO_INT(data)];
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    GstClockTime pts = buf ? GST_BUFFER_PTS(buf) : GST_CLOCK_TIME_NONE;
+    if (!buf)
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    g_mutex_lock(&g_br_lock);
+    c->bytes += gst_buffer_get_size(buf);
+    if (GST_CLOCK_TIME_IS_VALID(pts))
+    {
+        if (!GST_CLOCK_TIME_IS_VALID(c->first) || pts < c->first)
+        {
+            c->first = pts;
+        }
+        if (!GST_CLOCK_TIME_IS_VALID(c->last) || pts > c->last)
+        {
+            c->last = pts;
+        }
+    }
+    g_mutex_unlock(&g_br_lock);
+    return GST_PAD_PROBE_OK;
+}
+
+static void brDetach(void)
+{
+    int i;
+    for (i = 0; i < 2; ++i)
+    {
+        if (g_br_pad[i])
+        {
+            gst_pad_remove_probe(g_br_pad[i], g_br_probe[i]);
+            gst_object_unref(g_br_pad[i]);
+            g_br_pad[i] = NULL;
+        }
+        g_br_last[i] = -1;
+    }
+    g_mutex_lock(&g_br_lock);
+    memset(g_br, 0, sizeof(g_br));
+    g_br[0].first = g_br[0].last = g_br[1].first = g_br[1].last = GST_CLOCK_TIME_NONE;
+    g_mutex_unlock(&g_br_lock);
+}
+
+static void brAttach(GstElement *vsink, GstElement *asink)
+{
+    GstElement *sinks[2] = { vsink, asink };
+    int i;
+    brDetach();
+    for (i = 0; i < 2; ++i)
+    {
+        if (sinks[i] && (g_br_pad[i] = gst_element_get_static_pad(sinks[i], "sink")))
+        {
+            g_br_probe[i] = gst_pad_add_probe(g_br_pad[i], GST_PAD_PROBE_TYPE_BUFFER, brProbe, GINT_TO_POINTER(i), NULL);
+        }
+    }
+}
+
+/* main loop: every 5 s of playing, BITRATE when a value changed by 5 % */
+static void brTick(void)
+{
+    gint64 now = g_get_monotonic_time() / 1000;
+    int kbps[2] = { -1, -1 };
+    int i;
+    if ((!g_br_pad[0] && !g_br_pad[1]) || now - g_br_reported_at < 5000)
+    {
+        return;
+    }
+    g_br_reported_at = now;
+    g_mutex_lock(&g_br_lock);
+    for (i = 0; i < 2; ++i)
+    {
+        BrCount_t *c = &g_br[i];
+        if (GST_CLOCK_TIME_IS_VALID(c->first) && c->last > c->first + GST_SECOND)
+        {
+            kbps[i] = (int)(c->bytes * 8 * GST_MSECOND / (c->last - c->first));
+        }
+        /* the next window */
+        c->bytes = 0;
+        c->first = c->last = GST_CLOCK_TIME_NONE;
+    }
+    g_mutex_unlock(&g_br_lock);
+    if ((kbps[0] >= 0 && abs(kbps[0] - g_br_last[0]) * 20 > g_br_last[0]) ||
+        (kbps[1] >= 0 && abs(kbps[1] - g_br_last[1]) * 20 > g_br_last[1]))
+    {
+        fprintf(stderr, "{\"BITRATE\":{\"v\":%d,\"a\":%d}}\n", kbps[0], kbps[1]);
+        g_br_last[0] = kbps[0];
+        g_br_last[1] = kbps[1];
+    }
+}
+
 static void gstSetupIFDSrc(GstElement *element)
 {
     if (NULL != g_gstIFDSrc || strcmp(g_type_name(G_OBJECT_TYPE(element)), "GstIFDSrc"))
@@ -463,9 +594,86 @@ static void gstSetupIFDSrc(GstElement *element)
     g_object_set(G_OBJECT(g_gstIFDSrc), "is_live", g_is_live, NULL);
 }
 
+/*
+ * SCTE-35 / emsg ad markers (FAST channels, US live streams): the player
+ * never acts on them, so they are dropped at the demuxers before an element
+ * downstream mishandles them (as OpenBh does).
+ */
+static gboolean isAdMarker(const GstStructure *s)
+{
+    const gchar *n = s ? gst_structure_get_name(s) : NULL;
+    return n && (strcasestr(n, "scte") || strcasestr(n, "emsg") || strcasestr(n, "splice") ||
+                 strcasestr(n, "mpegts-section") || strcasestr(n, "cue-out") || strcasestr(n, "cue-in") ||
+                 strcasestr(n, "daterange"));
+}
+
+static GstPadProbeReturn adMarkerProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, G_GNUC_UNUSED gpointer data)
+{
+    GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
+    if (ev && (GST_EVENT_TYPE(ev) == GST_EVENT_CUSTOM_DOWNSTREAM || GST_EVENT_TYPE(ev) == GST_EVENT_CUSTOM_DOWNSTREAM_STICKY ||
+               GST_EVENT_TYPE(ev) == GST_EVENT_CUSTOM_DOWNSTREAM_OOB || GST_EVENT_TYPE(ev) == GST_EVENT_CUSTOM_BOTH ||
+               GST_EVENT_TYPE(ev) == GST_EVENT_CUSTOM_BOTH_OOB) &&
+        isAdMarker(gst_event_get_structure(ev)))
+    {
+        return GST_PAD_PROBE_DROP;
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+static void adMarkerPadAdded(G_GNUC_UNUSED GstElement *element, GstPad *pad, G_GNUC_UNUSED gpointer data)
+{
+    if (GST_PAD_IS_SRC(pad))
+    {
+        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, adMarkerProbe, NULL, NULL);
+    }
+}
+
+static void stripAdMarkers(GstElement *element)
+{
+    static const char *const demuxers[] = { "dashdemux", "dashdemux2", "hlsdemux", "hlsdemux2", "tsdemux", "qtdemux", NULL };
+    GstElementFactory *factory = gst_element_get_factory(element);
+    const gchar *name = factory ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)) : NULL;
+    GstIterator *it = NULL;
+    GValue v = G_VALUE_INIT;
+    gboolean done = FALSE;
+    int i;
+    for (i = 0; name && demuxers[i] && strcmp(name, demuxers[i]); ++i)
+    {
+    }
+    if (!name || !demuxers[i])
+    {
+        return;
+    }
+    if (g_object_class_find_property(G_OBJECT_GET_CLASS(element), "send-scte35-events"))
+    {
+        g_object_set(G_OBJECT(element), "send-scte35-events", FALSE, NULL);
+    }
+    it = gst_element_iterate_src_pads(element);
+    while (!done)
+    {
+        switch (gst_iterator_next(it, &v))
+        {
+        case GST_ITERATOR_OK:
+            adMarkerPadAdded(element, GST_PAD(g_value_get_object(&v)), NULL);
+            g_value_reset(&v);
+            break;
+        case GST_ITERATOR_RESYNC:
+            gst_iterator_resync(it);
+            break;
+        default:
+            done = TRUE;
+            break;
+        }
+    }
+    g_value_unset(&v);
+    gst_iterator_free(it);
+    g_signal_connect(element, "pad-added", G_CALLBACK(adMarkerPadAdded), NULL);
+}
+
 static void gstDeepElementAddedCallback(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element,
                                         G_GNUC_UNUSED gpointer data)
 {
+    stripAdMarkers(element);
     gstApplyHttpHeaders(element);
     if (g_iptv_download_timeout > 0)
     {
@@ -775,6 +983,7 @@ static gboolean gstBusCall(G_GNUC_UNUSED GstBus *bus, GstMessage *msg)
                         gst_iterator_free(children);
                         /* closed captions ride on the video buffers */
                         CcAttach(g_dvbVideoSink);
+                        brAttach(g_dvbVideoSink, g_dvbAudioSink);
 
                         //m_is_live = (gst_element_get_state(g_gst_playbin, NULL, NULL, 0LL) == GST_STATE_CHANGE_NO_PREROLL);
                     }    break;
@@ -789,6 +998,7 @@ static gboolean gstBusCall(G_GNUC_UNUSED GstBus *bus, GstMessage *msg)
                     case GST_STATE_CHANGE_PAUSED_TO_READY:
                     {
                         CcDetach();
+                        brDetach();
                         if (g_dvbAudioSink)
                         {
                             gst_object_unref(GST_OBJECT(g_dvbAudioSink));
@@ -859,11 +1069,30 @@ static gboolean gstBusCall(G_GNUC_UNUSED GstBus *bus, GstMessage *msg)
             {
                 fatal = FALSE;
             }
+            /* a network stream that played stops on a read error, a 404 of
+             * a segment, a broken demux: started again (OpenBh restarts DASH
+             * the same way) - at most 3 times, the count starts again after
+             * 60 s without an error */
+            else if (g_playback_info.isReady && !g_is_local_file && g_filename && strstr(g_filename, "://") &&
+                     (err->domain == GST_RESOURCE_ERROR ||
+                      (err->domain == GST_STREAM_ERROR && err->code != GST_STREAM_ERROR_CODEC_NOT_FOUND &&
+                       err->code != GST_STREAM_ERROR_TYPE_NOT_FOUND && err->code != GST_STREAM_ERROR_WRONG_TYPE)) &&
+                     g_recover_count < 3 && 0 == g_recover_at)
+            {
+                fatal = FALSE;
+                ++g_recover_count;
+                g_recover_at = getTimestamp() + 1500 * g_recover_count;
+            }
 
             g_autofree gchar *escapedMsg = json_escape(err->message);
             g_autofree gchar *escapedSrc = json_escape(src ? src : "");
             fprintf(stderr, "{\"GST_ERROR\":{\"msg\":\"%s\",\"code\":%i,\"domain\":\"%s\",\"src\":\"%s\",\"http\":%u,\"fatal\":%d}}\n",
                     escapedMsg, err->code, domain, escapedSrc, http, fatal ? 1 : 0);
+            if (g_recover_at)
+            {
+                fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"stream error, restart %d of 3\",\"restart\":%d}}\n",
+                        g_recover_count, g_recover_count);
+            }
             g_error_free(err);
 
             if (fatal)
@@ -969,7 +1198,31 @@ static gboolean gstBusCall(G_GNUC_UNUSED GstBus *bus, GstMessage *msg)
                 const gchar *eventname = gst_structure_get_name(msgstruct);
                 if( eventname )
                 {
-                    if (!strcmp(eventname, "eventSizeChanged") || !strcmp(eventname, "eventSizeAvail"))
+                    if (!strcmp(eventname, "redirect") && isPlaybin())
+                    {
+                        /* a reference movie (MOV) or a playlist element points
+                         * to the media: play that (every enigma2 image does) */
+                        const gchar *loc = gst_structure_get_string(msgstruct, "new-location");
+                        gchar *uri = NULL;
+                        gchar *base = NULL;
+                        g_object_get(g_gst_playbin, "current-uri", &base, NULL);
+                        if (loc)
+                        {
+                            uri = gst_uri_is_valid(loc) ? g_strdup(loc) : (base ? gst_uri_join_strings(base, loc) : NULL);
+                        }
+                        if (uri)
+                        {
+                            gchar *escaped = json_escape(uri);
+                            fprintf(stderr, "{\"PLAYBACK_REDIRECT\":{\"uri\":\"%s\"}}\n", escaped);
+                            g_free(escaped);
+                            gst_element_set_state(g_gst_playbin, GST_STATE_READY);
+                            g_object_set(g_gst_playbin, "uri", uri, NULL);
+                            gst_element_set_state(g_gst_playbin, GST_STATE_PLAYING);
+                        }
+                        g_free(uri);
+                        g_free(base);
+                    }
+                    else if (!strcmp(eventname, "eventSizeChanged") || !strcmp(eventname, "eventSizeAvail"))
                     {
                         int aspect = 0;
                         int width  = 0;
@@ -1116,6 +1369,8 @@ void backend_gst_poll(void)
     pauseCheck();
     windTick();
     CcTick();
+    brTick();
+    recoverTick();
 }
 
 const PlaybackInfo_t* backend_get_playback_info(void)
@@ -1581,6 +1836,14 @@ void backend_init(int *argc, char **argv[], const int sfd)
 {
     g_sfd = sfd;
     gst_init(argc, argv);
+    /* --key: the CENC decryptor for decodebin / parsebin */
+    CencRegister();
+}
+
+/* --key kid:key (ClearKey), before backend_init */
+int backend_add_key(const char *arg)
+{
+    return CencAddKey(arg) ? 0 : -1;
 }
 
 /*
@@ -1655,8 +1918,22 @@ static gboolean hasFactory(const gchar *name)
 int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buffer_max_size, gint64 buffer_duration, gint buffer_size, StrPair_t **http_header_fields, gchar *videosink, gchar *audiosink, gboolean subtitles_enabled)
 {
     backend_stop();
+    /* kept for a restart after a stream error (recoverTick) */
+    g_play_args.set = TRUE;
+    g_play_args.path = download_buffer_path;
+    g_play_args.ringSize = ring_buffer_max_size;
+    g_play_args.duration = buffer_duration;
+    g_play_args.size = buffer_size;
+    g_play_args.headers = http_header_fields;
+    g_play_args.vsink = videosink;
+    g_play_args.asink = audiosink;
+    g_play_args.subtitles = subtitles_enabled;
+    g_recover_at = 0;
+    g_recover_ok_since = 0;
     TracksReset();
     CcReset();
+    brDetach();
+    g_br_reported_at = 0;
     RadioReset();
     g_buffering = FALSE;
     g_buffer_paused = FALSE;
@@ -1910,6 +2187,59 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
     return -1;
 }
 
+/* main loop: the restart after a stream error, and the count back to 0
+ * after a minute of playing */
+static void recoverTick(void)
+{
+    gint64 now = getTimestamp();
+    if (g_recover_at && now >= g_recover_at && g_play_args.set && g_filename)
+    {
+        gint64 at = g_last_pos_ms;
+        g_recover_at = 0;
+        g_recover_ok_since = 0;
+        /* a VOD stream goes on where it was (as --start), a live one at the
+         * live edge */
+        if (!noLength() && at > 0)
+        {
+            g_start_sec = at / 1000.0;
+        }
+        backend_play(g_filename, g_play_args.path, g_play_args.ringSize, g_play_args.duration, g_play_args.size,
+                     g_play_args.headers, g_play_args.vsink, g_play_args.asink, g_play_args.subtitles);
+        return;
+    }
+    if (g_recover_count > 0 && !g_recover_at && g_playback_info.isReady && !g_playback_info.isPaused)
+    {
+        if (0 == g_recover_ok_since)
+        {
+            g_recover_ok_since = now;
+        }
+        else if (now - g_recover_ok_since >= 60000)
+        {
+            g_recover_count = 0;
+        }
+    }
+}
+
+/* only async-signal-safe calls: the main thread hangs inside GStreamer */
+static void StopWatchdogFired(int signum)
+{
+    static const char msg[] = "{\"PLAYBACK_STOP\":{\"sts\":-1, \"stop_hang\":1}}\n";
+    ssize_t ret = write(2, msg, sizeof(msg) - 1);
+    (void)signum;
+    (void)ret;
+    _exit(1);
+}
+
+static void StopWatchdogArm(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = StopWatchdogFired;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGALRM, &sa, NULL);
+    alarm(8);
+}
+
 int backend_stop(void)
 {
     int ret = 0;
@@ -1936,8 +2266,14 @@ int backend_stop(void)
     if(g_gst_playbin)
     {
         GstState st = GST_STATE_NULL;
-        GstStateChangeReturn res = gst_element_set_state(g_gst_playbin, GST_STATE_NULL);
-        res = gst_element_get_state(g_gst_playbin, &st, 0, 10 * GST_SECOND);
+        GstStateChangeReturn res;
+        /* a sink that hangs in the state change kept /dev/dvb busy for the
+         * next player and for enigma2 (OpenViX stops with a watchdog too):
+         * after 8 s the process ends, the kernel frees the devices */
+        StopWatchdogArm();
+        res = gst_element_set_state(g_gst_playbin, GST_STATE_NULL);
+        res = gst_element_get_state(g_gst_playbin, &st, 0, 5 * GST_SECOND);
+        alarm(0);
         /* We give 5s for close */
         if(GST_STATE_CHANGE_SUCCESS == res
            && GST_STATE_NULL == st)

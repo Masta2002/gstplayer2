@@ -205,7 +205,7 @@ static void PrintUsage(void)
     printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] "
            "[-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] "
            "[-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds] "
-           "[--playbin3|--playbin]\n");
+           "[--playbin3|--playbin] [--key kid:key]...\n");
 }
 
 int main(int argc,char* argv[])
@@ -243,12 +243,13 @@ int main(int argc,char* argv[])
 #if GST_VERSION_MAJOR < 1
     int ver = 20;
 #else
-    int ver = 10027;
+    int ver = 10028;
 #endif
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
-     * ga<seconds> (keyframe at or after); playbin3 = --playbin3 */
-    fprintf(stderr, "{\"GSTPLAYER_EXTENDED\":{\"version\":%d,\"gst_ver_major\":%d,\"start\":1,\"c_l\":1,\"seekms\":1,\"playbin3\":1}}\n", ver, GST_VERSION_MAJOR);
+     * ga<seconds> (keyframe at or after); playbin3 = --playbin3; drmkey =
+     * --key kid:key (CENC, as exteplayer3) */
+    fprintf(stderr, "{\"GSTPLAYER_EXTENDED\":{\"version\":%d,\"gst_ver_major\":%d,\"start\":1,\"c_l\":1,\"seekms\":1,\"playbin3\":1,\"drmkey\":1}}\n", ver, GST_VERSION_MAJOR);
 
     int c;
     opterr = 0;
@@ -265,6 +266,7 @@ int main(int argc,char* argv[])
         {"start", required_argument, NULL, 'S'},
         {"playbin3", no_argument, NULL, '3'},
         {"playbin", no_argument, NULL, '2'},
+        {"key", required_argument, NULL, 'K'},
         {NULL, 0, NULL, 0}
     };
     double startSeconds = 0.0;
@@ -286,6 +288,14 @@ int main(int argc,char* argv[])
             break;
         case '2':
             usePlaybin3 = 0;
+            break;
+        case 'K':
+            /* CENC content key (ClearKey), as exteplayer3 --key */
+            if (0 != backend_add_key(optarg))
+            {
+                printf("Invalid --key value '%s'\n", optarg);
+                exit(1);
+            }
             break;
         case 'S':
         {

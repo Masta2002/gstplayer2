@@ -84,6 +84,8 @@ void Pb3TakeSelected(GstMessage *msg);
 /* ---- closedcaptions.c ---- */
 
 extern gboolean g_cc_enabled;
+/* HDR seen in the HEVC SEI: 0 none, 1 HDR10, 2 HLG (atomic) */
+extern gint g_bitstream_hdr;
 
 void CcAttach(GstElement *sink);
 void CcDetach(void);
@@ -91,5 +93,17 @@ void CcReset(void);
 void CcTick(void);
 gboolean CcAvailable(void);
 void CcEnable(const gboolean on);
+
+/* ---- audioinfo.c ---- */
+
+void AudioInfoReset(void);
+void AudioInfoWatch(GstPad *pad, int idx, const GstCaps *caps);
+void AudioInfoGet(int idx, const char **desc, guint *channels);
+guint AudioInfoAacChannels(const GstStructure *s);
+
+/* ---- cencdec.c ---- */
+
+gboolean CencAddKey(const char *arg);
+gboolean CencRegister(void);
 
 #endif

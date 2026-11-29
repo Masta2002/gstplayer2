@@ -83,6 +83,7 @@ typedef struct TrackDescription_s
 } TrackDescription_t;
 
 void backend_init(int *argc, char **argv[], const int sfd);
+int  backend_add_key(const char *arg);
 void backend_deinit(void);
 int  backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buffer_max_size, gint64 buffer_duration, gint buffer_size, StrPair_t **http_header_fields, gchar *video_sink_name, gchar *audio_sink_name, gboolean subtitles_enabled);
 int  backend_stop(void);

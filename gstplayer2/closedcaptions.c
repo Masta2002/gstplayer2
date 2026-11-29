@@ -62,6 +62,7 @@ static gint64 g_cc_sent_until = -1;       /* the end of the last piece */
 static int g_cc_codec = 0;                /* 264, 265 or 0 (other) */
 static int g_cc_nal_len = 0;              /* avc / hvc length size, 0 = Annex B */
 static int g_cc_scan_misses = 0;          /* frames searched without captions */
+gint g_bitstream_hdr = 0;
 
 static void CcEnqueue(gint64 ms, guint16 pair);
 
@@ -169,6 +170,18 @@ static gboolean CcSei(const guint8 *nal, gsize size, gint64 ms)
                     }
                     CcEnqueue(ms, pairs[k]);
                 }
+            }
+        }
+        /* HEVC HDR metadata (OpenViX hevc_hdr.cpp): mastering display colour
+         * volume (137) / content light level (144) = HDR10, alternative
+         * transfer characteristics (147) 18 = HLG */
+        else if (265 == g_cc_codec && (137 == type || 144 == type || (147 == type && len >= 1 && 18 == rbsp[pos])))
+        {
+            int hdr = (147 == type) ? 2 : 1;
+            if (g_atomic_int_get(&g_bitstream_hdr) != hdr && (2 == hdr || 0 == g_atomic_int_get(&g_bitstream_hdr)))
+            {
+                g_atomic_int_set(&g_bitstream_hdr, hdr);
+                TracksMarkDirty(); /* v_c again */
             }
         }
         pos += len;
@@ -473,6 +486,7 @@ void CcReset(void)
     g_cc_flushed = FALSE;
     g_mutex_unlock(&g_cc_lock);
     g_atomic_int_set(&g_cc_seen, 0);
+    g_atomic_int_set(&g_bitstream_hdr, 0);
     g_cc_enabled = FALSE;
     CcResetDecoding();
 }

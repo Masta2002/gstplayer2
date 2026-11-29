@@ -279,7 +279,8 @@ static const gchar *ChannelLayout(gint channels)
 }
 
 /* ",\"c\":..,\"d\":..,\"t\":..,\"sr\":..,\"br\":..,\"cl\":..,\"bps\":.." */
-static gchar *AudioExtra(const GstStructure *s, GstTagList *tags)
+/* idx: the playbin audio stream (what its frames said, audioinfo.c), -1 none */
+static gchar *AudioExtra(const GstStructure *s, GstTagList *tags, int idx)
 {
     gint channels = 0;
     gint rate = 0;
@@ -321,6 +322,26 @@ static gchar *AudioExtra(const GstStructure *s, GstTagList *tags)
         if (decoded)
         {
             bps = 0;
+        }
+        if (0 == channels && !strcmp(gst_structure_get_name(s), "audio/mpeg"))
+        {
+            channels = (gint)AudioInfoAacChannels(s);
+        }
+    }
+    if (!decoded)
+    {
+        /* Atmos, the DTS profile, the channels behind a 5.1 core */
+        const char *aiDesc = NULL;
+        guint aiChannels = 0;
+        AudioInfoGet(idx, &aiDesc, &aiChannels);
+        if (aiDesc)
+        {
+            g_free(ed);
+            ed = json_escape(aiDesc);
+        }
+        if ((gint)aiChannels > channels)
+        {
+            channels = (gint)aiChannels;
         }
     }
     out = g_strdup_printf(",\"c\":%d,\"d\":\"%s\",\"t\":\"%s\",\"sr\":%d,\"br\":%u,\"cl\":\"%s\",\"bps\":%d",
@@ -376,6 +397,24 @@ static gchar *VideoExtra(const GstStructure *s, GstTagList *tags)
     {
         gst_structure_get_fraction(s, "pixel-aspect-ratio", &parN, &parD);
         Colorimetry(gst_structure_get_string(s, "colorimetry"), &hdr, &primaries, &transfer);
+        /* mastering display / content light level in the caps (h265parse,
+         * matroska) are HDR10 metadata even when colorimetry says less
+         * (OpenViX caps_hdr_value) */
+        if ((0 == hdr || 3 == hdr) &&
+            (gst_structure_has_field(s, "mastering-display-info") || gst_structure_has_field(s, "content-light-level")))
+        {
+            hdr = 1;
+            primaries = "bt2020";
+            transfer = "smpte2084";
+        }
+        /* nothing in the caps (HEVC without a parser in front of the sink):
+         * what the SEI of the stream said (closedcaptions.c) */
+        if (0 == hdr && g_atomic_int_get(&g_bitstream_hdr))
+        {
+            hdr = g_atomic_int_get(&g_bitstream_hdr);
+            primaries = "bt2020";
+            transfer = (2 == hdr) ? "arib-std-b67" : "smpte2084";
+        }
         if (!gst_structure_get_int(s, "bit-depth-luma", &bd) && profile)
         {
             /* main-10, high-10, main-12, ... */
@@ -424,6 +463,7 @@ void TracksConnectPlaybin(GstElement *playbin)
 
 void TracksReset(void)
 {
+    AudioInfoReset();
     g_audio_switch_deferred = -2;
     g_text_switch_deferred = -2;
     int i;
@@ -686,7 +726,7 @@ static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks)
         SetStr(&(t->Encoding), (type == GST_STREAM_TYPE_VIDEO || !codec) ? (str ? gst_structure_get_name(str) : "unknown") : codec);
         if (type == GST_STREAM_TYPE_AUDIO)
         {
-            t->Extra = AudioExtra(str, tags);
+            t->Extra = AudioExtra(str, tags, -1);
         }
         else if (type == GST_STREAM_TYPE_TEXT)
         {
@@ -1081,6 +1121,7 @@ static void FillAudioTracks(void)
         GstCaps* caps = gst_pad_get_current_caps(pad);
 #endif
         TracksWatchCaps(pad);
+        AudioInfoWatch(pad, i, caps);
         gst_object_unref(pad);
 
         TrackDescription_t *track = &g_audio_tracks[j];
@@ -1112,7 +1153,7 @@ static void FillAudioTracks(void)
             }
         }
         track->Extra = AudioExtra(caps ? gst_caps_get_structure(caps, 0) : NULL,
-                                  (tags && GST_IS_TAG_LIST(tags)) ? tags : NULL);
+                                  (tags && GST_IS_TAG_LIST(tags)) ? tags : NULL, i);
         if (tags && GST_IS_TAG_LIST(tags))
         {
             gst_tag_list_free(tags);
