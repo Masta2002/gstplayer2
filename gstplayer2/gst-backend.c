@@ -113,14 +113,29 @@ static struct
     gint        maxHeight;
 } g_dash = { .audioLinked = -1 };
 
+/* --playbin3: playbin3 (decodebin3, stream collections, hlsdemux2 /
+ * dashdemux2 when installed) for every URI instead of playbin and the own
+ * DASH pipeline */
+static int g_use_pb3 = 0;    /* 0 playbin, 1 playbin3 (--playbin3) */
+static gboolean g_is_pb3 = FALSE;
+
 /* tracks.h uses playbin properties; the DASH pipeline is a plain GstPipeline */
 static gboolean isPlaybin(void)
 {
-    return (g_gst_playbin && g_object_class_find_property(G_OBJECT_GET_CLASS(g_gst_playbin), "n-audio")) ? TRUE : FALSE;
+    return (g_gst_playbin && !g_is_pb3 && g_object_class_find_property(G_OBJECT_GET_CLASS(g_gst_playbin), "n-audio")) ? TRUE : FALSE;
+}
+
+static gboolean isPlaybin3(void)
+{
+    return (g_gst_playbin && g_is_pb3) ? TRUE : FALSE;
 }
 
 /* DASH pipeline: play another audio adaptation set (tracks.h "a<N>") */
 static int dashSwitchAudio(int i);
+/* playbin3: the stream collection of tracks.h */
+static void Pb3Reset(void);
+static void Pb3TakeCollection(GstMessage *msg);
+static void Pb3TakeSelected(GstMessage *msg);
 
 /* Include common functions */
 #include "tracks.h"
@@ -624,6 +639,22 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
         }
         break;
     }
+    case GST_MESSAGE_STREAM_COLLECTION:
+    {
+        if (g_is_pb3)
+        {
+            Pb3TakeCollection(msg);
+        }
+        break;
+    }
+    case GST_MESSAGE_STREAMS_SELECTED:
+    {
+        if (g_is_pb3)
+        {
+            Pb3TakeSelected(msg);
+        }
+        break;
+    }
     case GST_MESSAGE_TOC:
     {
         GstToc *toc = NULL;
@@ -901,7 +932,7 @@ static gboolean gstBusCall(GstBus *bus, GstMessage *msg)
             g_buffer_reported = percent;
         }
         /* a live source cannot wait: it would only fall behind */
-        if (GST_BUFFERING_LIVE == mode || g_is_local_file || !isPlaybin())
+        if (GST_BUFFERING_LIVE == mode || g_is_local_file || (!isPlaybin() && !isPlaybin3()))
         {
             break;
         }
@@ -1447,6 +1478,75 @@ void backend_init(int *argc, char **argv[], const int sfd)
     gst_init(argc, argv);
 }
 
+/*
+ * playbin3: the caps on which uridecodebin3 stops decoding. decodebin3 only
+ * stops at raw caps by default and plugs software decoders (avdec_h264) in
+ * front of the receiver's sinks, which take the compressed streams: the
+ * sink pad templates of the video and audio sink are added, plus the
+ * subtitle formats subsink takes.
+ */
+static GstCaps *Pb3StopCaps(const gchar *videosink, const gchar *audiosink)
+{
+    const gchar *names[2];
+    GstCaps *caps = gst_caps_from_string("video/x-raw(ANY); audio/x-raw(ANY); text/x-raw(ANY); "
+        "subpicture/x-dvb; subpicture/x-pgs; subpicture/x-dvd; video/x-dvd-subpicture; subpicture/x-xsub");
+    int k;
+    names[0] = pickFactory(videosink, "dreamvideosink", "dvbvideosink");
+    names[1] = (audiosink && *audiosink) ? audiosink : "dvbaudiosink";
+    for (k = 0; k < 2; ++k)
+    {
+        GstElementFactory *f = gst_element_factory_find(names[k]);
+        const GList *t;
+        if (!f)
+        {
+            continue;
+        }
+        for (t = gst_element_factory_get_static_pad_templates(f); t; t = t->next)
+        {
+            GstStaticPadTemplate *tmpl = (GstStaticPadTemplate *)t->data;
+            if (GST_PAD_SINK == tmpl->direction)
+            {
+                caps = gst_caps_merge(caps, gst_static_caps_get(&tmpl->static_caps));
+            }
+        }
+        gst_object_unref(f);
+    }
+    return caps;
+}
+
+/* playbin3: -M for hlsdemux2 / dashdemux2 (and the legacy demuxers) */
+static void Pb3ElementAdded(GstBin *bin, GstBin *subBin, GstElement *element, gpointer data)
+{
+    (void)bin;
+    (void)subBin;
+    (void)data;
+    if (g_dash.maxWidth > 0 && g_dash.maxHeight > 0 &&
+        g_object_class_find_property(G_OBJECT_GET_CLASS(element), "max-video-width") &&
+        g_object_class_find_property(G_OBJECT_GET_CLASS(element), "max-video-height"))
+    {
+        g_object_set(G_OBJECT(element), "max-video-width", (guint)g_dash.maxWidth,
+                     "max-video-height", (guint)g_dash.maxHeight, NULL);
+    }
+}
+
+/* 0 playbin, 1 playbin3 */
+int backend_set_playbin3(const int mode)
+{
+    g_use_pb3 = (mode > 0) ? 1 : 0;
+    return 0;
+}
+
+static gboolean hasFactory(const gchar *name)
+{
+    GstElementFactory *f = gst_element_factory_find(name);
+    if (f)
+    {
+        gst_object_unref(f);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buffer_max_size, gint64 buffer_duration, gint buffer_size, StrPair_t **http_header_fields, gchar *videosink, gchar *audiosink, gboolean subtitles_enabled)
 {
     backend_stop();
@@ -1466,9 +1566,25 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
     GstPlayFlags flags = g_playbin_flags;
     gboolean live_datagram = g_str_has_prefix(filename, "udp://") || g_str_has_prefix(filename, "rtp://");
 
+    g_is_pb3 = FALSE;
+    if (g_use_pb3 == 1)
+    {
+        if (hasFactory("playbin3"))
+        {
+            g_is_pb3 = TRUE;
+        }
+        else
+        {
+            fprintf(stderr, "{\"GST_MISSING_PLUGIN\":{\"msg\":\"playbin3 (playing with playbin)\"}}\n");
+        }
+    }
+    /* which pipeline plays (front ends ignore it, logs and tests read it) */
+    fprintf(stderr, "{\"PLAYBIN\":{\"v\":%d}}\n", g_is_pb3 ? 3 : 2);
+
     /* playbin auto-plug stalls the HW video sink on MPEG-DASH/fMP4
-     * (pts_video freezes after preroll). Build an explicit pipeline. */
-    if (isDashUri(filename))
+     * (pts_video freezes after preroll). Build an explicit pipeline.
+     * playbin3 plays DASH itself. */
+    if (!g_is_pb3 && isDashUri(filename))
     {
         g_gst_playbin = createDashPlaybackPipeline(filename, videosink, audiosink);
         if (!g_gst_playbin) return -1;
@@ -1495,11 +1611,31 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         return 0;
     }
 
-    g_gst_playbin = gst_element_factory_make("playbin", "gst-player"); //playbin
+    g_gst_playbin = gst_element_factory_make(g_is_pb3 ? "playbin3" : "playbin", "gst-player");
+    if(g_gst_playbin && g_is_pb3)
+    {
+        /* compressed streams to the receiver's sinks, no software decoders
+         * for what the sinks take */
+        GstCaps *stop = Pb3StopCaps(videosink, audiosink);
+        GstElement *udb = gst_bin_get_by_name(GST_BIN(g_gst_playbin), "uridecodebin3");
+        if (udb)
+        {
+            g_object_set(G_OBJECT(udb), "caps", stop, NULL);
+            gst_object_unref(udb);
+        }
+        gst_caps_unref(stop);
+        /* no NATIVE_AUDIO (like playbin): audio decoded in software (Vorbis
+         * gives F32) still needs audioconvert in front of dvbaudiosink */
+        g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(Pb3ElementAdded), NULL);
+    }
     if(g_gst_playbin)
     {
         g_signal_connect(g_gst_playbin, "about-to-finish", G_CALLBACK(gstAboutToFinishCallback), NULL);
-        TracksConnectPlaybin(g_gst_playbin);
+        if (!g_is_pb3)
+        {
+            /* playbin3 has no *-changed signals: stream collections instead */
+            TracksConnectPlaybin(g_gst_playbin);
+        }
         if( strstr(filename, "://") )
         {
             if(g_ptr_http_header_fields)
@@ -1606,7 +1742,10 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
                     g_object_set (G_OBJECT (g_subsink), "sync", FALSE, NULL);
                     g_signal_connect (g_subsink, "notify::sync", G_CALLBACK (gstCBsubsinkSync), NULL);
                     g_object_set (G_OBJECT (g_gst_playbin), "text-sink", g_subsink, NULL);
-                    g_object_set (G_OBJECT (g_gst_playbin), "current-text", -1, NULL);
+                    if (!g_is_pb3)
+                    {
+                        g_object_set (G_OBJECT (g_gst_playbin), "current-text", -1, NULL);
+                    }
                 }
                 else
                 {
@@ -1620,10 +1759,29 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
                 GstElement *vsink = gst_element_factory_make(videosink, NULL);
                 g_object_set(G_OBJECT (g_gst_playbin), "video-sink", vsink, NULL);
             }
+            else if (g_is_pb3)
+            {
+                /* playbin plugs the receiver's sink itself (rank), playbin3
+                 * leaves it to autovideosink, which drops it and takes a
+                 * fakesink: no picture while the decoder plays */
+                GstElement *vsink = gst_element_factory_make(pickFactory(NULL, "dreamvideosink", "dvbvideosink"), NULL);
+                if (vsink)
+                {
+                    g_object_set(G_OBJECT (g_gst_playbin), "video-sink", vsink, NULL);
+                }
+            }
             if (audiosink != NULL)
             {
                 GstElement *asink = gst_element_factory_make(audiosink, NULL);
                 g_object_set(G_OBJECT (g_gst_playbin), "audio-sink", asink, NULL);
+            }
+            else if (g_is_pb3)
+            {
+                GstElement *asink = gst_element_factory_make("dvbaudiosink", NULL);
+                if (asink)
+                {
+                    g_object_set(G_OBJECT (g_gst_playbin), "audio-sink", asink, NULL);
+                }
             }
             g_free(uri);
         }
