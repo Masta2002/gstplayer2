@@ -40,6 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
+VERSION = 10025
 FAILED = []
 
 
@@ -144,9 +145,9 @@ def check(name, cond, detail=''):
 def common_checks(tag, run, expect_eos=True):
     check('%s: no invalid JSON lines' % tag, not run.bad_json, repr(run.bad_json[:3]))
     ext = run.events('GSTPLAYER_EXTENDED')
-    check('%s: version 10024' % tag, [e.get('version') for e in ext] == [10024], repr(ext))
-    check('%s: feature keys start, c_l, seekms' % tag,
-          bool(ext) and all(ext[0].get(k) == 1 for k in ('start', 'c_l', 'seekms')), repr(ext))
+    check('%s: version %d' % (tag, VERSION), [e.get('version') for e in ext] == [VERSION], repr(ext))
+    check('%s: feature keys start, c_l, seekms, playbin3' % tag,
+          bool(ext) and all(ext[0].get(k) == 1 for k in ('start', 'c_l', 'seekms', 'playbin3')), repr(ext))
     glib = [line for line in run.lines if 'CRITICAL' in line or 'GLib-GObject-WARNING' in line]
     check('%s: no GLib CRITICAL lines' % tag, not glib, repr(glib[:2]))
     play = run.events('PLAYBACK_PLAY')
@@ -445,6 +446,42 @@ def test_radio_title(tmp):
     check('video: no m_t', not run.events('m_t'), repr(run.events('m_t')))
 
 
+def test_playbin3(tmp, base):
+    # --playbin3: tracks from the stream collection, a switch by
+    # select-streams, HLS through hlsdemux / hlsdemux2
+    print('--playbin3: TS with two audio tracks, switch to the second')
+    run = Run([os.path.join(MEDIA, 'two_audio.ts'), '--playbin3'] + SYNC_SINKS, timeout=60,
+              commands=[(2, 'al'), (0.5, 'a1'), (1.5, 'ac'), (0.5, 'q')])
+    common_checks('pb3-ts', run)
+    missing = [line for line in run.lines if 'GST_MISSING_PLUGIN' in line and 'playbin3' in line]
+    check('pb3-ts: playbin3 used (no fallback)', not missing, repr(missing))
+    lists = [tracks for tracks in run.events('a_l') if tracks]
+    check('pb3-ts: a_l has both tracks', bool(lists) and len(lists[-1]) == 2, repr(lists))
+    check('pb3-ts: a_s sts 0', {'id': 1, 'sts': 0} in run.events('a_s'), repr(run.events('a_s')))
+    check('pb3-ts: a_c follows the switch', bool(run.events('a_c')) and run.events('a_c')[-1].get('id') == 1,
+          repr(run.events('a_c')))
+    check('pb3-ts: PLAYBIN v 3, forced', run.events('PLAYBIN') == [{'v': 3}], repr(run.events('PLAYBIN')))
+    print('--playbin3: HLS over HTTP')
+    run = Run(['%s/hls/index.m3u8' % base, '--playbin3'] + SINKS, timeout=90)
+    common_checks('pb3-hls', run)
+    print('GSTPLAYER2_PLAYBIN3=1: local MP4 file')
+    run = Run([os.path.join(MEDIA, 'a.mp4')] + SINKS, env={'GSTPLAYER2_PLAYBIN3': '1'}, timeout=60)
+    common_checks('pb3-env', run)
+    length = run.events('PLAYBACK_LENGTH')
+    check('pb3-env: length', bool(length) and length[-1].get('length', 0) > 0, repr(length))
+    check('pb3-env: PLAYBIN v 3', run.events('PLAYBIN') == [{'v': 3}], repr(run.events('PLAYBIN')))
+    print('default: HLS over HTTP plays with playbin')
+    run = Run(['%s/hls/index.m3u8' % base] + SINKS, timeout=90)
+    common_checks('default-hls', run)
+    check('default-hls: PLAYBIN v 2', run.events('PLAYBIN') == [{'v': 2}], repr(run.events('PLAYBIN')))
+    print('--playbin / GSTPLAYER2_PLAYBIN3=0: playbin')
+    run = Run(['%s/hls/index.m3u8' % base, '--playbin'] + SINKS, timeout=90)
+    common_checks('force-pb2', run)
+    check('force-pb2: PLAYBIN v 2', run.events('PLAYBIN') == [{'v': 2}], repr(run.events('PLAYBIN')))
+    run = Run(['%s/hls/index.m3u8' % base] + SINKS, env={'GSTPLAYER2_PLAYBIN3': '0'}, timeout=90)
+    check('env-pb2: PLAYBIN v 2', run.events('PLAYBIN') == [{'v': 2}], repr(run.events('PLAYBIN')))
+
+
 def test_mpd_in_query(tmp, base):
     print('HLS URL with ".mpd" in the query (must not use the DASH pipeline)')
     run = Run(['%s/hls/index.m3u8?src=file.mpd' % base] + SINKS, timeout=60)
@@ -470,6 +507,7 @@ def main():
     test_chapters(tmp)
     test_radio_title(tmp)
     test_mpd_in_query(tmp, base)
+    test_playbin3(tmp, base)
     test_tracks_local(tmp)
     test_tracks_dash(tmp, base)
     test_tracks_ifd_live_mkv(tmp)

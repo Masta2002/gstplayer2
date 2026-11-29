@@ -222,12 +222,12 @@ int main(int argc,char* argv[])
 #if GST_VERSION_MAJOR < 1
     int ver = 20;
 #else
-    int ver = 10024;
+    int ver = 10025;
 #endif
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
-     * ga<seconds> (keyframe at or after) */
-    fprintf(stderr, "{\"GSTPLAYER_EXTENDED\":{\"version\":%d,\"gst_ver_major\":%d,\"start\":1,\"c_l\":1,\"seekms\":1}}\n", ver, GST_VERSION_MAJOR);
+     * ga<seconds> (keyframe at or after); playbin3 = --playbin3 */
+    fprintf(stderr, "{\"GSTPLAYER_EXTENDED\":{\"version\":%d,\"gst_ver_major\":%d,\"start\":1,\"c_l\":1,\"seekms\":1,\"playbin3\":1}}\n", ver, GST_VERSION_MAJOR);
 
     int c;
     opterr = 0;
@@ -235,19 +235,32 @@ int main(int argc,char* argv[])
     int usedArgs = 2;
     if(usedArgs > argc)
     {
-        printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] [-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] [-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds]\n");
+        printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] [-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] [-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds] [--playbin3|--playbin]\n");
         exit(1);
     }
     filename = g_strdup(argv[1]);
 
     static const struct option longOptions[] = {
         {"start", required_argument, NULL, 'S'},
+        {"playbin3", no_argument, NULL, '3'},
+        {"playbin", no_argument, NULL, '2'},
         {NULL, 0, NULL, 0}
     };
     double startSeconds = 0.0;
+    /* playbin unless --playbin3 (--playbin = default, explicit);
+     * GSTPLAYER2_PLAYBIN3=1 / =0 for front ends that cannot pass options */
+    int usePlaybin3 = 0;
+    if (getenv("GSTPLAYER2_PLAYBIN3") && *getenv("GSTPLAYER2_PLAYBIN3"))
+        usePlaybin3 = atoi(getenv("GSTPLAYER2_PLAYBIN3")) > 0 ? 1 : 0;
     while ((c = getopt_long (argc-1, argv+1, "i:r:s:d:p:t:l:v:a:eH:M:", longOptions, NULL)) != -1)
         switch (c)
         {
+        case '3':
+            usePlaybin3 = 1;
+            break;
+        case '2':
+            usePlaybin3 = 0;
+            break;
         case 'S':
         {
             char *end = NULL;
@@ -301,7 +314,7 @@ int main(int argc,char* argv[])
             break;
         case '?':
         default:
-            printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] [-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] [-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds]\n");
+            printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] [-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] [-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds] [--playbin3|--playbin]\n");
             exit(1);
         }
 
@@ -314,6 +327,7 @@ int main(int argc,char* argv[])
     backend_set_dash_max_video(dashMaxWidth, dashMaxHeight);
     if (startSeconds > 0)
         backend_set_start(startSeconds);
+    backend_set_playbin3(usePlaybin3);
     /* -i, before the start: the DASH pipeline takes the audio set when it is
      * created, playbin switches once the track list is known */
     if (audioTrackIdx >= 0)

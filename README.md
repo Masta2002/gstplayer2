@@ -141,6 +141,7 @@ In iptvplayer-bin-components the sources were in `gstplayer/common/` + `gstplaye
 - **Robust end:** "q", a closed stdin (the front end is gone) and SIGINT stop it; an end without EOS (the position stands still for 10 s) is detected and reported
 - **The video track goes to `/var/run/video.socket`**, so enigma2 follows the video of the player (automatic resolution and frame rate)
 - **The same keys as exteplayer3** where both players have a feature, so a front end handles both the same way
+- **playbin3 on request:** `--playbin3` plays with playbin3 - tracks from the stream collection, compressed streams to the hardware sinks. playbin stays the default: on the box (GStreamer 1.28) playbin3 plays files as well as playbin, but HLS live does not play better and the decoder position of HLS VOD and DASH is wrong. hlsdemux2 / dashdemux2 (package `gstreamer1.0-plugins-good-adaptivedemux2`) take only User-Agent, Referer and Cookie from `-H` and no proxy
 
 ---
 
@@ -164,6 +165,7 @@ gstplayer2 <url or file> [options]
 | `-M <W>x<H>` | DASH: highest video representation to use |
 | `-v <sink>`, `-a <sink>` | GStreamer video / audio sink instead of the image's |
 | `--start <s>` | start position in seconds (not for live streams); an invalid value stops with "Invalid --start value" |
+| `--playbin3` / `--playbin` | playbin3 / playbin (default); also `GSTPLAYER2_PLAYBIN3=1` / `=0` in the environment |
 
 A front end should pass an option only when the player reports it (`GSTPLAYER_EXTENDED`, see below): an unknown
 option stops gstplayer2 with its usage text.
@@ -199,7 +201,8 @@ and skips the others.
 
 | Message | Content |
 |---|---|
-| `GSTPLAYER_EXTENDED` | at the start: `version` (10000 + n for GStreamer 1.x), `gst_ver_major`, and one key per feature: `start` (`--start`), `c_l` (chapters and `cl`), `seekms` (seconds with a fraction, `ga`) |
+| `GSTPLAYER_EXTENDED` | at the start: `version` (10000 + n for GStreamer 1.x), `gst_ver_major`, and one key per feature: `start` (`--start`), `c_l` (chapters and `cl`), `seekms` (seconds with a fraction, `ga`), `playbin3` (`--playbin3` / `--playbin`) |
+| `PLAYBIN` | before the start: the pipeline that plays, `v` 3 = playbin3, 2 = playbin (or the DASH pipeline) |
 | `PLAYBACK_PLAY` | the start was accepted (`sts` 0) |
 | `PLAYBACK_INFO` | state: playing, paused, speed, ... |
 | `PLAYBACK_LENGTH` | length in seconds |
@@ -261,6 +264,7 @@ and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiv
 
 | Version | Changes |
 |---|---|
+| 10025 | `--playbin3` / `GSTPLAYER2_PLAYBIN3=1`: playbin3 with the stream collection (tracks, audio / subtitle switch by select-streams), the hardware sinks' caps as the decode stop, the hardware sinks set explicitly, `-M` for hlsdemux2 / dashdemux2; `PLAYBIN` message |
 | 10024 | track lists without holes (TS with MP2 + AC-3), audio switch answers, a closed stdin stops the player, DASH: position from the decoder and audio switch while playing, network buffering, the exteplayer3 v188 keys: `--start`, `seekms` / `ga`, chapters `c_l` / `cl`, radio title `m_t`, the track details; relative jumps near the end fixed |
 | 10023 | tracks reported again once the stream really runs (late caps, growing files, representation switches); without a new number after it: the video track to `/var/run/video.socket`, DASH audio through dvbaudiosink and sinks that preroll, SIGINT without GStreamer calls, an unsynced subtitle sink, picture subtitles taken and dropped, live datagram sources without a download preroll |
 | 10022 | all `-H` headers on every request (manifests, segments, keys), DASH pipeline built from the streams of the MPD, CI |

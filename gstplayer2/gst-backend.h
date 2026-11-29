@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <gst/gst.h>
 #include <gst/pbutils/missing-plugins.h>
+#include <gst/pbutils/descriptions.h>
 
 #define DUMP_BOOL(x) 0 == x ? "false"  : "true"
 
@@ -91,6 +92,8 @@ int  backend_seek_absolute(const double seconds);
 int  backend_seek_absolute_snap(const double seconds, const int after);
 /* --start: position the stream before it starts playing (not live streams) */
 int  backend_set_start(const double seconds);
+/* --playbin3: playbin3 instead of playbin and the own DASH pipeline */
+int  backend_set_playbin3(const int enable);
 /* c_l: the chapter list (TOC) again */
 void backend_send_chapters(void);
 int  backend_set_speed(const float speed);

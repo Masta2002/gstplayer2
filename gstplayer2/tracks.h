@@ -434,10 +434,284 @@ static void TracksReset(void)
     g_video_sink_inf.height = 0;
     g_video_sink_inf.frame_rate = 0;
     g_video_sink_inf.progressive = -1;
+    Pb3Reset();
+}
+
+/* ---------------------------------------------------------------- playbin3
+ * playbin3 (--playbin3) has no n-audio / current-audio / get-audio-pad: it
+ * announces every stream at once in a GstStreamCollection (codec, language,
+ * caps) and plays the streams of a select-streams event. A track id is the
+ * index of the stream among the streams of its type in the collection.
+ */
+static int SetStr(char **set, const char *val);
+static GstStreamCollection *g_pb3_collection = NULL;
+static GPtrArray *g_pb3_selected = NULL;   /* stream ids (gchar *) playbin3 plays */
+/* stream id -> language: the manifest language (DASH lang, HLS EXT-X-MEDIA)
+ * is in the first tags of a stream only, decodebin3 replaces them with the
+ * parser tags once the stream plays */
+static GHashTable *g_pb3_lang = NULL;
+
+static void Pb3Reset(void)
+{
+    if (g_pb3_lang)
+    {
+        g_hash_table_destroy(g_pb3_lang);
+        g_pb3_lang = NULL;
+    }
+    if (g_pb3_collection)
+    {
+        gst_object_unref(g_pb3_collection);
+        g_pb3_collection = NULL;
+    }
+    if (g_pb3_selected)
+    {
+        g_ptr_array_free(g_pb3_selected, TRUE);
+        g_pb3_selected = NULL;
+    }
+}
+
+/* the n-th stream of a type in the collection, NULL if there is none */
+static GstStream *Pb3Stream(GstStreamType type, int n)
+{
+    guint i;
+    int k = 0;
+    for (i = 0; g_pb3_collection && i < gst_stream_collection_get_size(g_pb3_collection); ++i)
+    {
+        GstStream *s = gst_stream_collection_get_stream(g_pb3_collection, i);
+        if (gst_stream_get_stream_type(s) & type)
+        {
+            if (k == n)
+            {
+                return s;
+            }
+            ++k;
+        }
+    }
+    return NULL;
+}
+
+static int Pb3Count(GstStreamType type)
+{
+    int n = 0;
+    while (Pb3Stream(type, n))
+    {
+        ++n;
+    }
+    return n;
+}
+
+/* index among its type of the selected stream of a type, -1 none */
+static int Pb3Current(GstStreamType type)
+{
+    int n;
+    GstStream *s = NULL;
+    if (!g_pb3_selected)
+    {
+        /* no streams-selected yet (the preroll waits for a late keyframe):
+         * playbin3 plays the first stream of each type by default */
+        return Pb3Stream(type, 0) ? 0 : -1;
+    }
+    for (n = 0; NULL != (s = Pb3Stream(type, n)); ++n)
+    {
+        guint j;
+        const gchar *id = gst_stream_get_stream_id(s);
+        for (j = 0; id && g_pb3_selected && j < g_pb3_selected->len; ++j)
+        {
+            if (!g_strcmp0(id, g_ptr_array_index(g_pb3_selected, j)))
+            {
+                return n;
+            }
+        }
+    }
+    return -1;
+}
+
+/* play stream n of a type (-1: none of the type) instead of the selected
+ * one, the other selected streams stay */
+static int Pb3Select(GstStreamType type, int n)
+{
+    GList *ids = NULL;
+    GstStream *want = (n >= 0) ? Pb3Stream(type, n) : NULL;
+    guint j;
+    if (!g_pb3_collection || (n >= 0 && !want))
+    {
+        return -1;
+    }
+    for (j = 0; g_pb3_selected && j < g_pb3_selected->len; ++j)
+    {
+        const gchar *id = g_ptr_array_index(g_pb3_selected, j);
+        GstStream *s = NULL;
+        guint i;
+        /* keep the selected streams of the other types */
+        for (i = 0; i < gst_stream_collection_get_size(g_pb3_collection); ++i)
+        {
+            GstStream *c = gst_stream_collection_get_stream(g_pb3_collection, i);
+            if (!g_strcmp0(gst_stream_get_stream_id(c), id))
+            {
+                s = c;
+                break;
+            }
+        }
+        if (s && !(gst_stream_get_stream_type(s) & type))
+        {
+            ids = g_list_append(ids, (gpointer)id);
+        }
+    }
+    if (!g_pb3_selected && type != GST_STREAM_TYPE_VIDEO && Pb3Stream(GST_STREAM_TYPE_VIDEO, 0))
+    {
+        /* nothing selected yet (-i before the first streams-selected): keep
+         * the video, the default selection would have it */
+        ids = g_list_append(ids, (gpointer)gst_stream_get_stream_id(Pb3Stream(GST_STREAM_TYPE_VIDEO, 0)));
+    }
+    if (want)
+    {
+        ids = g_list_append(ids, (gpointer)gst_stream_get_stream_id(want));
+    }
+    if (!ids)
+    {
+        return -1;
+    }
+    gst_element_send_event(g_gst_playbin, gst_event_new_select_streams(ids));
+    g_list_free(ids);
+    return 0;
+}
+
+/* the language of a stream: from its tags, else the one remembered */
+static gchar *Pb3Lang(GstStream *s, GstTagList *tags)
+{
+    gchar *lang = NULL;
+    const gchar *id = gst_stream_get_stream_id(s);
+    if (tags && gst_tag_list_get_string(tags, GST_TAG_LANGUAGE_CODE, &lang) && lang && id)
+    {
+        if (!g_pb3_lang)
+        {
+            g_pb3_lang = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+        }
+        g_hash_table_replace(g_pb3_lang, g_strdup(id), g_strdup(lang));
+    }
+    else if (!lang && id && g_pb3_lang && g_hash_table_lookup(g_pb3_lang, id))
+    {
+        lang = g_strdup(g_hash_table_lookup(g_pb3_lang, id));
+    }
+    return lang;
+}
+
+static void Pb3TakeCollection(GstMessage *msg)
+{
+    GstStreamCollection *collection = NULL;
+    gst_message_parse_stream_collection(msg, &collection);
+    if (collection)
+    {
+        guint i;
+        for (i = 0; i < gst_stream_collection_get_size(collection); ++i)
+        {
+            GstStream *s = gst_stream_collection_get_stream(collection, i);
+            GstTagList *tags = gst_stream_get_tags(s);
+            g_free(Pb3Lang(s, tags));
+            if (tags)
+            {
+                gst_tag_list_unref(tags);
+            }
+        }
+        if (g_pb3_collection)
+        {
+            gst_object_unref(g_pb3_collection);
+        }
+        g_pb3_collection = collection;
+        TracksMarkDirty();
+    }
+}
+
+static void Pb3TakeSelected(GstMessage *msg)
+{
+    guint i;
+    guint n = gst_message_streams_selected_get_size(msg);
+    if (g_pb3_selected)
+    {
+        g_ptr_array_free(g_pb3_selected, TRUE);
+    }
+    g_pb3_selected = g_ptr_array_new_with_free_func(g_free);
+    for (i = 0; i < n; ++i)
+    {
+        GstStream *s = gst_message_streams_selected_get_stream(msg, i);
+        if (s)
+        {
+            g_ptr_array_add(g_pb3_selected, g_strdup(gst_stream_get_stream_id(s)));
+            gst_object_unref(s);
+        }
+    }
+    TracksMarkDirty();
+}
+
+/* the tracks of a type from the collection; caps and tags may be NULL */
+static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks)
+{
+    int n = Pb3Count(type);
+    int i;
+    *tracks = g_new0(TrackDescription_t, n > 0 ? n : 1);
+    for (i = 0; i < n; ++i)
+    {
+        GstStream *s = Pb3Stream(type, i);
+        GstCaps *caps = gst_stream_get_caps(s);
+        GstTagList *tags = gst_stream_get_tags(s);
+        const GstStructure *str = (caps && gst_caps_get_size(caps) > 0) ? gst_caps_get_structure(caps, 0) : NULL;
+        TrackDescription_t *t = &(*tracks)[i];
+        gchar *lang = NULL;
+        gchar *codec = NULL;
+        const gchar *codecTag = (type == GST_STREAM_TYPE_AUDIO) ? GST_TAG_AUDIO_CODEC :
+                                (type == GST_STREAM_TYPE_TEXT) ? GST_TAG_SUBTITLE_CODEC : GST_TAG_VIDEO_CODEC;
+        t->Id = i;
+        t->progressive = -1;
+        lang = Pb3Lang(s, tags);
+        if (tags)
+        {
+            gst_tag_list_get_string(tags, codecTag, &codec);
+        }
+        if (!codec && str && type != GST_STREAM_TYPE_VIDEO)
+        {
+            /* no codec tag before the stream plays: the name from the caps
+             * ("MPEG-4 AAC" for audio/mpeg mpegversion 4, like the parser tag) */
+            codec = gst_pb_utils_get_codec_description(caps);
+        }
+        SetStr(&(t->Name), lang ? lang : "und");
+        SetStr(&(t->Encoding), (type == GST_STREAM_TYPE_VIDEO || !codec) ? (str ? gst_structure_get_name(str) : "unknown") : codec);
+        if (type == GST_STREAM_TYPE_AUDIO)
+        {
+            t->Extra = AudioExtra(str, tags);
+        }
+        else if (type == GST_STREAM_TYPE_TEXT)
+        {
+            t->Extra = SubtitleExtra(tags);
+        }
+        else if (str)
+        {
+            gst_structure_get_int(str, "width", &t->width);
+            gst_structure_get_int(str, "height", &t->height);
+            t->frame_rate = TracksFrameRate(str);
+            t->Extra = VideoExtra(str, tags);
+        }
+        g_free(lang);
+        g_free(codec);
+        if (tags)
+        {
+            gst_tag_list_unref(tags);
+        }
+        if (caps)
+        {
+            gst_caps_unref(caps);
+        }
+    }
+    return n;
 }
 
 static int GetCurrentTrack(const char *type, int *idx)
 {
+    if (isPlaybin3())
+    {
+        *idx = Pb3Current(!strcmp(type, "current-audio") ? GST_STREAM_TYPE_AUDIO :
+                          !strcmp(type, "current-text") ? GST_STREAM_TYPE_TEXT : GST_STREAM_TYPE_VIDEO);
+        return *idx;
+    }
     if (!isPlaybin())
     {
         /* DASH pipeline: one video track, the linked audio adaptation set */
@@ -477,6 +751,16 @@ static int SelectSubtitleStream(int i)
 static int SelectSubtitleTrack(unsigned int i)
 {
     int ret = -1;
+    if (isPlaybin3())
+    {
+        /* no flush seek needed: playbin3 switches on its own */
+        ret = Pb3Select(GST_STREAM_TYPE_TEXT, (int)i);
+        if (0 == ret)
+        {
+            g_subtitle_idx = (int)i;
+        }
+        return ret;
+    }
     if (!isPlaybin())
     {
         /* DASH pipeline: subtitle adaptation sets are not played */
@@ -533,6 +817,21 @@ static int SelectAudioStream(int i)
 static int SelectAudioTrack(unsigned int i)
 {
     int ret = -1;
+    if (isPlaybin3())
+    {
+        if (0 == Pb3Count(GST_STREAM_TYPE_AUDIO))
+        {
+            /* before the collection: taken once it is there (-i) */
+            g_audio_idx = (int)i;
+            return 0;
+        }
+        ret = Pb3Select(GST_STREAM_TYPE_AUDIO, (int)i);
+        if (0 == ret)
+        {
+            g_audio_idx = (int)i;
+        }
+        return ret;
+    }
     if (!isPlaybin())
     {
         /* DASH pipeline: before the demuxer exposed its pads the set is
@@ -594,6 +893,14 @@ static void FillAudioTracks()
     gint n_audio = 0;
 
     TracksFree(&g_audio_tracks, &g_audio_num);
+
+    if (isPlaybin3())
+    {
+        /* the collection names every stream at once */
+        g_audio_num = Pb3Fill(GST_STREAM_TYPE_AUDIO, &g_audio_tracks);
+        g_audio_total = g_audio_num;
+        return;
+    }
 
     if (!isPlaybin())
     {
@@ -736,7 +1043,11 @@ static void FillVideoTracks()
     /* read again every time: the caps may not have been there before */
     TracksFree(&g_video_tracks, &g_video_num);
 
-    if (!isPlaybin())
+    if (isPlaybin3())
+    {
+        g_video_num = Pb3Fill(GST_STREAM_TYPE_VIDEO, &g_video_tracks);
+    }
+    else if (!isPlaybin())
     {
         /* DASH pipeline: the one linked video stream */
         g_mutex_lock(&g_dash_lock);
@@ -843,6 +1154,13 @@ static void FillSubtitlesTracks()
     gint n_subtitles = 0;
 
     TracksFree(&g_subtitle_tracks, &g_subtitle_num);
+
+    if (isPlaybin3())
+    {
+        g_subtitle_num = Pb3Fill(GST_STREAM_TYPE_TEXT, &g_subtitle_tracks);
+        g_subtitle_total = g_subtitle_num;
+        return;
+    }
 
     if (!isPlaybin())
     {
