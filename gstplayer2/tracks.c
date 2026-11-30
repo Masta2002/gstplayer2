@@ -847,6 +847,12 @@ void TracksReset(void)
         g_free(g_track_lines[i]);
         g_track_lines[i] = NULL;
     }
+    /* the lists of the stream before: with them still there, the first
+     * refresh of a restarted stream took the default track instead of the
+     * chosen one (g_audio_idx / g_subtitle_idx are kept for it) */
+    TracksFree(&g_audio_tracks, &g_audio_num);
+    TracksFree(&g_subtitle_tracks, &g_subtitle_num);
+    TracksFree(&g_video_tracks, &g_video_num);
     g_atomic_int_set(&g_tracks_dirty, 0);
     g_tracks_retry_at = 0;
     g_tracks_retry_step = 0;
@@ -1344,6 +1350,13 @@ static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks, int *unknown
             {
                 gst_caps_unref(played);
             }
+            if (GST_STREAM_TYPE_TEXT == type && !demux && (!str || gst_structure_has_name(str, "text/x-raw")))
+            {
+                /* the played text without its demuxer's caps yet: plain
+                 * text would name it SUBRIP, 2 ms before WEBVTT (live HLS)
+                 * - the list waits (up to 2 s) */
+                ++*unknown;
+            }
         }
         lang = Pb3Lang(s, tags);
         if (tags)
@@ -1396,6 +1409,38 @@ static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks, int *unknown
         if (caps)
         {
             gst_caps_unref(caps);
+        }
+    }
+    if (GST_STREAM_TYPE_AUDIO == type && *unknown > 0)
+    {
+        /* an HLS rendition never played and without CODECS in the playlist
+         * gives no caps; the renditions of a group are alternatives of one
+         * codec: when all known tracks have the same, the others have it */
+        const gchar *known = NULL;
+        gboolean same = TRUE;
+        for (i = 0; i < n; ++i)
+        {
+            const gchar *e = (*tracks)[i].Encoding;
+            if (e && strcmp(e, "unknown"))
+            {
+                if (known && strcmp(known, e))
+                {
+                    same = FALSE;
+                }
+                known = e;
+            }
+        }
+        if (known && same)
+        {
+            gchar *enc = g_strdup(known);
+            for (i = 0; i < n; ++i)
+            {
+                if ((*tracks)[i].Encoding && !strcmp((*tracks)[i].Encoding, "unknown"))
+                {
+                    SetStr(&((*tracks)[i].Encoding), enc);
+                }
+            }
+            g_free(enc);
         }
     }
     return n;
@@ -1833,7 +1878,7 @@ static void FillAudioTracks(void)
                                   (tags && GST_IS_TAG_LIST(tags)) ? tags : NULL, i, hlsTitle);
         if (tags && GST_IS_TAG_LIST(tags))
         {
-            gst_tag_list_free(tags);
+            gst_tag_list_unref(tags);
         }
         if (caps)
         {
@@ -2070,7 +2115,7 @@ static void FillSubtitlesTracks(void)
                 SetStr(&(track->Name), (char *)g_lang);
                 g_free(g_lang);
             }
-            gst_tag_list_free(tags);
+            gst_tag_list_unref(tags);
         }
         if (caps)
         {

@@ -102,11 +102,15 @@ static void LogStop(void)
     g_thread_join(g_log_thread);
     g_log_thread = NULL;
     close(g_log_pipe);
+    /* GStreamer threads may still log at exit (a pipeline that did not
+     * stop): the file closed under the lock LogGstLine writes under */
+    g_mutex_lock(&g_log_lock);
     if (g_log_file)
     {
         fclose(g_log_file);
         g_log_file = NULL;
     }
+    g_mutex_unlock(&g_log_lock);
 }
 
 void LogStart(const char *path, int level)
@@ -158,10 +162,12 @@ static void LogGstLine(GstDebugCategory *category, GstDebugLevel level, const gc
 {
     char stamp[16];
     const gchar *text = gst_debug_message_get(message);
-    gchar *obj = (object && GST_IS_OBJECT(object)) ? gst_object_get_name(GST_OBJECT(object)) : NULL;
+    /* the name without the object lock: GStreamer logs while it holds that
+     * lock (gst_pad_add_probe), gst_object_get_name() then waited for good;
+     * GStreamer's own log function reads it the same way */
+    const gchar *obj = (object && GST_IS_OBJECT(object)) ? GST_OBJECT_NAME(object) : NULL;
     if (level > gst_debug_category_get_threshold(category))
     {
-        g_free(obj);
         return;
     }
     LogStamp(stamp, sizeof(stamp));
@@ -173,7 +179,6 @@ static void LogGstLine(GstDebugCategory *category, GstDebugLevel level, const gc
         fflush(g_log_file);
     }
     g_mutex_unlock(&g_log_lock);
-    g_free(obj);
 }
 
 void LogGst(void)

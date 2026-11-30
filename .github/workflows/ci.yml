@@ -123,3 +123,15 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: python3 .github/ci/test_gstplayer2.py gstplayer2/gstplayer2-asan $RUNNER_TEMP/media gst-ifdsrc/src/.libs
+
+      - name: tests (gstplayer2, leaks of its own code)
+        # LeakSanitizer on: GStreamer / GLib keep memory on purpose until the
+        # exit, the filter counts only leaks allocated in gstplayer2's sources
+        if: success() || failure()
+        env:
+          ASAN_OPTIONS: detect_leaks=1:exitcode=0:log_path=${{ runner.temp }}/lsan/asan
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: |
+          mkdir -p "$RUNNER_TEMP/lsan"
+          python3 .github/ci/test_gstplayer2.py gstplayer2/gstplayer2-asan $RUNNER_TEMP/media gst-ifdsrc/src/.libs || true
+          python3 .github/ci/lsan_filter.py "$RUNNER_TEMP/lsan"

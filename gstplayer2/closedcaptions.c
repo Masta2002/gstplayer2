@@ -268,7 +268,9 @@ static gboolean CcScanAccessUnit(const guint8 *d, gsize size, gint64 ms)
     return any;
 }
 
-static void CcSend(gint64 start, gint64 end)
+/* the current text from start to end: into out when given (sent after the
+ * lock is gone), else to stderr */
+static void CcSend(GString *out, gint64 start, gint64 end)
 {
     gchar *escaped = NULL;
     if ((!g_cc_enabled && !g_cc_stream) || '\0' == g_cc_text[0] || end <= start)
@@ -276,8 +278,16 @@ static void CcSend(gint64 start, gint64 end)
         return;
     }
     escaped = json_escape(g_cc_text);
-    fprintf(stderr, "{\"PLAYBACK_SUBTITLE\":{\"start\":%lld, \"duration\":%lld, \"text\":\"%s\", \"cc\":1}}\n",
-            (long long)start, (long long)(end - start), escaped);
+    if (out)
+    {
+        g_string_append_printf(out, "{\"PLAYBACK_SUBTITLE\":{\"start\":%lld, \"duration\":%lld, \"text\":\"%s\", \"cc\":1}}\n",
+                               (long long)start, (long long)(end - start), escaped);
+    }
+    else
+    {
+        fprintf(stderr, "{\"PLAYBACK_SUBTITLE\":{\"start\":%lld, \"duration\":%lld, \"text\":\"%s\", \"cc\":1}}\n",
+                (long long)start, (long long)(end - start), escaped);
+    }
     g_free(escaped);
 }
 
@@ -610,27 +620,44 @@ void CcTick(void)
     {
         safe = g_cc_horizon - CC_REORDER_MS;
     }
-    while (safe >= 0 && g_cc_queued > 0 && g_cc_queue[0].ms <= safe)
     {
-        CcPair_t p = g_cc_queue[0];
-        --g_cc_queued;
-        memmove(g_cc_queue, g_cc_queue + 1, g_cc_queued * sizeof(CcPair_t));
-        cea608_process_pair(&g_cc_dec, (guint8)(p.pair >> 8), (guint8)(p.pair & 0xff));
-        if (g_cc_dec.changed)
+        /* the pairs taken by index, the queue moved once; the pieces sent
+         * after the lock is gone: the video sink's streaming thread waits
+         * for this lock (CcProbe), and a stderr the front end does not read
+         * at once must not stop the picture (8192 queued pairs one by one
+         * were also ~0.5 GB of memmove) */
+        guint n = 0;
+        GString *out = g_string_new(NULL);
+        while (safe >= 0 && n < g_cc_queued && g_cc_queue[n].ms <= safe)
         {
-            g_cc_dec.changed = 0;
-            cea608_build_text(&g_cc_dec, text, sizeof(text));
-            if (strcmp(text, g_cc_text))
+            CcPair_t p = g_cc_queue[n++];
+            cea608_process_pair(&g_cc_dec, (guint8)(p.pair >> 8), (guint8)(p.pair & 0xff));
+            if (g_cc_dec.changed)
             {
-                /* the old text ends where the new one starts */
-                CcSend(g_cc_sent_until, p.ms);
-                g_strlcpy(g_cc_text, text, sizeof(g_cc_text));
-                g_cc_text_start = p.ms;
-                g_cc_sent_until = p.ms;
+                g_cc_dec.changed = 0;
+                cea608_build_text(&g_cc_dec, text, sizeof(text));
+                if (strcmp(text, g_cc_text))
+                {
+                    /* the old text ends where the new one starts */
+                    CcSend(out, g_cc_sent_until, p.ms);
+                    g_strlcpy(g_cc_text, text, sizeof(g_cc_text));
+                    g_cc_text_start = p.ms;
+                    g_cc_sent_until = p.ms;
+                }
             }
         }
+        if (n > 0)
+        {
+            g_cc_queued -= n;
+            memmove(g_cc_queue, g_cc_queue + n, g_cc_queued * sizeof(CcPair_t));
+        }
+        g_mutex_unlock(&g_cc_lock);
+        if (out->len > 0)
+        {
+            fputs(out->str, stderr);
+        }
+        g_string_free(out, TRUE);
     }
-    g_mutex_unlock(&g_cc_lock);
 
     if (safe < 0 || '\0' == g_cc_text[0])
     {
@@ -638,14 +665,14 @@ void CcTick(void)
     }
     if (safe - g_cc_text_start >= CC_EXPIRE_MS)
     {
-        CcSend(g_cc_sent_until, g_cc_text_start + CC_EXPIRE_MS);
+        CcSend(NULL, g_cc_sent_until, g_cc_text_start + CC_EXPIRE_MS);
         g_cc_text[0] = '\0';
         g_cc_sent_until = g_cc_text_start + CC_EXPIRE_MS;
         return;
     }
     if (safe - g_cc_sent_until >= CC_PIECE_MS)
     {
-        CcSend(g_cc_sent_until, safe);
+        CcSend(NULL, g_cc_sent_until, safe);
         g_cc_sent_until = safe;
     }
 }
