@@ -7,6 +7,7 @@
 #define GSTPLAYER2_BACKEND_INTERNAL_H
 
 #include "gst-backend.h"
+#include "log.h"
 
 /* the id exteplayer3 gives its closed caption track: front ends know it */
 #define CC_TRACK_ID 65536
@@ -49,6 +50,7 @@ extern DashState_t g_dash;
 
 gboolean isPlaybin(void);
 gboolean isPlaybin3(void);
+gboolean isDashPipeline(void);
 /* DASH pipeline: play another audio adaptation set */
 int dashSwitchAudio(int i);
 
@@ -76,6 +78,13 @@ void UpdateVideoTrackInf_1(const int aspect, const int width, const int height);
 void UpdateVideoTrackInf_2(const unsigned int framerate);
 void UpdateVideoTrackInf_3(const unsigned int progressive);
 int SelectAudioStream(int i);
+/* the dvb video sink's eventGammaChanged: the HDR type when caps and SEI
+ * say nothing */
+void TracksSetSinkGamma(int gamma);
+/* subtitle sink: the text of a buffer for PLAYBACK_SUBTITLE (NULL: none),
+ * the CEA-608 payload type of a caption stream (-1: not one) */
+gchar *SubtitleText(const GstStructure *s, const guint8 *data, gsize size);
+int SubtitleCcPayload(const GstStructure *s);
 /* playbin3: the stream collection */
 void Pb3Reset(void);
 void Pb3TakeCollection(GstMessage *msg);
@@ -93,12 +102,17 @@ void CcReset(void);
 void CcTick(void);
 gboolean CcAvailable(void);
 void CcEnable(const gboolean on);
+/* a CEA-608 subtitle stream (MOV c608) is the selected track or not */
+void CcStreamSelect(const gboolean on);
+/* subtitle sink streaming thread: a buffer of that stream, ms stream time */
+void CcStreamBuffer(const guint8 *data, gsize size, int payload, gint64 ms);
 
 /* ---- audioinfo.c ---- */
 
 void AudioInfoReset(void);
 void AudioInfoWatch(GstPad *pad, int idx, const GstCaps *caps);
-void AudioInfoGet(int idx, const char **desc, guint *channels);
+void AudioInfoGet(int idx, const char **desc, guint *channels, guint *rate, guint *bits);
+gboolean AudioInfoPending(void);
 guint AudioInfoAacChannels(const GstStructure *s);
 
 /* ---- cencdec.c ---- */

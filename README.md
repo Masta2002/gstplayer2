@@ -134,7 +134,8 @@ In iptvplayer-bin-components the sources were in `gstplayer/common/` + `gstplaye
 - **MPEG-DASH** through an own pipeline (`souphttpsrc ! dashdemux`, a `parsebin` and the hardware sink per stream): only the streams the MPD has get a sink (video-only and audio-only MPDs work), `-M WxH` limits the video representation, `-i` chooses the audio adaptation set, `a<N>` switches it while playing, the position comes from the decoder
 - **HTTP headers** for every request (`-H key=value`: Referer, Cookie, User-Agent, ..., also proxies), on the media URL, the HLS / DASH manifest, the segments and the keys
 - **Tracks** reported on their own whenever they change (also when the caps come late), switching audio and subtitle tracks, with the details exteplayer3 v188 gives: codec description, channels, sample rate, language, title; video size, frame rate, scan type, aspect ratio, HDR type, profile, bit depth, colour primaries / transfer
-- **Embedded text subtitles** (`-e`) as JSON (start, duration, text); picture subtitles of a stream are taken and dropped so they cannot stop it
+- **Embedded text subtitles** (`-e`) as JSON (start, duration, text): SubRip, ASS / SSA (the dialogue fields and override tags taken off), WebVTT (also in Matroska / WebM), 3GPP timed text; the tracks named as exteplayer3 names them (`S_TEXT/SUBRIP`, `S_TEXT/ASS`, `S_TEXT/WEBVTT`, `S_TEXT/MOV`, `S_TEXT/EIA608`, `S_GRAPHIC/PGS`, `S_GRAPHIC/DVB`, ...); picture subtitles of a stream are taken and dropped so they cannot stop it
+- **HLS audio names:** with the patched hlsdemux of some OE-A images (`/tmp/gsthlsaudiometa.info`, as servicemp3) the language and name of each EXT-X-MEDIA rendition
 - **Chapters** (`c_l`, MKV / MP4) and the **song of a radio stream** (`m_t`, ICY StreamTitle or the stream's tags)
 - **Start position** (`--start`), seeks to a second with a fraction, to the keyframe at or after a position, relative jumps that stop before the end
 - **Network buffering:** the start waits for 100 %; then it pauses only on an empty buffer and plays on at 100 %, the drain into the hardware sinks right after the start does not count. A stream without a length (HLS live, TS over http) never pauses for the buffer - the decoder's buffer bridges a slow download (a pause on every refill stopped the picture)
@@ -143,7 +144,7 @@ In iptvplayer-bin-components the sources were in `gstplayer/common/` + `gstplaye
 - **Seeks** before the start are taken once it plays; seeks while the last one has not prerolled wait, only the newest is done
 - **Fast forward / rewind** (`f<n>` / `b<n>`) as keyframe seeks every 400 ms (the dvb sinks have no trick mode); `c` plays on from there
 - **Track switches** wait for PLAYING (a paused pipeline or a preroll deadlocked the selector), then drop what the old track queued (not on a source that cannot seek)
-- **Closed captions** CEA-608 CC1 of H.264 / H.265 / MPEG-2 video (A/53): track `65536` in `s_l` ("CEA-608", "CC1"), text as `PLAYBACK_SUBTITLE`
+- **Closed captions** CEA-608 CC1 of H.264 / H.265 / MPEG-2 video (A/53): track `65536` in `s_l` (`S_TEXT/EIA608`, title "CC1", as exteplayer3), text as `PLAYBACK_SUBTITLE`; a CEA-608 stream of its own (MOV / MP4 `c608`) is an ordinary `S_TEXT/EIA608` track that goes through the same decoder
 - **CENC (ClearKey)** with `--key kid:key` as exteplayer3: `cenc` (AES-CTR) and `cbcs` (AES-CBC pattern) MP4 / DASH, a decryptor of the player that decodebin plugs
 - **A broken network stream starts again** (a read error, a 404 of a segment): up to 3 times, the count starts again after a minute without an error; a VOD stream goes on where it was
 - **A stop that hangs** in the sinks ends the process after 8 s, so `/dev/dvb` is free for the next player and enigma2
@@ -153,7 +154,7 @@ In iptvplayer-bin-components the sources were in `gstplayer/common/` + `gstplaye
 - **Robust end:** "q", a closed stdin (the front end is gone) and SIGINT stop it; an end without EOS (the position stands still for 10 s) is detected and reported
 - **The video track goes to `/var/run/video.socket`**, so enigma2 follows the video of the player (automatic resolution and frame rate)
 - **The same keys as exteplayer3** where both players have a feature, so a front end handles both the same way
-- **playbin3 on request:** `--playbin3` plays with playbin3 - tracks from the stream collection, compressed streams to the hardware sinks. playbin stays the default: on the box (GStreamer 1.28) playbin3 plays files as well as playbin, but HLS live does not play better and the decoder position of HLS VOD and DASH is wrong. hlsdemux2 / dashdemux2 (package `gstreamer1.0-plugins-good-adaptivedemux2`) take only User-Agent, Referer and Cookie from `-H` and no proxy
+- **playbin3 on request:** `--playbin3` plays with playbin3 - tracks from the stream collection, compressed streams to the hardware sinks. playbin stays the default: on the box (GStreamer 1.28) playbin3 plays files as well as playbin, but HLS live does not play better and the decoder time of HLS VOD and DASH is wrong (the pipeline position is taken where the decoder time is 5 s or more off). hlsdemux2 / dashdemux2 (package `gstreamer1.0-plugins-good-adaptivedemux2`) take only User-Agent, Referer and Cookie from `-H` and no proxy
 
 ---
 
@@ -178,10 +179,28 @@ gstplayer2 <url or file> [options]
 | `-v <sink>`, `-a <sink>` | GStreamer video / audio sink instead of the image's |
 | `--start <s>` | start position in seconds (not for live streams); an invalid value stops with "Invalid --start value" |
 | `--playbin3` / `--playbin` | playbin3 / playbin (default); also `GSTPLAYER2_PLAYBIN3=1` / `=0` in the environment |
+| `--log <file>` | log file: every JSON line with the time and GStreamer's debug output (level 2 = warnings unless `-L` / `GST_DEBUG`); also `GSTPLAYER2_LOG=<file>`; stderr stays as it is |
+| `-L <level>` | GStreamer debug level 0..9 as exteplayer3's `-L` (into the log file, without one on stderr) |
 | `--key <kid>:<key>` | CENC content key, 32 hex digits each (repeatable; only `<key>` = for every KID), as exteplayer3; an invalid value stops with "Invalid --key value" |
 
 A front end should pass an option only when the player reports it (`GSTPLAYER_EXTENDED`, see below): an unknown
 option stops gstplayer2 with its usage text.
+
+| Environment | Meaning |
+|---|---|
+| `GSTPLAYER2_PLAYBIN3=1` / `=0` | as `--playbin3` / `--playbin` |
+| `GSTPLAYER2_NO_BLANK=1` | do not blank the video plane at the end (by default, once the pipeline is gone, `/dev/dvb/adapter0/video0` gets `VIDEO_STOP` (blank) and `VIDEO_SELECT_SOURCE` demux, as OpenViX after servicemp3; skipped when the device is busy) |
+| `GSTPLAYER2_LOG=<file>` | as `--log <file>` |
+| `GSTPLAYER2_POS_DEBUG=1` | a `GST_WARNING` "position debug" line for every position query: state, decoder time, pipeline time, last position (for a position that stands or jumps) |
+| `GSTPLAYER2_CENC_DEBUG=1` | the encryption info of every CENC sample as `GST_WARNING` |
+
+| Exit code | When (as exteplayer3) |
+|---|---|
+| 0 | the end after the stream opened (`q`, stdin closed, end of the stream, an error while playing) |
+| 10 | the open failed: an error, an assertion in GStreamer (`abort`) or the end before the first preroll (HTTP 404, a missing file, ...), after `PLAYBACK_OPEN` with `sts` -1 |
+| 11 | `q` or stdin closed while the stream was still opening (no preroll yet); the stop gets 1 s, then the process ends |
+| 246 | the pipeline could not be built (no playbin) |
+| 1 | usage error, invalid option value, the stop watchdog (`stop_hang`), or an assertion in GStreamer after the open (`abort`) |
 
 ---
 
@@ -219,14 +238,15 @@ and skips the others.
 | `GSTPLAYER_EXTENDED` | at the start: `version` (10000 + n for GStreamer 1.x), `gst_ver_major`, and one key per feature: `start` (`--start`), `c_l` (chapters and `cl`), `seekms` (seconds with a fraction, `ga`), `playbin3` (`--playbin3` / `--playbin`), `drmkey` (`--key`) |
 | `PLAYBIN` | before the start: the pipeline that plays, `v` 3 = playbin3, 2 = playbin (or the DASH pipeline) |
 | `PLAYBACK_PLAY` | the start was accepted (`sts` 0) |
+| `PLAYBACK_OPEN` | as exteplayer3: `OutputName` ("gstreamer"), `file`, `sts` 0 when the stream prerolled the first time (before the track lists), `sts` < 0 when the open failed (exit code 10) |
 | `PLAYBACK_INFO` | state: playing, paused, speed, ... |
 | `PLAYBACK_LENGTH` | length in seconds |
 | `J` | position in ms |
 | `PLAYBACK_SEEK_ABS` / `PLAYBACK_SEEK` | answer of `g` / `k` |
-| `PLAYBACK_STOP` | the end: `sts`, and why when it was not `q`: `eof` (stdin closed), `eos_fix` (no progress for 10 s, `ms` = the position), `ctrl-c`, `stop_hang` (the stop hung, `sts` -1) |
-| `a_l` / `a_c` / `a_s` | audio tracks: `id`, `e` (codec), `n` (language), `c` (channels), `d` (description, e.g. "Dolby Digital +", "Dolby Digital + Atmos", "DTS-HD MA + DTS:X"), `t` (title), `sr` (sample rate), `br` (nominal bitrate), `cl` (layout), `bps`; `a_s` = answer of `a<n>` (`sts` 0: switching) |
+| `PLAYBACK_STOP` | the end: `sts`, and why when it was not `q`: `eof` (stdin closed), `eos_fix` (no progress for 10 s, `ms` = the position), `ctrl-c`, `stop_hang` (the stop hung, `sts` -1), `opening` (`q` / stdin closed before the stream opened, exit code 11), `abort` (an assertion in a GStreamer plugin ended the process, with a `GST_ERROR` before; e.g. tsdemux with Opus 7.1) |
+| `a_l` / `a_c` / `a_s` | audio tracks: `id`, `e` (codec), `n` (language, ISO 639-2/B as exteplayer3: "ger", "fre"), `c` (channels), `d` (description, e.g. "Dolby Digital +", "Dolby Digital + Atmos", "DTS-HD MA + DTS:X"), `t` (title), `sr` (sample rate), `br` (nominal bitrate), `cl` (layout), `bps`; `a_s` = answer of `a<n>` (`sts` 0: switching) |
 | `s_l` / `s_c` / `s_s` | subtitle tracks: `id`, `e`, `n`, `f` (forced), `t` (title) |
-| `v_c` | current video track: `w`, `h`, `f` (fps * 1000), `p` (progressive), `an` / `ad` (aspect ratio), `hdr` (0 SDR, 1 HDR10, 2 HLG, 3 other BT.2020), `pr` (profile@level), `bd` (bit depth), `cr` / `tc` (primaries / transfer) |
+| `v_c` | current video track: `w`, `h`, `f` (fps * 1000), `p` (progressive), `an` / `ad` (aspect ratio), `hdr` (0 SDR, 1 HDR10, 2 HLG, 3 other BT.2020; from the caps, the HEVC SEI, else the dvb video sink's `eventGammaChanged`), `pr` (profile@level), `bd` (bit depth), `cr` / `tc` (primaries / transfer) |
 | `c_l` | chapters: `[{"id", "s" (start ms), "e" (end ms), "t" (title)}, ...]` |
 | `m_t` | the song of a stream without video: `rt` ("Artist - Title"), `t`, `a` |
 | `PLAYBACK_SUBTITLE` | a text subtitle (`-e`): `start`, `duration` (ms), `text`; closed captions with `cc` 1, sent in pieces that follow each other without overlap |
@@ -235,7 +255,7 @@ and skips the others.
 | `PLAYBACK_REDIRECT` | a `redirect` message is followed: `uri` |
 | `GST_ERROR` | an error of GStreamer: `msg`, `code`, `domain` (`resource`, `stream`, `core`, `library`), `src` (element), `http` (HTTP status, 0 = none), `fatal` (0: playback goes on, e.g. the audio sink cannot play the codec while the picture runs) |
 | `GST_MISSING_PLUGIN` | a plugin is missing: `msg`, `type` (`decoder`, ...), `caps` (media type, e.g. `video/x-h265`) |
-| `GST_WARNING` | a problem worked around: `msg` (a pause that did not take effect; a stream error and the restart, `restart` = its number) |
+| `GST_WARNING` | a problem worked around: `msg` (a pause that did not take effect; a stream error and the restart, `restart` = its number; a resume after more than 30 s pause on a seekable source that is not `filesrc` / `souphttpsrc` (rtmp, `ifd://`, ...) seeks to the last position, the "seeking unpause" of servicemp3) |
 
 The track lists are sent once every stream of the kind is known (up to 2 s after the start) and again whenever they
 change; the video track also goes to `/var/run/video.socket`.
@@ -282,6 +302,7 @@ and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiv
 
 | Version | Changes |
 |---|---|
+| 10029 | as exteplayer3: exit code 11 for q while opening, 10 and `PLAYBACK_OPEN` sts -1 for an open that fails, `PLAYBACK_OPEN` sts 0; subtitle names `S_TEXT/SUBRIP` `/ASS` `/WEBVTT` `/MOV` `/EIA608`, languages ISO 639-2/B; WebVTT in Matroska / WebM, ASS without ssaparse, CEA-608 tracks of MOV / MP4 through the CC decoder; HLS audio names of `/tmp/gsthlsaudiometa.info`; HDR from the sink's `eventGammaChanged`; the early EOS of the dvb sinks waits for the decoder (ends after a seek, short files); no flush seek on an audio switch of live DASH; seeking unpause after a long pause (rtmp, ifdsrc); the video plane is blanked at the end (`GSTPLAYER2_NO_BLANK=1`); an assertion in GStreamer ends with `GST_ERROR` / `PLAYBACK_STOP` `abort` instead of a crash; `--log <file>` / `GSTPLAYER2_LOG` / `-L <level>`; an open with a server error (5xx) is retried (3 times); positions: no stale decoder time of the stream before at the start, no `J` unasked at the preroll, live HLS with WebVTT runs on (the text sink no longer drops the decoder time), DASH asks its video sink; track lines with only a new bitrate at most once a minute; `GSTPLAYER2_POS_DEBUG`; playbin3: closed captions (CC1), track names and AAC channels from the caps the sinks get, positions as with playbin |
 | 10028 | from the servicemp3 of OpenViX / OpenBh: restart of a broken network stream, stop watchdog, SCTE-35 / emsg ad markers dropped, `BITRATE`, `redirect`, HDR from caps metadata / HEVC SEI, E-AC-3 Atmos / DTS profile / channels from the frames; CENC with `--key` (own AES, no libcrypto) |
 | 10027 | code: GNU C17 (clean as C23, CI builds both, `-Wextra`), `poll()`, `strtol`, prototypes, `g_autofree` / `g_autoptr`; `tracks.c`, `closedcaptions.c` own translation units with `backend-internal.h` |
 | 10026 | buffering: no pause without a length (HLS live played), pause only on an empty buffer. From servicemp3 (openATV): position fallback and position while paused / after a seek, ssl-strict / timeout / retries without `-H`, track switches deferred to PLAYING and in the right order (1.28 selector deadlock), `GST_ERROR` `domain` / `src` / `http` / `fatal`, `GST_MISSING_PLUGIN` `type` / `caps`, seek queue, seeks before the start, recovery of a pause that hangs, fast forward / rewind on a timer (`b<n>` fell through to `g`, `m<n>` to `f`), closed captions CEA-608 CC1 (`s65536`, `s-1`) |
