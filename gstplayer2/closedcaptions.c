@@ -11,8 +11,13 @@
  * video buffer and sends each text in pieces that end where the next change
  * is or where the decoded data ends - the next piece starts there.
  *
- * The track appears in s_l as id CC_TRACK_ID ("CEA-608", "CC1") once caption
- * data came; selecting it switches playbin's text stream off.
+ * The track appears in s_l as id CC_TRACK_ID ("S_TEXT/EIA608", title "CC1")
+ * once caption data came; selecting it switches playbin's text stream off.
+ *
+ * A CEA-608 subtitle stream of its own (MOV / MP4 c608: qtdemux gives
+ * closedcaption/x-cea-608) is an ordinary text track of playbin; while it is
+ * the selected one the subtitle sink feeds its pairs into the same queue
+ * and decoder (CcStreamBuffer) instead of the video's.
  */
 #include <stdio.h>
 #include <string.h>
@@ -49,9 +54,11 @@ static guint g_cc_queued = 0;
 static gint64 g_cc_horizon = -1;          /* newest video buffer, stream ms */
 static gboolean g_cc_flushed = FALSE;     /* a flush came: reset in the main loop */
 static gint g_cc_seen = 0;                /* caption data came (atomic) */
+static gint g_cc_stream_feed = 0;         /* a CEA-608 subtitle stream is selected (atomic) */
 
 /* main thread only */
 gboolean g_cc_enabled = FALSE;
+static gboolean g_cc_stream = FALSE;      /* decode the CEA-608 subtitle stream */
 static Cea608Decoder g_cc_dec;
 static gchar g_cc_text[CEA608_TEXT_MAX];
 static gint64 g_cc_text_start = -1;       /* where the text began */
@@ -65,6 +72,16 @@ static int g_cc_scan_misses = 0;          /* frames searched without captions */
 gint g_bitstream_hdr = 0;
 
 static void CcEnqueue(gint64 ms, guint16 pair);
+
+/* a pair of the video's captions: not while a caption stream is decoded,
+ * the two would mix in the decoder */
+static void CcEnqueueVideo(gint64 ms, guint16 pair)
+{
+    if (!g_atomic_int_get(&g_cc_stream_feed))
+    {
+        CcEnqueue(ms, pair);
+    }
+}
 
 /* the video caps: codec and how the NAL units are framed */
 static void CcTakeCaps(GstCaps *caps)
@@ -168,7 +185,7 @@ static gboolean CcSei(const guint8 *nal, gsize size, gint64 ms)
                     {
                         any = TRUE;
                     }
-                    CcEnqueue(ms, pairs[k]);
+                    CcEnqueueVideo(ms, pairs[k]);
                 }
             }
         }
@@ -254,7 +271,7 @@ static gboolean CcScanAccessUnit(const guint8 *d, gsize size, gint64 ms)
 static void CcSend(gint64 start, gint64 end)
 {
     gchar *escaped = NULL;
-    if (!g_cc_enabled || '\0' == g_cc_text[0] || end <= start)
+    if ((!g_cc_enabled && !g_cc_stream) || '\0' == g_cc_text[0] || end <= start)
     {
         return;
     }
@@ -404,7 +421,7 @@ static GstPadProbeReturn CcProbe(GstPad *pad, GstPadProbeInfo *info, gpointer us
                         TracksMarkDirty(); /* the CC1 track appears in s_l */
                     }
                 }
-                CcEnqueue(ms, pairs[k]);
+                CcEnqueueVideo(ms, pairs[k]);
             }
         }
         /* a stream without captions is not searched for ever: 300 frames
@@ -487,8 +504,54 @@ void CcReset(void)
     g_mutex_unlock(&g_cc_lock);
     g_atomic_int_set(&g_cc_seen, 0);
     g_atomic_int_set(&g_bitstream_hdr, 0);
+    g_atomic_int_set(&g_cc_stream_feed, 0);
     g_cc_enabled = FALSE;
+    g_cc_stream = FALSE;
     CcResetDecoding();
+}
+
+void CcStreamSelect(const gboolean on)
+{
+    if (on == g_cc_stream)
+    {
+        return;
+    }
+    if (!g_cc_queue)
+    {
+        g_cc_queue = g_new(CcPair_t, CC_QUEUE_MAX);
+    }
+    /* the queue held the other source's pairs */
+    g_mutex_lock(&g_cc_lock);
+    g_cc_queued = 0;
+    g_atomic_int_set(&g_cc_stream_feed, on ? 1 : 0);
+    g_mutex_unlock(&g_cc_lock);
+    CcResetDecoding();
+    g_cc_stream = on;
+}
+
+void CcStreamBuffer(const guint8 *data, gsize size, int payload, gint64 ms)
+{
+    guint16 pairs[128];
+    size_t n, k;
+    if (ms < 0 || !data || 0 == size || !g_atomic_int_get(&g_cc_stream_feed))
+    {
+        return;
+    }
+    n = cea608_extract_field1(payload, data, size, pairs, G_N_ELEMENTS(pairs));
+    g_mutex_lock(&g_cc_lock);
+    if (g_cc_queue && g_atomic_int_get(&g_cc_stream_feed))
+    {
+        for (k = 0; k < n; ++k)
+        {
+            CcEnqueue(ms, pairs[k]);
+        }
+        /* without a video probe nothing else says how far the stream is */
+        if (!g_cc_pad && ms > g_cc_horizon)
+        {
+            g_cc_horizon = ms;
+        }
+    }
+    g_mutex_unlock(&g_cc_lock);
 }
 
 gboolean CcAvailable(void)
@@ -524,7 +587,7 @@ void CcTick(void)
         g_cc_flushed = FALSE;
         CcResetDecoding();
     }
-    if (!g_cc_enabled)
+    if (!g_cc_enabled && !g_cc_stream)
     {
         /* not shown: nothing decoded (the sink may have read the whole
          * file, the captions must still come once CC1 is chosen); only what
