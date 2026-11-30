@@ -83,7 +83,7 @@ jobs:
           libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 
     - name: Install the build wrapper
-      uses: SonarSource/sonarqube-scan-action/install-build-wrapper@e805d875275f728fac1885b413934be6d7c63f65 # v8.4.1
+      uses: SonarSource/sonarqube-scan-action/install-build-wrapper@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
 
     # gstplayer2 with its Makefile (as in ci.yml), gst-ifdsrc with autotools
     - name: Build under the build wrapper
@@ -96,7 +96,7 @@ jobs:
         build-wrapper-linux-x86-64 --out-dir "$BUILD_WRAPPER_OUT_DIR" bash "$RUNNER_TEMP/build.sh"
 
     - name: SonarCloud scan
-      uses: SonarSource/sonarqube-scan-action@e805d875275f728fac1885b413934be6d7c63f65 # v8.4.1
+      uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
       env:
         SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
       with:
