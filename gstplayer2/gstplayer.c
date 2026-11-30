@@ -267,7 +267,7 @@ int main(int argc,char* argv[])
 #if GST_VERSION_MAJOR < 1
     int ver = 20;
 #else
-    int ver = 10029;
+    int ver = 10030;
 #endif
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
@@ -616,11 +616,15 @@ int main(int argc,char* argv[])
             }
             case 'l':
             {
-                /*
+                /* the length on request, as exteplayer3 (E2iPlayer asks every
+                 * second: a growing ifd:// file, a live window); only a known
+                 * one - an unknown length in the preroll is no 0 */
                 double length = 0;
                 commandRetVal = backend_query_duration(&length);
-                fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":%d}}\n", length, commandRetVal);
-                */
+                if (0 == commandRetVal && length > 0)
+                {
+                    fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":%d}}\n", length, commandRetVal);
+                }
                 break;
             }
             case 'j':
