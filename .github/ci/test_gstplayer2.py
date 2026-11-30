@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10028
+VERSION = 10029
 FAILED = []
 
 
@@ -58,6 +58,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         with REQUESTS_LOCK:
             REQUESTS.append((self.path, dict(self.headers.items())))
+        if self.path.startswith('/hang/'):
+            # a server that accepts and never answers: the open hangs
+            time.sleep(30)
+            return None
         if SLOW_SEGMENTS[0] and self.path.rsplit('/', 1)[-1].startswith('chunk-'):
             # DASH in about real time: fakesink plays as fast as the data comes
             time.sleep(SLOW_SEGMENTS[0])
@@ -152,6 +156,8 @@ def common_checks(tag, run, expect_eos=True):
     check('%s: no GLib CRITICAL lines' % tag, not glib, repr(glib[:2]))
     play = run.events('PLAYBACK_PLAY')
     check('%s: PLAYBACK_PLAY sts 0' % tag, bool(play) and play[0].get('sts') == 0, repr(play))
+    opens = run.events('PLAYBACK_OPEN')
+    check('%s: PLAYBACK_OPEN sts 0 once' % tag, [o.get('sts') for o in opens] == [0], repr(opens))
     if expect_eos:
         check('%s: ends by itself' % tag, not run.timed_out)
         check('%s: exit code 0' % tag, run.returncode == 0, 'rc=%r\n%s' % (run.returncode, run.dump()))
@@ -275,7 +281,7 @@ def test_tracks_dash(tmp, base):
     print('tracks reported on their own (DASH, 2 audio languages)')
     run = Run(['%s/dash-multi/manifest.mpd' % base] + SINKS, timeout=60)
     common_checks('tracks-dash', run)
-    track_checks('tracks-dash', run, 1920, 1080, ['deu', 'eng'])
+    track_checks('tracks-dash', run, 1920, 1080, ['ger', 'eng'])
 
 
 def test_tracks_ifd_live_mkv(tmp):
@@ -350,7 +356,7 @@ def test_dash_multi(tmp, base):
     check('dash-multi: first audio language played, second not downloaded', '2' in segs and '3' not in segs, repr(sorted(segs)))
     lists = run.events('a_l')
     names = [t.get('n') for t in lists[-1]] if lists else []
-    check('dash-multi: audio track list has both languages', names == ['deu', 'eng'], repr(lists))
+    check('dash-multi: audio track list has both languages', names == ['ger', 'eng'], repr(lists))
 
     print('DASH -M 1280x720')
     with REQUESTS_LOCK:
@@ -509,6 +515,33 @@ def test_controls(tmp, base):
           any(e.get('domain') == 'resource' and e.get('http') == 404 and e.get('fatal') == 1 for e in errors),
           repr(errors))
     check('http-404: ends by itself', not run.timed_out)
+    opens = run.events('PLAYBACK_OPEN')
+    check('http-404: PLAYBACK_OPEN sts < 0, exit code 10 (as exteplayer3)',
+          bool(opens) and opens[-1].get('sts', 0) < 0 and run.returncode == 10,
+          'rc=%r %r' % (run.returncode, opens))
+    # q / stdin closed while the open hangs: exit code 11 within about 1 s
+    for tag, cmd in (('quit-opening', 'q'), ('eof-opening', None)):
+        print('%s: %s while the server does not answer' % (tag, 'q' if cmd else 'stdin closed'))
+        run = Run(['%s/hang/a.mp4' % base] + SINKS, timeout=20, commands=[(1.5, cmd)])
+        check('%s: exit code 11' % tag, run.returncode == 11, 'rc=%r\n%s' % (run.returncode, run.dump()))
+        check('%s: ended within 3 s' % tag, not run.timed_out and run.secs < 4.5, '%.1f s' % run.secs)
+        check('%s: PLAYBACK_STOP opening' % tag, any(s.get('opening') == 1 for s in run.events('PLAYBACK_STOP')),
+              run.dump())
+
+
+def test_log(tmp):
+    # 10029: --log copies the JSON lines into a file (with the time) and
+    # takes GStreamer's debug output; the front end still gets every line
+    log = os.path.join(tmp, 'gst2.log')
+    print('--log <file>: local MP4 file')
+    run = Run([os.path.join(MEDIA, 'a.mp4'), '--log', log, '-L', '3'] + SYNC_SINKS, timeout=60, commands=[(2, 'q')])
+    common_checks('log', run)
+    check('log: PLAYBACK_STOP still on stderr', bool(run.events('PLAYBACK_STOP')), run.dump())
+    text = open(log, encoding='utf-8', errors='replace').read() if os.path.exists(log) else ''
+    check('log: the file has the JSON lines', 'PLAYBACK_PLAY' in text and 'PLAYBACK_STOP' in text, text[-800:])
+    check('log: the file has GStreamer lines', any(w in text for w in ('INFO', 'FIXME', 'WARN')), text[-800:])
+    gst_on_stderr = [line for line in run.lines if ' INFO ' in line or ' FIXME ' in line]
+    check('log: no GStreamer debug lines on stderr', not gst_on_stderr, repr(gst_on_stderr[:2]))
 
 
 def test_cenc(tmp):
@@ -569,6 +602,7 @@ def main():
     test_playbin3(tmp, base)
     test_controls(tmp, base)
     test_cenc(tmp)
+    test_log(tmp)
     test_tracks_local(tmp)
     test_tracks_dash(tmp, base)
     test_tracks_ifd_live_mkv(tmp)

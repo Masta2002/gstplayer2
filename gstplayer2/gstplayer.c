@@ -30,11 +30,9 @@
 #include <ctype.h>
 
 #include "gst-backend.h"
+#include "log.h"
 
 static int g_pfd[2] = {-1, -1}; /* Used to wake up select when new message in the gst bus is available */
-
-
-//#include <signal.h>
 
 int g_terminated = 0;
 
@@ -43,10 +41,24 @@ static void SigHandler (int signum)
    /* only async-signal-safe calls: the signal can interrupt the main thread
     * inside a GStreamer call that holds a lock a stop would wait for */
    static const char msg[] = "{\"PLAYBACK_STOP\":{\"sts\":0, \"ctrl-c\":1}}\n";
-   ssize_t ret = write(2, msg, sizeof(msg) - 1);
+   ssize_t ret = write(g_log_err_fd, msg, sizeof(msg) - 1);
    (void)signum;
    (void)ret;
    _exit(-1);
+}
+
+/* an assertion in GStreamer (g_assert -> abort, e.g. tsdemux with Opus 7.1
+ * in TS): said as an error the front end shows, instead of a dead player.
+ * Exit code 10 when the stream never opened (as a failed open), else 1. */
+static void AbortHandler(int signum)
+{
+   static const char msg[] = "{\"GST_ERROR\":{\"msg\":\"GStreamer aborted (an assertion in a plugin)\",\"code\":0,"
+                             "\"domain\":\"core\",\"src\":\"\",\"http\":0,\"fatal\":1}}\n"
+                             "{\"PLAYBACK_STOP\":{\"sts\":-1, \"abort\":1}}\n";
+   ssize_t ret = write(g_log_err_fd, msg, sizeof(msg) - 1);
+   (void)signum;
+   (void)ret;
+   _exit(backend_is_opened() ? 1 : 10);
 }
 
 /* wait for a command on stdin or a message on the bus (the bus sync handler
@@ -200,12 +212,21 @@ static gboolean ParseInt(const char *str, int *out)
     return TRUE;
 }
 
+/* q / stdin closed before the stream opened (no preroll yet): exteplayer3
+ * exits with 11 then; the stop gets 1 s (backend_stop_opening) */
+static int StopWhileOpening(const gboolean eof)
+{
+    fprintf(stderr, "{\"PLAYBACK_STOP\":{\"sts\":0, \"opening\":1%s}}\n", eof ? ", \"eof\":1" : "");
+    (void)backend_stop_opening();
+    return 11;
+}
+
 static void PrintUsage(void)
 {
     printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] "
            "[-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] "
            "[-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds] "
-           "[--playbin3|--playbin] [--key kid:key]...\n");
+           "[--playbin3|--playbin] [--key kid:key]... [-L level] [--log file]\n");
 }
 
 int main(int argc,char* argv[])
@@ -238,12 +259,15 @@ int main(int argc,char* argv[])
     StrPair_t **pHeaderFields = NULL;
 
     printf("%s >\n", __FILE__);
+    /* GSTPLAYER2_LOG=<file>: from the very first line (--log / -L below) */
+    LogStart(getenv("GSTPLAYER2_LOG"), -1);
     signal(SIGINT, SigHandler);
+    signal(SIGABRT, AbortHandler);
     /* inform client that we can handle additional commands */
 #if GST_VERSION_MAJOR < 1
     int ver = 20;
 #else
-    int ver = 10028;
+    int ver = 10029;
 #endif
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
@@ -267,6 +291,7 @@ int main(int argc,char* argv[])
         {"playbin3", no_argument, NULL, '3'},
         {"playbin", no_argument, NULL, '2'},
         {"key", required_argument, NULL, 'K'},
+        {"log", required_argument, NULL, 'G'},
         {NULL, 0, NULL, 0}
     };
     double startSeconds = 0.0;
@@ -280,7 +305,7 @@ int main(int argc,char* argv[])
             usePlaybin3 = env > 0 ? 1 : 0;
         }
     }
-    while ((c = getopt_long (argc-1, argv+1, "i:r:s:d:p:t:l:v:a:eH:M:", longOptions, NULL)) != -1)
+    while ((c = getopt_long (argc-1, argv+1, "i:r:s:d:p:t:l:v:a:eH:M:L:", longOptions, NULL)) != -1)
         switch (c)
         {
         case '3':
@@ -297,6 +322,20 @@ int main(int argc,char* argv[])
                 exit(1);
             }
             break;
+        case 'G':
+            /* --log <file>: the JSON lines and GStreamer's debug output */
+            LogStart(optarg, -1);
+            break;
+        case 'L':
+        {
+            /* -L <level> as exteplayer3: GStreamer's debug level 0..9 */
+            int level = 0;
+            if (ParseInt(optarg, &level) && level >= 0)
+            {
+                LogStart(NULL, level);
+            }
+            break;
+        }
         case 'S':
         {
             char *end = NULL;
@@ -363,6 +402,7 @@ int main(int argc,char* argv[])
 
     InitInOut();
     backend_init(&argc, &argv, g_pfd[1]);
+    LogGst();
     if (isLive != -1)
         backend_set_is_live(isLive);
     if (downloadTimeout != -1)
@@ -389,6 +429,7 @@ int main(int argc,char* argv[])
 
     if(0 == commandRetVal)
     {
+        gboolean quit = FALSE;
         while(!g_terminated && backend_get_playback_info()->isPlaying)
         {
             backend_gst_poll();
@@ -400,6 +441,12 @@ int main(int argc,char* argv[])
                 {
                     /* the front end is gone (stdin closed): stop like on "q";
                      * select() would report stdin readable forever */
+                    quit = TRUE;
+                    if (!backend_is_opened())
+                    {
+                        retCode = StopWhileOpening(TRUE);
+                        break;
+                    }
                     commandRetVal = backend_stop();
                     fprintf(stderr, "{\"PLAYBACK_STOP\":{\"sts\":%d, \"eof\":1}}\n", commandRetVal);
                     break;
@@ -425,6 +472,12 @@ int main(int argc,char* argv[])
             }
             case 'q':
             {
+                quit = TRUE;
+                if (!backend_is_opened())
+                {
+                    retCode = StopWhileOpening(FALSE);
+                    break;
+                }
                 commandRetVal = backend_stop();
                 fprintf(stderr, "{\"PLAYBACK_STOP\":{\"sts\":%d}}\n", commandRetVal);
                 break;
@@ -600,9 +653,22 @@ int main(int argc,char* argv[])
             }
             }
         }
+        if (!quit && !backend_is_opened())
+        {
+            /* an error (HTTP 404, a missing file, no demuxer) or the end
+             * before the first preroll: the open failed, exteplayer3 sends
+             * PLAYBACK_OPEN with sts < 0 and exits with 10 */
+            g_autofree gchar *escapedFile = json_escape(argv[1]);
+            fprintf(stderr, "{\"PLAYBACK_OPEN\":{\"OutputName\":\"gstreamer\", \"file\":\"%s\", \"sts\":-1}}\n", escapedFile);
+            retCode = 10;
+        }
     }
     else
     {
+        /* the pipeline could not be built (no playbin): 246, which E2iPlayer
+         * reports as missing GStreamer plugins */
+        g_autofree gchar *escapedFile = json_escape(argv[1]);
+        fprintf(stderr, "{\"PLAYBACK_OPEN\":{\"OutputName\":\"gstreamer\", \"file\":\"%s\", \"sts\":%d}}\n", escapedFile, commandRetVal);
         retCode = -10;
     }
 

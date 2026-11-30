@@ -3,16 +3,33 @@
  * JSON, the switches, playbin3's stream collection.
  */
 #include "backend-internal.h"
+#include "cea608.h"
+
+#include <gst/tag/tag.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 
 /* enigma2 follows the video of players outside its services here, e.g. for
  * the automatic resolution */
 #define EXTERNAL_VIDEO_SOCKET "/var/run/video.socket"
+
+/* the patched hlsdemux of some OE-A images writes the EXT-X-MEDIA language
+ * and name of the HLS audio renditions here (servicemp3 reads it too):
+ * blocks of index= / lang= / title= lines, each ended by "---" */
+#define HLS_AUDIO_META_FILE "/tmp/gsthlsaudiometa.info"
+
+/* when this playback started (TracksReset): an older meta file belongs to
+ * another stream */
+static time_t g_tracks_start = 0;
+/* the dvb video sink's eventGammaChanged (enigma2 sGamma: 0 SDR, 1 HDR,
+ * 2 HDR10, 3 HLG), atomic */
+static gint g_sink_gamma = 0;
 
 
 /* Track */
@@ -279,14 +296,15 @@ static const gchar *ChannelLayout(gint channels)
 }
 
 /* ",\"c\":..,\"d\":..,\"t\":..,\"sr\":..,\"br\":..,\"cl\":..,\"bps\":.." */
-/* idx: the playbin audio stream (what its frames said, audioinfo.c), -1 none */
-static gchar *AudioExtra(const GstStructure *s, GstTagList *tags, int idx)
+/* idx: the playbin audio stream (what its frames said, audioinfo.c), -1 none;
+ * hlsTitle: the rendition name from the HLS audio meta file, NULL none */
+static gchar *AudioExtra(const GstStructure *s, GstTagList *tags, int idx, const gchar *hlsTitle)
 {
     gint channels = 0;
     gint rate = 0;
     gint bps = 0;
     const gchar *format = s ? gst_structure_get_string(s, "format") : NULL;
-    gchar *title = TagString(tags, GST_TAG_TITLE);
+    gchar *title = (hlsTitle && *hlsTitle) ? g_strdup(hlsTitle) : TagString(tags, GST_TAG_TITLE);
     gchar *codec = TagString(tags, GST_TAG_AUDIO_CODEC);
     const gchar *desc = AudioDescription(s);
     const gchar *tagDesc = NULL;
@@ -330,10 +348,11 @@ static gchar *AudioExtra(const GstStructure *s, GstTagList *tags, int idx)
     }
     if (!decoded)
     {
-        /* Atmos, the DTS profile, the channels behind a 5.1 core */
+        /* Atmos, the DTS profile, the channels behind a 5.1 core; DVD LPCM
+         * channels / rate / bits from its header */
         const char *aiDesc = NULL;
-        guint aiChannels = 0;
-        AudioInfoGet(idx, &aiDesc, &aiChannels);
+        guint aiChannels = 0, aiRate = 0, aiBits = 0;
+        AudioInfoGet(idx, &aiDesc, &aiChannels, &aiRate, &aiBits);
         if (aiDesc)
         {
             g_free(ed);
@@ -342,6 +361,14 @@ static gchar *AudioExtra(const GstStructure *s, GstTagList *tags, int idx)
         if ((gint)aiChannels > channels)
         {
             channels = (gint)aiChannels;
+        }
+        if (0 == rate && aiRate)
+        {
+            rate = (gint)aiRate;
+        }
+        if (0 == bps && aiBits)
+        {
+            bps = (gint)aiBits;
         }
     }
     out = g_strdup_printf(",\"c\":%d,\"d\":\"%s\",\"t\":\"%s\",\"sr\":%d,\"br\":%u,\"cl\":\"%s\",\"bps\":%d",
@@ -415,6 +442,15 @@ static gchar *VideoExtra(const GstStructure *s, GstTagList *tags)
             primaries = "bt2020";
             transfer = (2 == hdr) ? "arib-std-b67" : "smpte2084";
         }
+        /* neither: what the dvb video sink's decoder reported
+         * (eventGammaChanged, enigma2 sGamma 1 HDR, 2 HDR10, 3 HLG) */
+        if (0 == hdr && g_atomic_int_get(&g_sink_gamma) > 0)
+        {
+            int gamma = g_atomic_int_get(&g_sink_gamma);
+            hdr = (2 == gamma) ? 1 : (3 == gamma) ? 2 : 3;
+            primaries = "bt2020";
+            transfer = (1 == hdr) ? "smpte2084" : (2 == hdr) ? "arib-std-b67" : "";
+        }
         if (!gst_structure_get_int(s, "bit-depth-luma", &bd) && profile)
         {
             /* main-10, high-10, main-12, ... */
@@ -438,6 +474,345 @@ static gchar *SubtitleExtra(GstTagList *tags)
     gchar *out = g_strdup_printf(",\"f\":0,\"t\":\"%s\"", et);
     g_free(title);
     return out;
+}
+
+/* the dvb video sink reported the gamma of the decoded picture */
+void TracksSetSinkGamma(int gamma)
+{
+    if (gamma < 0)
+    {
+        gamma = 0;
+    }
+    if (g_atomic_int_get(&g_sink_gamma) != gamma)
+    {
+        g_atomic_int_set(&g_sink_gamma, gamma);
+        TracksMarkDirty(); /* v_c again */
+    }
+}
+
+/* --- subtitle formats: exteplayer3's names, the text of a buffer --- */
+
+/* WebVTT in Matroska / WebM: matroskademux (up to 1.28 at least) has no
+ * caps of its own for it and gives application/x-subtitle-unknown with the
+ * codec id */
+static gboolean IsMatroskaWebVtt(const GstStructure *s)
+{
+    const gchar *id = s ? gst_structure_get_string(s, "codec-id") : NULL;
+    return (s && gst_structure_has_name(s, "application/x-subtitle-unknown") && id &&
+            (!strcmp(id, "D_WEBVTT/SUBTITLES") || !strcmp(id, "S_TEXT/WEBVTT"))) ? TRUE : FALSE;
+}
+
+static gboolean IsAssCaps(const gchar *name)
+{
+    return (!strcmp(name, "application/x-ssa") || !strcmp(name, "application/x-ass") ||
+            !strcmp(name, "text/x-ssa") || !strcmp(name, "text/x-ass")) ? TRUE : FALSE;
+}
+
+static gboolean IsVttCaps(const GstStructure *s)
+{
+    const gchar *name = gst_structure_get_name(s);
+    return (!strcmp(name, "text/vtt") || !strcmp(name, "text/x-webvtt") ||
+            !strcmp(name, "application/x-subtitle-vtt") || IsMatroskaWebVtt(s)) ? TRUE : FALSE;
+}
+
+/*
+ * The name exteplayer3 gives a subtitle track (Codec2Encoding: S_TEXT/SUBRIP,
+ * S_TEXT/ASS, S_TEXT/WEBVTT, S_TEXT/MOV, S_TEXT/EIA608, S_GRAPHIC/PGS, ...).
+ * s: the caps the demuxer gave the stream (before a parser turned them into
+ * text/x-raw), demux: the demuxer's factory, codec: the subtitle codec tag.
+ * NULL: unknown, the caps / tag name stays.
+ */
+static const gchar *SubtitleEncoding(const GstStructure *s, const gchar *demux, const gchar *codec)
+{
+    const gchar *name = s ? gst_structure_get_name(s) : "";
+    if (!strcmp(name, "closedcaption/x-cea-608")) return "S_TEXT/EIA608";
+    if (IsAssCaps(name)) return "S_TEXT/ASS";
+    if (s && IsVttCaps(s)) return "S_TEXT/WEBVTT";
+    if (!strcmp(name, "subpicture/x-pgs")) return "S_GRAPHIC/PGS";
+    if (!strcmp(name, "subpicture/x-dvb")) return "S_GRAPHIC/DVB";
+    if (!strcmp(name, "subpicture/x-xsub")) return "S_GRAPHIC/XSUB";
+    if (codec && *codec)
+    {
+        if (strstr(codec, "WebVTT") || strstr(codec, "WEBVTT")) return "S_TEXT/WEBVTT";
+        if (strstr(codec, "SubStation") || strstr(codec, "SSA") || strstr(codec, "ASS")) return "S_TEXT/ASS";
+        if (strstr(codec, "3GPP") || strstr(codec, "imed text") || strstr(codec, "tx3g")) return "S_TEXT/MOV";
+        if (strstr(codec, "608")) return "S_TEXT/EIA608";
+        if (strstr(codec, "PGS") || strstr(codec, "HDMV")) return "S_GRAPHIC/PGS";
+        if (strstr(codec, "DVB")) return "S_GRAPHIC/DVB";
+        if (strstr(codec, "SubRip") || strstr(codec, "SRT")) return "S_TEXT/SUBRIP";
+    }
+    if (!strcmp(name, "text/x-raw") || !strcmp(name, "text/plain") || !strcmp(name, "text/x-plain") ||
+        !strcmp(name, "text/x-pango-markup"))
+    {
+        /* qtdemux turns 3GPP timed text (tx3g) into plain text itself;
+         * Matroska S_TEXT/UTF8 is SubRip for FFmpeg */
+        return (demux && (!strcmp(demux, "qtdemux") || !strcmp(demux, "qtdemux2"))) ? "S_TEXT/MOV" : "S_TEXT/SUBRIP";
+    }
+    return NULL;
+}
+
+/* the element a pad belongs to, NULL for the internal pad of a ghost pad */
+static GstElement *PadElement(GstPad *pad)
+{
+    GstObject *parent = gst_pad_get_parent(pad);
+    if (parent && !GST_IS_ELEMENT(parent))
+    {
+        gst_object_unref(parent);
+        parent = NULL;
+    }
+    return parent ? GST_ELEMENT(parent) : NULL;
+}
+
+/*
+ * Up from playbin's text pad (the selector input) to the demuxer the stream
+ * comes from: its caps there (application/x-ssa, the codec id of a stream
+ * matroskademux does not know, ...) and its factory name. A parser
+ * (ssaparse, subparse) has made text/x-raw of it by the selector.
+ * NULL when no demuxer is found.
+ */
+static GstCaps *SubtitleSourceCaps(GstPad *textPad, gchar **demux)
+{
+    GstCaps *found = NULL;
+    GstPad *cur = gst_pad_get_peer(textPad);
+    int depth;
+    *demux = NULL;
+    for (depth = 0; cur && depth < 32; ++depth)
+    {
+        GstPad *next = NULL;
+        GstElement *el = NULL;
+        GstCaps *caps = NULL;
+        if (GST_IS_GHOST_PAD(cur))
+        {
+            /* a bin's source pad: into the bin */
+            next = gst_ghost_pad_get_target(GST_GHOST_PAD(cur));
+            gst_object_unref(cur);
+            cur = next;
+            continue;
+        }
+        el = PadElement(cur);
+        if (!el)
+        {
+            /* the internal pad of a bin's sink ghost pad: on to what feeds
+             * the bin */
+            GstObject *ghost = gst_pad_get_parent(cur);
+            if (ghost && GST_IS_PAD(ghost))
+            {
+                next = gst_pad_get_peer(GST_PAD(ghost));
+            }
+            if (ghost)
+            {
+                gst_object_unref(ghost);
+            }
+            gst_object_unref(cur);
+            cur = next;
+            continue;
+        }
+        caps = gst_pad_get_current_caps(cur);
+        if (caps && gst_caps_get_size(caps) > 0)
+        {
+            if (found)
+            {
+                gst_caps_unref(found);
+            }
+            found = gst_caps_ref(caps);
+        }
+        if (caps)
+        {
+            gst_caps_unref(caps);
+        }
+        {
+            const gchar *klass = gst_element_class_get_metadata(GST_ELEMENT_GET_CLASS(el), GST_ELEMENT_METADATA_KLASS);
+            if (klass && strstr(klass, "Demux"))
+            {
+                GstElementFactory *f = gst_element_get_factory(el);
+                *demux = g_strdup(f ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)) : "");
+                gst_object_unref(el);
+                break;
+            }
+        }
+        gst_object_unref(el);
+        /* through the element: its sink pad that feeds this source pad */
+        {
+            GstIterator *it = gst_pad_iterate_internal_links(cur);
+            GValue v = G_VALUE_INIT;
+            if (it && GST_ITERATOR_OK == gst_iterator_next(it, &v))
+            {
+                GstPad *sink = GST_PAD(g_value_get_object(&v));
+                next = sink ? gst_pad_get_peer(sink) : NULL;
+                g_value_unset(&v);
+            }
+            if (it)
+            {
+                gst_iterator_free(it);
+            }
+        }
+        gst_object_unref(cur);
+        cur = next;
+    }
+    if (cur)
+    {
+        gst_object_unref(cur);
+    }
+    if (!*demux && found)
+    {
+        /* no demuxer (an external file through subparse): the caps up
+         * there say nothing of the format */
+        gst_caps_unref(found);
+        found = NULL;
+    }
+    return found;
+}
+
+/* the CEA-608 payload of a closedcaption/x-cea-608 stream, -1 not one */
+int SubtitleCcPayload(const GstStructure *s)
+{
+    const gchar *format = NULL;
+    if (!s || !gst_structure_has_name(s, "closedcaption/x-cea-608"))
+    {
+        return -1;
+    }
+    format = gst_structure_get_string(s, "format");
+    return (format && !strcmp(format, "raw")) ? CEA608_PAYLOAD_608_RAW : CEA608_PAYLOAD_608_S334_1A;
+}
+
+/* ASS / SSA: the text field of a Matroska block ("ReadOrder,Layer,Style,
+ * Name,MarginL,MarginR,MarginV,Effect,Text") or of a "Dialogue:" line, the
+ * override blocks {...} removed, \N a new line, \n / \h a space */
+static gchar *AssText(const gchar *in)
+{
+    const gchar *p = in;
+    int fields = 8;
+    GString *out = g_string_new(NULL);
+    if (g_str_has_prefix(p, "Dialogue:"))
+    {
+        /* Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text */
+        p += 9;
+        fields = 9;
+    }
+    while (fields > 0 && *p)
+    {
+        if (',' == *p)
+        {
+            --fields;
+        }
+        ++p;
+    }
+    if (fields > 0)
+    {
+        p = in; /* not a dialogue line: the text as it is */
+    }
+    while (*p)
+    {
+        if ('{' == *p && strchr(p, '}'))
+        {
+            p = strchr(p, '}') + 1;
+        }
+        else if ('\\' == p[0] && 'N' == p[1])
+        {
+            /* no blank before the new line */
+            while (out->len > 0 && ' ' == out->str[out->len - 1])
+            {
+                g_string_truncate(out, out->len - 1);
+            }
+            g_string_append_c(out, '\n');
+            p += 2;
+        }
+        else if ('\\' == p[0] && ('n' == p[1] || 'h' == p[1]))
+        {
+            g_string_append_c(out, ' ');
+            p += 2;
+        }
+        else if ('\r' == *p || ('\n' == *p && '\0' == p[1]))
+        {
+            ++p;
+        }
+        else
+        {
+            g_string_append_c(out, *p++);
+        }
+    }
+    return g_string_free(out, FALSE);
+}
+
+/* a WebVTT cue payload: <i> / <b> / <u> stay (as in SubRip), the other tags
+ * (voice, class, karaoke times) go, the common entities are decoded */
+static gchar *VttText(const gchar *in)
+{
+    static const struct { const char *ent; const char *rep; } ents[] =
+    {
+        { "&amp;", "&" }, { "&lt;", "<" }, { "&gt;", ">" }, { "&nbsp;", " " }, { "&lrm;", "" }, { "&rlm;", "" }
+    };
+    const gchar *p = in;
+    GString *out = g_string_new(NULL);
+    while (*p)
+    {
+        if ('<' == *p && strchr(p, '>'))
+        {
+            const gchar *end = strchr(p, '>');
+            gsize len = (gsize)(end - p) + 1;
+            if ((3 == len || 4 == len) && strchr("ibu", ('/' == p[1]) ? p[2] : p[1]))
+            {
+                g_string_append_len(out, p, (gssize)len);
+            }
+            p = end + 1;
+        }
+        else if ('&' == *p)
+        {
+            gsize k;
+            for (k = 0; k < G_N_ELEMENTS(ents); ++k)
+            {
+                if (g_str_has_prefix(p, ents[k].ent))
+                {
+                    break;
+                }
+            }
+            if (k < G_N_ELEMENTS(ents))
+            {
+                g_string_append(out, ents[k].rep);
+                p += strlen(ents[k].ent);
+            }
+            else
+            {
+                g_string_append_c(out, *p++);
+            }
+        }
+        else if ('\r' == *p)
+        {
+            ++p;
+        }
+        else
+        {
+            g_string_append_c(out, *p++);
+        }
+    }
+    while (out->len > 0 && '\n' == out->str[out->len - 1])
+    {
+        g_string_truncate(out, out->len - 1);
+    }
+    return g_string_free(out, FALSE);
+}
+
+/* the text of a subtitle buffer for PLAYBACK_SUBTITLE (NULL: no text, a
+ * picture subtitle or a caption stream) */
+gchar *SubtitleText(const GstStructure *s, const guint8 *data, gsize size)
+{
+    const gchar *name = s ? gst_structure_get_name(s) : "text/x-raw";
+    g_autofree gchar *raw = NULL;
+    if (s && IsVttCaps(s))
+    {
+        raw = g_strndup((const gchar *)data, size);
+        return VttText(raw);
+    }
+    if (IsAssCaps(name))
+    {
+        raw = g_strndup((const gchar *)data, size);
+        return AssText(raw);
+    }
+    if (g_str_has_prefix(name, "text/"))
+    {
+        return g_strndup((const gchar *)data, size);
+    }
+    return NULL;
 }
 
 static void TracksStreamsChangedCallback(G_GNUC_UNUSED GstElement *playbin, G_GNUC_UNUSED gpointer data)
@@ -483,7 +858,97 @@ void TracksReset(void)
     g_video_sink_inf.height = 0;
     g_video_sink_inf.frame_rate = 0;
     g_video_sink_inf.progressive = -1;
+    g_tracks_start = time(NULL);
+    g_atomic_int_set(&g_sink_gamma, 0);
     Pb3Reset();
+}
+
+/* the HLS audio meta file (HLS_AUDIO_META_FILE) when it belongs to this
+ * playback: an http(s) .m3u8 and the file written since the start */
+static gchar *HlsAudioMetaLoad(void)
+{
+    g_autofree gchar *uri = NULL;
+    g_autofree gchar *lower = NULL;
+    gchar *contents = NULL;
+    struct stat st;
+    if (!g_gst_playbin || !isPlaybin())
+    {
+        return NULL;
+    }
+    g_object_get(g_gst_playbin, "uri", &uri, NULL);
+    if (!uri || !(g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://")))
+    {
+        return NULL;
+    }
+    lower = g_ascii_strdown(uri, -1);
+    if (!strstr(lower, ".m3u8"))
+    {
+        return NULL;
+    }
+    if (0 != stat(HLS_AUDIO_META_FILE, &st) || st.st_mtime < g_tracks_start)
+    {
+        return NULL;
+    }
+    if (!g_file_get_contents(HLS_AUDIO_META_FILE, &contents, NULL, NULL))
+    {
+        return NULL;
+    }
+    return contents;
+}
+
+/* lang / title of audio rendition idx in the meta file: the block with
+ * index=idx, or the idx-th block when the blocks have no index */
+static void HlsAudioMetaGet(const gchar *contents, int idx, gchar **lang, gchar **title)
+{
+    gchar **lines = NULL;
+    gchar *bLang = NULL;
+    gchar *bTitle = NULL;
+    int bIndex = -1;
+    int pos = 0;
+    int i;
+    *lang = NULL;
+    *title = NULL;
+    if (!contents || idx < 0)
+    {
+        return;
+    }
+    lines = g_strsplit(contents, "\n", -1);
+    for (i = 0; lines[i]; ++i)
+    {
+        gchar *line = g_strstrip(lines[i]);
+        gboolean last = (NULL == lines[i + 1]) ? TRUE : FALSE;
+        if (g_str_has_prefix(line, "index="))
+        {
+            bIndex = (int)strtol(line + 6, NULL, 10);
+        }
+        else if (g_str_has_prefix(line, "lang="))
+        {
+            g_free(bLang);
+            bLang = g_strdup(line + 5);
+        }
+        else if (g_str_has_prefix(line, "title="))
+        {
+            g_free(bTitle);
+            bTitle = g_strdup(line + 6);
+        }
+        if (!strcmp(line, "---") || (last && (bLang || bTitle)))
+        {
+            if (((bIndex >= 0) ? bIndex : pos) == idx)
+            {
+                *lang = (bLang && *bLang) ? g_strdup(bLang) : NULL;
+                *title = (bTitle && *bTitle) ? g_strdup(bTitle) : NULL;
+                break;
+            }
+            g_free(bLang);
+            g_free(bTitle);
+            bLang = bTitle = NULL;
+            bIndex = -1;
+            ++pos;
+        }
+    }
+    g_free(bLang);
+    g_free(bTitle);
+    g_strfreev(lines);
 }
 
 /* ---------------------------------------------------------------- playbin3
@@ -500,6 +965,25 @@ static GPtrArray *g_pb3_selected = NULL;   /* stream ids (gchar *) playbin3 play
  * parser tags once the stream plays */
 static GHashTable *g_pb3_lang = NULL;
 
+/* a stream of the collection got caps or tags later (hlsdemux2 knows the
+ * codec of a rendition only once its data came): read the tracks again.
+ * Any thread. */
+static void Pb3StreamNotify(G_GNUC_UNUSED GstStreamCollection *collection, G_GNUC_UNUSED GstStream *stream,
+                            G_GNUC_UNUSED GParamSpec *pspec, G_GNUC_UNUSED gpointer data)
+{
+    TracksMarkDirty();
+}
+
+static void Pb3DropCollection(void)
+{
+    if (g_pb3_collection)
+    {
+        g_signal_handlers_disconnect_by_func(g_pb3_collection, Pb3StreamNotify, NULL);
+        gst_object_unref(g_pb3_collection);
+        g_pb3_collection = NULL;
+    }
+}
+
 void Pb3Reset(void)
 {
     if (g_pb3_lang)
@@ -507,11 +991,7 @@ void Pb3Reset(void)
         g_hash_table_destroy(g_pb3_lang);
         g_pb3_lang = NULL;
     }
-    if (g_pb3_collection)
-    {
-        gst_object_unref(g_pb3_collection);
-        g_pb3_collection = NULL;
-    }
+    Pb3DropCollection();
     if (g_pb3_selected)
     {
         g_ptr_array_free(g_pb3_selected, TRUE);
@@ -662,11 +1142,9 @@ void Pb3TakeCollection(GstMessage *msg)
                 gst_tag_list_unref(tags);
             }
         }
-        if (g_pb3_collection)
-        {
-            gst_object_unref(g_pb3_collection);
-        }
+        Pb3DropCollection();
         g_pb3_collection = collection;
+        g_signal_connect(collection, "stream-notify", G_CALLBACK(Pb3StreamNotify), NULL);
         TracksMarkDirty();
     }
 }
@@ -692,12 +1170,137 @@ void Pb3TakeSelected(GstMessage *msg)
     TracksMarkDirty();
 }
 
-/* the tracks of a type from the collection; caps and tags may be NULL */
-static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks)
+/*
+ * playbin3: the channels the demuxer gave a stream of caps name `name`,
+ * 0 none - up from the audio sink's pad through ghost pads, queues and
+ * parsers (internal links), at most to an element with more inputs. playbin
+ * stops at the demuxer's caps in front of the dvb sink, playbin3 parses
+ * them: aacparse counts the program config element of HE-AAC v2 with
+ * implicit PS (one mono element, 1 channel) where qtdemux has the 2 of the
+ * sample entry.
+ */
+static gint Pb3SourceChannels(GstPad *sinkpad, const gchar *name)
+{
+    GstPad *pad = gst_pad_get_peer(sinkpad);
+    gint channels = 0;
+    int steps;
+    for (steps = 0; pad && steps < 32; ++steps)
+    {
+        GstCaps *caps = gst_pad_get_current_caps(pad);
+        GstPad *next = NULL;
+        GstPad *in = NULL;
+        GstIterator *it = NULL;
+        GValue v = G_VALUE_INIT;
+        gint ch = 0;
+        if (caps)
+        {
+            if (gst_caps_get_size(caps) > 0 && gst_structure_has_name(gst_caps_get_structure(caps, 0), name) &&
+                gst_structure_get_int(gst_caps_get_structure(caps, 0), "channels", &ch) && ch > 0)
+            {
+                channels = ch; /* the one furthest up counts */
+            }
+            gst_caps_unref(caps);
+        }
+        it = gst_pad_iterate_internal_links(pad);
+        if (it)
+        {
+            if (GST_ITERATOR_OK == gst_iterator_next(it, &v))
+            {
+                in = GST_PAD(g_value_dup_object(&v));
+                g_value_unset(&v);
+                if (GST_ITERATOR_OK == gst_iterator_next(it, &v))
+                {
+                    /* several inputs: which one is ours is not known */
+                    g_value_unset(&v);
+                    gst_object_unref(in);
+                    in = NULL;
+                }
+            }
+            gst_iterator_free(it);
+        }
+        if (in)
+        {
+            next = gst_pad_get_peer(in);
+            gst_object_unref(in);
+        }
+        gst_object_unref(pad);
+        pad = next;
+    }
+    if (pad)
+    {
+        gst_object_unref(pad);
+    }
+    return channels;
+}
+
+/*
+ * playbin3: the caps of what the sink of a type gets now, NULL none. The
+ * collection has the parsed caps (aacparse: HE-AAC v2 with implicit PS 1
+ * channel, Pb3SourceChannels) or none at all (hlsdemux2 before the data
+ * came). Audio: the audio sink's pad with the demuxer's channels, as
+ * playbin's lists have them (the frame probe goes there too, idx the
+ * stream); text: the demuxer's caps above the subtitle parser, *demux its
+ * factory. Main thread.
+ */
+static GstCaps *Pb3PlayedCaps(GstStreamType type, int idx, gchar **demux)
+{
+    GstElement *sink = NULL;
+    GstPad *pad = NULL;
+    GstCaps *caps = NULL;
+    *demux = NULL;
+    g_object_get(G_OBJECT(g_gst_playbin), (type == GST_STREAM_TYPE_AUDIO) ? "audio-sink" : "text-sink", &sink, NULL);
+    if (sink)
+    {
+        pad = gst_element_get_static_pad(sink, "sink");
+        gst_object_unref(sink);
+    }
+    if (!pad)
+    {
+        return NULL;
+    }
+    TracksWatchCaps(pad);
+    if (type == GST_STREAM_TYPE_AUDIO)
+    {
+        gint ch = 0;
+        gint src = 0;
+        caps = gst_pad_get_current_caps(pad);
+        if (caps && gst_caps_get_size(caps) > 0)
+        {
+            const GstStructure *s = gst_caps_get_structure(caps, 0);
+            gst_structure_get_int(s, "channels", &ch);
+            src = Pb3SourceChannels(pad, gst_structure_get_name(s));
+            if (src > 0 && src != ch)
+            {
+                caps = gst_caps_make_writable(caps);
+                gst_caps_set_simple(caps, "channels", G_TYPE_INT, src, NULL);
+            }
+        }
+        AudioInfoWatch(pad, idx, caps);
+    }
+    else
+    {
+        caps = SubtitleSourceCaps(pad, demux);
+    }
+    gst_object_unref(pad);
+    if (caps && 0 == gst_caps_get_size(caps))
+    {
+        gst_caps_unref(caps);
+        caps = NULL;
+    }
+    return caps;
+}
+
+/* the tracks of a type from the collection; caps and tags may be NULL.
+ * One more slot for the closed captions (CC1). *unknown: the tracks
+ * without caps and codec tag yet, and the audio stream that plays while
+ * its sink has no caps */
+static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks, int *unknown)
 {
     int n = Pb3Count(type);
+    int current = (type == GST_STREAM_TYPE_VIDEO) ? -1 : Pb3Current(type);
     int i;
-    *tracks = g_new0(TrackDescription_t, n > 0 ? n : 1);
+    *tracks = g_new0(TrackDescription_t, n + 1);
+    *unknown = 0;
     for (i = 0; i < n; ++i)
     {
         GstStream *s = Pb3Stream(type, i);
@@ -707,10 +1310,41 @@ static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks)
         TrackDescription_t *t = &(*tracks)[i];
         gchar *lang = NULL;
         gchar *codec = NULL;
+        gchar *demux = NULL;
         const gchar *codecTag = (type == GST_STREAM_TYPE_AUDIO) ? GST_TAG_AUDIO_CODEC :
                                 (type == GST_STREAM_TYPE_TEXT) ? GST_TAG_SUBTITLE_CODEC : GST_TAG_VIDEO_CODEC;
         t->Id = i;
         t->progressive = -1;
+        if (i == current)
+        {
+            GstCaps *played = Pb3PlayedCaps(type, i, &demux);
+            const GstStructure *p = played ? gst_caps_get_structure(played, 0) : NULL;
+            if (!p && type == GST_STREAM_TYPE_AUDIO)
+            {
+                /* the sink has no caps yet: the list waits (up to 2 s) for
+                 * them, the first a_l a front end shows has the channels */
+                ++*unknown;
+            }
+            /* audio: the parsed caps of the same codec (not decoded audio,
+             * it says nothing of the stream); text: when the collection
+             * has none */
+            if (p && ((type == GST_STREAM_TYPE_AUDIO) ?
+                      (str ? gst_structure_has_name(p, gst_structure_get_name(str)) : !gst_structure_has_name(p, "audio/x-raw")) :
+                      !str))
+            {
+                if (caps)
+                {
+                    gst_caps_unref(caps);
+                }
+                caps = played;
+                played = NULL;
+                str = p;
+            }
+            if (played)
+            {
+                gst_caps_unref(played);
+            }
+        }
         lang = Pb3Lang(s, tags);
         if (tags)
         {
@@ -724,9 +1358,22 @@ static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks)
         }
         SetStr(&(t->Name), lang ? lang : "und");
         SetStr(&(t->Encoding), (type == GST_STREAM_TYPE_VIDEO || !codec) ? (str ? gst_structure_get_name(str) : "unknown") : codec);
+        if (type == GST_STREAM_TYPE_TEXT && (str || codec))
+        {
+            /* the collection has the demuxer's caps */
+            const gchar *enc = SubtitleEncoding(str, demux, codec);
+            if (enc)
+            {
+                SetStr(&(t->Encoding), enc);
+            }
+        }
+        if (!str && !codec)
+        {
+            ++*unknown;
+        }
         if (type == GST_STREAM_TYPE_AUDIO)
         {
-            t->Extra = AudioExtra(str, tags, -1);
+            t->Extra = AudioExtra(str, tags, i, NULL);
         }
         else if (type == GST_STREAM_TYPE_TEXT)
         {
@@ -741,6 +1388,7 @@ static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks)
         }
         g_free(lang);
         g_free(codec);
+        g_free(demux);
         if (tags)
         {
             gst_tag_list_unref(tags);
@@ -871,17 +1519,34 @@ static int SelectSubtitleStream(int i)
     return 0;
 }
 
+/* the text stream of playbin / playbin3 off (none for the DASH pipeline) */
+static void TextStreamOff(void)
+{
+    if (isPlaybin3())
+    {
+        /* select-streams without a text stream, only when one plays */
+        if (Pb3Current(GST_STREAM_TYPE_TEXT) >= 0)
+        {
+            Pb3Select(GST_STREAM_TYPE_TEXT, -1);
+        }
+    }
+    else if (isPlaybin())
+    {
+        g_object_set(G_OBJECT(g_gst_playbin), "current-text", -1, NULL);
+    }
+}
+
 static int SelectSubtitleTrack(unsigned int i)
 {
     int ret = -1;
     if (CC_TRACK_ID == i)
     {
-        /* the closed captions of the video: playbin's text stream off */
-        if (!isPlaybin() || !CcAvailable())
+        /* the closed captions of the video: the pipeline's text stream off */
+        if (isDashPipeline() || !CcAvailable())
         {
             return -1;
         }
-        g_object_set(G_OBJECT(g_gst_playbin), "current-text", -1, NULL);
+        TextStreamOff();
         CcEnable(TRUE);
         g_subtitle_idx = CC_TRACK_ID;
         TracksMarkDirty();
@@ -1056,9 +1721,12 @@ static void FillAudioTracks(void)
 
     if (isPlaybin3())
     {
-        /* the collection names every stream at once */
-        g_audio_num = Pb3Fill(GST_STREAM_TYPE_AUDIO, &g_audio_tracks);
-        g_audio_total = g_audio_num;
+        /* the collection names every stream at once; one without caps
+         * and codec tag yet ("unknown") counts as missing: the list waits
+         * up to 2 s for it, as playbin's does */
+        int unknown = 0;
+        g_audio_num = Pb3Fill(GST_STREAM_TYPE_AUDIO, &g_audio_tracks, &unknown);
+        g_audio_total = g_audio_num + unknown;
         return;
     }
 
@@ -1103,6 +1771,8 @@ static void FillAudioTracks(void)
 
     g_audio_tracks = g_new0(TrackDescription_t, n_audio);
 
+    /* HLS: the renditions' language and name, as servicemp3 */
+    g_autofree gchar *hlsMeta = (n_audio > 0) ? HlsAudioMetaLoad() : NULL;
     int j = 0;
     for (i = 0; i < n_audio; i++)
     {
@@ -1152,8 +1822,15 @@ static void FillAudioTracks(void)
                 g_free(g_lang);
             }
         }
+        g_autofree gchar *hlsLang = NULL;
+        g_autofree gchar *hlsTitle = NULL;
+        HlsAudioMetaGet(hlsMeta, i, &hlsLang, &hlsTitle);
+        if (hlsLang)
+        {
+            SetStr(&(track->Name), hlsLang);
+        }
         track->Extra = AudioExtra(caps ? gst_caps_get_structure(caps, 0) : NULL,
-                                  (tags && GST_IS_TAG_LIST(tags)) ? tags : NULL, i);
+                                  (tags && GST_IS_TAG_LIST(tags)) ? tags : NULL, i, hlsTitle);
         if (tags && GST_IS_TAG_LIST(tags))
         {
             gst_tag_list_free(tags);
@@ -1206,7 +1883,8 @@ static void FillVideoTracks(void)
 
     if (isPlaybin3())
     {
-        g_video_num = Pb3Fill(GST_STREAM_TYPE_VIDEO, &g_video_tracks);
+        int unknown = 0;
+        g_video_num = Pb3Fill(GST_STREAM_TYPE_VIDEO, &g_video_tracks, &unknown);
     }
     else if (!isPlaybin())
     {
@@ -1309,6 +1987,16 @@ static void FillVideoTracks(void)
     }
 }
 
+/* the closed captions of the video (CC1), as exteplayer3 names them
+ * (cc_ffmpeg.c) */
+static void CcTrackFill(TrackDescription_t *track)
+{
+    track->Id = CC_TRACK_ID;
+    SetStr(&(track->Encoding), "S_TEXT/EIA608");
+    SetStr(&(track->Name), "und");
+    track->Extra = g_strdup(",\"f\":0,\"t\":\"CC1\"");
+}
+
 static void FillSubtitlesTracks(void)
 {
     gint i = 0;
@@ -1318,8 +2006,16 @@ static void FillSubtitlesTracks(void)
 
     if (isPlaybin3())
     {
-        g_subtitle_num = Pb3Fill(GST_STREAM_TYPE_TEXT, &g_subtitle_tracks);
-        g_subtitle_total = g_subtitle_num;
+        int unknown = 0;
+        g_subtitle_num = Pb3Fill(GST_STREAM_TYPE_TEXT, &g_subtitle_tracks, &unknown);
+        g_subtitle_total = g_subtitle_num + unknown;
+        if (CcAvailable())
+        {
+            /* Pb3Fill left the slot for it */
+            CcTrackFill(&g_subtitle_tracks[g_subtitle_num]);
+            ++g_subtitle_num;
+            ++g_subtitle_total;
+        }
         return;
     }
 
@@ -1348,6 +2044,8 @@ static void FillSubtitlesTracks(void)
             continue;
         }
         GstCaps* caps = gst_pad_get_current_caps(pad);
+        gchar *demux = NULL;
+        GstCaps *srcCaps = caps ? SubtitleSourceCaps(pad, &demux) : NULL;
         TracksWatchCaps(pad);
         gst_object_unref(pad);
 
@@ -1366,7 +2064,6 @@ static void FillSubtitlesTracks(void)
             if (gst_tag_list_get_string(tags, GST_TAG_SUBTITLE_CODEC, &g_codec))
             {
                 SetStr(&(track->Encoding), (char *)g_codec);
-                g_free(g_codec);
             }
             if (gst_tag_list_get_string(tags, GST_TAG_LANGUAGE_CODE, &g_lang))
             {
@@ -1377,7 +2074,30 @@ static void FillSubtitlesTracks(void)
         }
         if (caps)
         {
+            /* exteplayer3's name: from the demuxer's caps (a parser made
+             * text/x-raw of ASS / WebVTT), else the tag, else the caps */
+            const GstStructure *src = (srcCaps && gst_caps_get_size(srcCaps) > 0) ? gst_caps_get_structure(srcCaps, 0) :
+                                      gst_caps_get_structure(caps, 0);
+            const gchar *enc = SubtitleEncoding(src, demux, g_codec);
+            if (!enc && src != gst_caps_get_structure(caps, 0))
+            {
+                enc = SubtitleEncoding(gst_caps_get_structure(caps, 0), demux, g_codec);
+            }
+            if (enc)
+            {
+                SetStr(&(track->Encoding), enc);
+            }
             gst_caps_unref(caps);
+        }
+        else if (g_codec && SubtitleEncoding(NULL, NULL, g_codec))
+        {
+            SetStr(&(track->Encoding), SubtitleEncoding(NULL, NULL, g_codec));
+        }
+        g_free(g_codec);
+        g_free(demux);
+        if (srcCaps)
+        {
+            gst_caps_unref(srcCaps);
         }
         if (!track->Encoding)
         {
@@ -1392,15 +2112,25 @@ static void FillSubtitlesTracks(void)
     }
     if (CcAvailable())
     {
-        TrackDescription_t *track = &g_subtitle_tracks[j];
-        track->Id = CC_TRACK_ID;
-        SetStr(&(track->Encoding), "CEA-608");
-        SetStr(&(track->Name), "CC1");
+        CcTrackFill(&g_subtitle_tracks[j]);
         ++j;
         ++n_subtitles;
     }
     g_subtitle_num = j;
     g_subtitle_total = n_subtitles;
+}
+
+/* the language as exteplayer3 gives it: ISO 639-2/B ("ger", "fre"); the
+ * demuxers give ISO 639-1 ("de") or 639-2/T ("deu") as the stream has it
+ * (OpenPLi's servicemp3 converts the same way) */
+static const char *LanguageCode(const char *code)
+{
+    const gchar *b = NULL;
+    if (code && strcmp(code, "und") && (2 == strlen(code) || 3 == strlen(code)))
+    {
+        b = gst_tag_get_language_code_iso_639_2B(code);
+    }
+    return b ? b : code;
 }
 
 static gchar* TracksListLine(const char type, const TrackDescription_t *pTracks, const int num)
@@ -1411,7 +2141,7 @@ static gchar* TracksListLine(const char type, const TrackDescription_t *pTracks,
     for (i = 0; i < num; ++i)
     {
         g_autofree gchar *e = json_escape(pTracks[i].Encoding);
-        g_autofree gchar *n = json_escape(pTracks[i].Name);
+        g_autofree gchar *n = json_escape(LanguageCode(pTracks[i].Name));
         g_string_append_printf(out, "%s{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"%s}", (0 < i) ? ", " : "", pTracks[i].Id, e, n,
                                pTracks[i].Extra ? pTracks[i].Extra : "");
     }
@@ -1437,11 +2167,46 @@ static void SendExternalVideo(const gchar *line)
     (void)sendto(fd, line, strlen(line), 0, (struct sockaddr *)&addr, sizeof(addr));
 }
 
-/* send a track line; unless asked for it, only when it changed */
+/* the line with every "br" value taken out */
+static gchar *LineWithoutBitrate(const gchar *line)
+{
+    GString *out = g_string_new(NULL);
+    const gchar *p = line;
+    const gchar *q;
+    while (NULL != (q = strstr(p, "\"br\":")))
+    {
+        g_string_append_len(out, p, (gssize)(q + 5 - p));
+        p = q + 5;
+        while (*p >= '0' && *p <= '9')
+        {
+            ++p;
+        }
+    }
+    g_string_append(out, p);
+    return g_string_free(out, FALSE);
+}
+
+/* send a track line; unless asked for it, only when it changed - a new
+ * bitrate alone at most once a minute (hlsdemux posts one per fragment, the
+ * lines went out every 30 ms; every 10 s was still 177 lines in 10 min) */
 static void TrackLineSend(const int slot, gchar *line, const gboolean force)
 {
-    if (force || g_strcmp0(line, g_track_lines[slot]))
+    static gint64 sent_at[TRACK_LINE_NUM];
+    gboolean send = force || g_strcmp0(line, g_track_lines[slot]);
+    if (send && !force && g_track_lines[slot])
     {
+        gchar *a = LineWithoutBitrate(line);
+        gchar *b = LineWithoutBitrate(g_track_lines[slot]);
+        if (!strcmp(a, b) && g_get_monotonic_time() - sent_at[slot] < 60 * G_USEC_PER_SEC)
+        {
+            send = FALSE;
+        }
+        g_free(a);
+        g_free(b);
+    }
+    if (send)
+    {
+        sent_at[slot] = g_get_monotonic_time();
         fprintf(stderr, "%s\n", line);
         if (g_str_has_prefix(line, "{\"v_c\""))
             SendExternalVideo(line);
@@ -1470,7 +2235,9 @@ void TracksRefresh(void)
     wanted = (0 == g_audio_num) ? g_audio_idx : -1;
     FillAudioTracks();
     /* an empty list is no news (pads without caps for a moment, after EOS) */
-    if (g_audio_num > 0 && !TrackListReady(g_audio_num, g_audio_total, &g_audio_partial_since))
+    /* also while a frame probe (audioinfo.c) still learns the real values:
+     * the first list a front end shows has them (at most AI_WAIT_MS) */
+    if (g_audio_num > 0 && (!TrackListReady(g_audio_num, g_audio_total, &g_audio_partial_since) || AudioInfoPending()))
     {
         /* look again soon: not every stream says that it got its caps */
         if (0 == g_tracks_retry_at)
@@ -1630,7 +2397,7 @@ static TrackDescription_t* ReportCurrentTrack(const char type, gboolean force)
     if (NULL != track)
     {
         g_autofree gchar *e = json_escape(track->Encoding);
-        g_autofree gchar *n = json_escape(track->Name);
+        g_autofree gchar *n = json_escape(LanguageCode(track->Name));
         gchar *line = NULL;
         if ('a' == type || 's' == type)
         {
@@ -1666,6 +2433,25 @@ TrackDescription_t* backend_get_current_track(const char type)
     return ReportCurrentTrack(type, TRUE);
 }
 
+/* a subtitle track of the list that is a CEA-608 stream of its own (not
+ * the captions of the video, CC_TRACK_ID) */
+static gboolean IsCcStreamTrack(const int id)
+{
+    int i;
+    if (CC_TRACK_ID == id)
+    {
+        return FALSE;
+    }
+    for (i = 0; g_subtitle_tracks && i < g_subtitle_num; ++i)
+    {
+        if (g_subtitle_tracks[i].Id == id)
+        {
+            return !g_strcmp0(g_subtitle_tracks[i].Encoding, "S_TEXT/EIA608");
+        }
+    }
+    return FALSE;
+}
+
 int backend_set_track(const char type, const int id)
 {
     int ret = -1;
@@ -1675,18 +2461,22 @@ int backend_set_track(const char type, const int id)
     }
     else if ('s' == type && id < 0)
     {
-        /* off: the closed captions and playbin's text stream */
+        /* off: the closed captions and the pipeline's text stream */
         CcEnable(FALSE);
-        if (isPlaybin())
-        {
-            g_object_set(G_OBJECT(g_gst_playbin), "current-text", -1, NULL);
-        }
+        CcStreamSelect(FALSE);
+        TextStreamOff();
         g_subtitle_idx = -1;
         ret = 0;
     }
     else if ('s' == type)
     {
         ret = SelectSubtitleTrack(id);
+        if (0 == ret)
+        {
+            /* a CEA-608 subtitle stream (MOV c608) goes through the closed
+             * caption decoder */
+            CcStreamSelect(IsCcStreamTrack(id));
+        }
     }
     return ret;
 }

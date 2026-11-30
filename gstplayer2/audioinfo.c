@@ -630,11 +630,19 @@ static const char *DtsProfile(const guint8 *data, gsize size)
 
 typedef struct
 {
-    int kind;                 /* 1 E-AC-3, 2 DTS */
+    int kind;                 /* 1 E-AC-3, 2 DTS, 3 DVD LPCM */
     guint frames;
     const char *desc;         /* a better description, NULL none */
     guint channels;           /* the real channels, 0 unknown */
+    guint rate;               /* LPCM: from its header, 0 unknown */
+    guint bits;
+    gboolean done;            /* nothing more to learn */
+    gint64 since;             /* ms, when the probe was set */
 } AudioInfo_t;
+
+/* a track list waits this long for the probes (the first one is the one a
+ * front end shows): DTS-HD needs a few frames */
+#define AI_WAIT_MS 2000
 
 static GMutex g_ai_lock;
 static AudioInfo_t g_ai[AI_MAX];
@@ -698,9 +706,27 @@ static GstPadProbeReturn AudioInfoProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeIn
         }
         done = (ai->desc && (!hd || ai->channels)) || ai->frames >= AI_DTS_FRAMES;
     }
+    else if (3 == ai->kind && map.size >= 5)
+    {
+        /* DVD LPCM: first_access (2 bytes), then the header; its second byte
+         * holds bits (7-6), rate (5-4) and channels - 1 (2-0) - the caps
+         * have none of it (layout of dvdlpcmdec's parse_header) */
+        static const guint rates[4] = { 48000, 96000, 44100, 32000 };
+        static const guint bits[4] = { 16, 20, 24, 0 };
+        guint8 b = map.data[3];
+        ai->channels = (b & 7) + 1;
+        ai->rate = rates[(b >> 4) & 3];
+        ai->bits = bits[(b >> 6) & 3];
+        changed = done = TRUE;
+    }
     else
     {
         done = TRUE;
+    }
+    if (done && !ai->done)
+    {
+        ai->done = TRUE;
+        changed = TRUE; /* the held track list may go now */
     }
     g_mutex_unlock(&g_ai_lock);
     gst_buffer_unmap(buf, &map);
@@ -736,6 +762,10 @@ void AudioInfoWatch(GstPad *pad, int idx, const GstCaps *caps)
     {
         kind = 2;
     }
+    else if (!strcmp(name, "audio/x-private1-lpcm"))
+    {
+        kind = 3;
+    }
     if (!kind)
     {
         return;
@@ -743,16 +773,18 @@ void AudioInfoWatch(GstPad *pad, int idx, const GstCaps *caps)
     g_object_set_qdata(G_OBJECT(pad), g_ai_quark, GINT_TO_POINTER(1));
     g_mutex_lock(&g_ai_lock);
     g_ai[idx].kind = kind;
+    g_ai[idx].done = FALSE;
+    g_ai[idx].since = g_get_monotonic_time() / 1000;
     g_mutex_unlock(&g_ai_lock);
     gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, AudioInfoProbe, GINT_TO_POINTER(idx), NULL);
 }
 
-/* what the frames said about stream idx: *desc (NULL keep) and *channels
- * (0 keep) */
-void AudioInfoGet(int idx, const char **desc, guint *channels)
+/* what the frames said about stream idx: *desc (NULL keep), *channels,
+ * *rate, *bits (0 keep) */
+void AudioInfoGet(int idx, const char **desc, guint *channels, guint *rate, guint *bits)
 {
     *desc = NULL;
-    *channels = 0;
+    *channels = *rate = *bits = 0;
     if (idx < 0 || idx >= AI_MAX)
     {
         return;
@@ -760,7 +792,28 @@ void AudioInfoGet(int idx, const char **desc, guint *channels)
     g_mutex_lock(&g_ai_lock);
     *desc = g_ai[idx].desc;
     *channels = g_ai[idx].channels;
+    *rate = g_ai[idx].rate;
+    *bits = g_ai[idx].bits;
     g_mutex_unlock(&g_ai_lock);
+}
+
+/* a probe has not finished yet (and waits less than AI_WAIT_MS): the track
+ * list is held, so the first one has the real values */
+gboolean AudioInfoPending(void)
+{
+    gint64 now = g_get_monotonic_time() / 1000;
+    gboolean pending = FALSE;
+    int i;
+    g_mutex_lock(&g_ai_lock);
+    for (i = 0; i < AI_MAX; ++i)
+    {
+        if (g_ai[i].kind && !g_ai[i].done && now - g_ai[i].since < AI_WAIT_MS)
+        {
+            pending = TRUE;
+        }
+    }
+    g_mutex_unlock(&g_ai_lock);
+    return pending;
 }
 
 /* AAC AudioSpecificConfig channelConfiguration from the codec_data (MP4 /
