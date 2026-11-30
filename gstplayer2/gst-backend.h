@@ -87,6 +87,8 @@ int  backend_add_key(const char *arg);
 void backend_deinit(void);
 int  backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buffer_max_size, gint64 buffer_duration, gint buffer_size, StrPair_t **http_header_fields, gchar *video_sink_name, gchar *audio_sink_name, gboolean subtitles_enabled);
 int  backend_stop(void);
+int  backend_stop_opening(void);
+gboolean backend_is_opened(void);
 int  backend_seek_absolute(const double seconds);
 /* after != 0: land on the first keyframe at or after the position */
 int  backend_seek_absolute_snap(const double seconds, const int after);
