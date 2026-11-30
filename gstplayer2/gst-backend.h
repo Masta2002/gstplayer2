@@ -24,7 +24,7 @@
 #include <gst/pbutils/missing-plugins.h>
 #include <gst/pbutils/descriptions.h>
 
-#define DUMP_BOOL(x) 0 == x ? "false"  : "true"
+#define DUMP_BOOL(x) ((x) ? "true" : "false")
 
 typedef enum {
   GST_PLAY_FLAG_VIDEO         = (1 << 0),
