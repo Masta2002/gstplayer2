@@ -37,6 +37,8 @@
     <td>
       <a href="https://github.com/oe-mirrors/gstplayer2/tags"><img alt="Latest version" src="https://img.shields.io/github/v/tag/oe-mirrors/gstplayer2?filter=v*&label=gstplayer2&color=darkviolet"></a>
       <a href="https://github.com/oe-mirrors/gstplayer2/releases/latest"><img alt="Release date" src="https://img.shields.io/github/release-date/oe-mirrors/gstplayer2?label=From&color=darkviolet"></a>
+      <br>
+      <a href="https://github.com/oe-mirrors/gstplayer2/tags"><img alt="Latest version" src="https://img.shields.io/github/v/tag/oe-mirrors/gstplayer2?filter=gst-ifdsrc-v*&label=gst-ifdsrc&color=darkviolet"></a>
     </td>
   </tr>
   <tr>
@@ -295,6 +297,7 @@ and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiv
 | [Hygiene](.github/workflows/hygiene.yml) / [Normalize](.github/workflows/normalize.yml) | LF line ends, file modes, whitespace of the changed lines; Normalize fixes them on `master` by itself |
 | [SonarCloud](.github/workflows/sonarcloud.yml) | code quality (Automatic Analysis, the workflow takes over once the project is switched to CI-based analysis) |
 | [Create Tag and Release](.github/workflows/tag_release.yml) | a new gstplayer2 version on `master` gets the tag `v<version>` and a release with the commits since the last one |
+| [Create Tag and Release (gst-ifdsrc)](.github/workflows/tag_release_ifdsrc.yml) | a new gst-ifdsrc version (`AC_INIT` in [`configure.ac`](gst-ifdsrc/configure.ac)) on `master` gets the tag `gst-ifdsrc-v<version>` and a release with the commits since the last one |
 
 ---
 
