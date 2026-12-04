@@ -99,6 +99,9 @@ static struct
     gchar *asink;
     gboolean subtitles;
 } g_play_args;
+/* doSeek / backend_seek_absolute_snap "after": 0 the keyframe before, 1 the
+ * one after, SEEK_SNAP_NEAREST the nearest */
+#define SEEK_SNAP_NEAREST 2
 static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean trick);
 static void seekDone(void);
 static gboolean dashSinksReady(void);
@@ -2266,8 +2269,10 @@ int dashSwitchAudio(int i)
     }
     else
     {
-        /* the new set was not linked, so dashdemux did not download it */
-        backend_seek_absolute(havePos ? posMs / 1000.0 : 0.0);
+        /* the new set was not linked, so dashdemux did not download it.
+         * To the nearest segment start: the one before replayed up to a
+         * segment (dashsw_2sets 7.6 -> 6.0 s with 2 s segments) */
+        backend_seek_absolute_snap(havePos ? posMs / 1000.0 : 0.0, SEEK_SNAP_NEAREST);
     }
     TracksMarkDirty();
     return 0;
@@ -2412,11 +2417,21 @@ static void playStateReset(void)
 }
 
 /* playbin or playbin3 (on request, or a multi-period MPD after the DASH
- * pipeline met its next period) */
+ * pipeline met its next period). DASH plays with the own DASH pipeline in
+ * both modes: dashdemux2 (GStreamer 1.28) waits minutes for the live edge
+ * and does not end a VOD by itself; GSTPLAYER2_PB3_DASH=1 gives DASH to
+ * playbin3 again */
 static void choosePipeline(const gchar *filename)
 {
+    gboolean dash = isDashUri(filename);
+    const gchar *pb3Dash = g_getenv("GSTPLAYER2_PB3_DASH");
+    gboolean pb3 = (g_use_pb3 == 1);
+    if (pb3 && dash && !(pb3Dash && '1' == pb3Dash[0]))
+    {
+        pb3 = FALSE;
+    }
     g_is_pb3 = FALSE;
-    if (g_use_pb3 == 1 || (g_dash_pb3_fallback && isDashUri(filename)))
+    if (pb3 || (g_dash_pb3_fallback && dash))
     {
         if (hasFactory("playbin3"))
         {
@@ -2960,7 +2975,12 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
     GstSeekFlags flags = g_seek_flags;
     gboolean result = FALSE;
 
-    if (after)
+    if (SEEK_SNAP_NEAREST == after)
+    {
+        /* the keyframe / segment start nearest to the position */
+        flags = (GstSeekFlags)(flags | GST_SEEK_FLAG_SNAP_NEAREST);
+    }
+    else if (after)
     {
         /* the keyframe at or after the position (exteplayer3 "ga") */
         flags = (GstSeekFlags)(flags | GST_SEEK_FLAG_SNAP_AFTER);
@@ -3380,12 +3400,28 @@ static gint64 SinkStreamTime(GstElement *sink, gint64 decoder_time)
     {
         const GstSegment *segment = NULL;
         gst_event_parse_segment(event, &segment);
-        if (segment && GST_FORMAT_TIME == segment->format && decoder_time >= (gint64)segment->start)
+        if (segment && GST_FORMAT_TIME == segment->format)
         {
-            guint64 t = gst_segment_to_stream_time(segment, GST_FORMAT_TIME, (guint64)decoder_time);
-            if (GST_CLOCK_TIME_IS_VALID(t))
+            /* also before the segment start: a seek lands on the keyframe
+             * before the target, the decoder shows it first (start5_hls:
+             * 60069 ms raw, start 65 s) - the stream time before the
+             * target, at least 0 */
+            guint64 t = GST_CLOCK_TIME_NONE;
+            int sign = gst_segment_to_stream_time_full(segment, GST_FORMAT_TIME, (guint64)decoder_time, &t);
+            if (sign > 0 && GST_CLOCK_TIME_IS_VALID(t))
             {
                 out = (gint64)t;
+            }
+            else if (sign < 0)
+            {
+                out = 0;
+            }
+            if (PosDebug())
+            {
+                fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"segment debug\",\"raw\":%lld,\"start\":%lld,\"time\":%lld,\"base\":%lld,\"out\":%lld}}\n",
+                        (long long)GST_TIME_AS_MSECONDS(decoder_time), (long long)GST_TIME_AS_MSECONDS(segment->start),
+                        (long long)GST_TIME_AS_MSECONDS(segment->time), (long long)GST_TIME_AS_MSECONDS(segment->base),
+                        (long long)(out >= 0 ? GST_TIME_AS_MSECONDS(out) : -1));
             }
         }
         gst_event_unref(event);
