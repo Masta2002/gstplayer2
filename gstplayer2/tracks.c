@@ -450,11 +450,17 @@ static gchar *VideoExtra(const GstStructure *s, GstTagList *tags)
             /* main-10, high-10, main-12, ... */
             bd = strstr(profile, "12") ? 12 : strstr(profile, "10") ? 10 : 8;
         }
+        /* no profile in the caps (VP9 of Matroska / WebM without a parser):
+         * PQ and HLG are 10 bit at least */
+        if (0 == bd && (1 == hdr || 2 == hdr))
+        {
+            bd = 10;
+        }
     }
     pr = (profile && level) ? g_strdup_printf("%s@%s", profile, level) : g_strdup(profile ? profile : "");
     epr = json_escape(pr);
-    return g_strdup_printf(",\"an\":%d,\"ad\":%d,\"hdr\":%d,\"pr\":\"%s\",\"bd\":%d,\"br\":%u,\"dv\":0,\"cr\":\"%s\",\"tc\":\"%s\"",
-                           parN, parD, hdr, epr, bd, TagBitrate(tags), primaries, transfer);
+    return g_strdup_printf(",\"an\":%d,\"ad\":%d,\"hdr\":%d,\"pr\":\"%s\",\"bd\":%d,\"br\":%u,\"dv\":%d,\"cr\":\"%s\",\"tc\":\"%s\"",
+                           parN, parD, hdr, epr, bd, TagBitrate(tags), g_atomic_int_get(&g_bitstream_dv), primaries, transfer);
 }
 
 /* ",\"f\":0,\"t\":..": GStreamer has no forced flag of its own */
@@ -482,13 +488,15 @@ void TracksSetSinkGamma(int gamma)
 /* --- subtitle formats: exteplayer3's names, the text of a buffer --- */
 
 /* WebVTT in Matroska / WebM: matroskademux (up to 1.28 at least) has no
- * caps of its own for it and gives application/x-subtitle-unknown with the
- * codec id */
+ * caps of its own for it and gives application/x-subtitle-unknown - 1.28
+ * without the codec id (older ones with it). The text subtitle Matroska
+ * streams it knows all have caps of their own, so an unknown one without the
+ * id is taken as WebVTT (SubtitleText drops a payload that is no UTF-8 text) */
 static gboolean IsMatroskaWebVtt(const GstStructure *s)
 {
     const gchar *id = s ? gst_structure_get_string(s, "codec-id") : NULL;
-    return (s && gst_structure_has_name(s, "application/x-subtitle-unknown") && id &&
-            (!strcmp(id, "D_WEBVTT/SUBTITLES") || !strcmp(id, "S_TEXT/WEBVTT"))) ? TRUE : FALSE;
+    return (s && gst_structure_has_name(s, "application/x-subtitle-unknown") &&
+            (!id || !strcmp(id, "D_WEBVTT/SUBTITLES") || !strcmp(id, "S_TEXT/WEBVTT"))) ? TRUE : FALSE;
 }
 
 static gboolean IsAssCaps(const gchar *name)
@@ -789,6 +797,12 @@ gchar *SubtitleText(const GstStructure *s, const guint8 *data, gsize size)
     g_autofree gchar *raw = NULL;
     if (s && IsVttCaps(s))
     {
+        if (gst_structure_has_name(s, "application/x-subtitle-unknown") &&
+            !g_utf8_validate((const gchar *)data, (gssize)size, NULL))
+        {
+            /* an unknown Matroska subtitle codec that is no text */
+            return NULL;
+        }
         raw = g_strndup((const gchar *)data, size);
         return VttText(raw);
     }

@@ -109,6 +109,8 @@ void Pb3TakeSelected(GstMessage *msg);
 extern gboolean g_cc_enabled;
 /* HDR seen in the HEVC SEI: 0 none, 1 HDR10, 2 HLG (atomic) */
 extern gint g_bitstream_hdr;
+/* Dolby Vision profile of the HEVC RPU NAL units: 0 none (atomic) */
+extern gint g_bitstream_dv;
 
 void CcAttach(GstElement *sink);
 void CcDetach(void);

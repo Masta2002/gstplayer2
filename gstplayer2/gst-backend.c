@@ -2090,14 +2090,15 @@ int backend_add_key(const char *arg)
  * sink pad templates of the video and audio sink are added, plus the
  * subtitle formats subsink takes. A CEA-608 stream (MOV c608) as well:
  * without it decodebin3 looks for a caption decoder (missing plugin), the
- * stream never reaches subsink and CcStreamBuffer gets nothing.
+ * stream never reaches subsink and CcStreamBuffer gets nothing. WebVTT of
+ * Matroska / WebM comes as application/x-subtitle-unknown (no decoder).
  */
 static GstCaps *Pb3StopCaps(const gchar *videosink, const gchar *audiosink)
 {
     const gchar *names[2];
     GstCaps *caps = gst_caps_from_string("video/x-raw(ANY); audio/x-raw(ANY); text/x-raw(ANY); "
         "subpicture/x-dvb; subpicture/x-pgs; subpicture/x-dvd; video/x-dvd-subpicture; subpicture/x-xsub; "
-        "closedcaption/x-cea-608");
+        "closedcaption/x-cea-608; application/x-subtitle-unknown");
     int k;
     names[0] = pickFactory(videosink, "dreamvideosink", "dvbvideosink");
     names[1] = (audiosink && *audiosink) ? audiosink : "dvbaudiosink";
@@ -2367,17 +2368,17 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
                     /* ASS / SSA as the demuxer gives them (exteplayer3's
                      * S_TEXT/ASS, the dialogue fields are taken off here),
                      * a CEA-608 stream (MOV c608) for the caption decoder,
-                     * WebVTT in Matroska / WebM that matroskademux only
-                     * knows by its codec id. Not application/x-subtitle-vtt:
-                     * HLS / DASH give whole WebVTT documents, subparse
-                     * times their cues (X-TIMESTAMP-MAP) */
+                     * WebVTT in Matroska / WebM that matroskademux does not
+                     * know (application/x-subtitle-unknown, 1.28 without the
+                     * codec id: a structure with the id is no superset and
+                     * the stream was never linked). Not
+                     * application/x-subtitle-vtt: HLS / DASH give whole
+                     * WebVTT documents, subparse times their cues
+                     * (X-TIMESTAMP-MAP) */
                     g_autoptr(GstCaps) subcaps = gst_caps_from_string("text/plain; text/x-plain; text/x-raw; text/x-pango-markup; "
                         "application/x-ssa; application/x-ass; closedcaption/x-cea-608; "
-                        "subpicture/x-dvb; subpicture/x-pgs; subpicture/x-dvd; video/x-dvd-subpicture; subpicture/x-xsub");
-                    gst_caps_append_structure(subcaps, gst_structure_new("application/x-subtitle-unknown",
-                        "codec-id", G_TYPE_STRING, "D_WEBVTT/SUBTITLES", NULL));
-                    gst_caps_append_structure(subcaps, gst_structure_new("application/x-subtitle-unknown",
-                        "codec-id", G_TYPE_STRING, "S_TEXT/WEBVTT", NULL));
+                        "subpicture/x-dvb; subpicture/x-pgs; subpicture/x-dvd; video/x-dvd-subpicture; subpicture/x-xsub; "
+                        "application/x-subtitle-unknown");
                     g_object_set (G_OBJECT (g_subsink), "caps", subcaps, NULL);
                     /* the receiver times the subtitles: a synced sink blocks the
                      * text stream on cues far off the video clock (WebVTT of a
