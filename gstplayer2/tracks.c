@@ -89,6 +89,9 @@ static int g_audio_total = 0;
 static gint64 g_audio_partial_since = 0;
 static int g_subtitle_total = 0;
 static gint64 g_subtitle_partial_since = 0;
+/* playbin3: the video track has no size yet (the collection's caps
+ * before the parser saw a frame, MPEG-PS) */
+static gint64 g_video_partial_since = 0;
 
 /* what the video sink reported (eventSizeChanged, ...): caps read again later
  * must not undo it */
@@ -862,6 +865,7 @@ void TracksReset(void)
     g_audio_partial_since = 0;
     g_subtitle_total = 0;
     g_subtitle_partial_since = 0;
+    g_video_partial_since = 0;
     g_video_sink_inf.width = 0;
     g_video_sink_inf.height = 0;
     g_video_sink_inf.frame_rate = 0;
@@ -2315,7 +2319,17 @@ void TracksRefresh(void)
     }
 
     FillVideoTracks();
-    if (g_video_num > 0)
+    if (g_video_num > 0 && isPlaybin3() &&
+        !TrackListReady(g_video_tracks[0].width > 0 ? 1 : 0, 1, &g_video_partial_since))
+    {
+        /* a size of 0 is no news: the parsed caps come a moment later */
+        if (0 == g_tracks_retry_at)
+        {
+            g_tracks_retry_step = 250;
+            g_tracks_retry_at = g_get_monotonic_time() / 1000 + g_tracks_retry_step;
+        }
+    }
+    else if (g_video_num > 0)
     {
         ReportCurrentTrack('v', FALSE);
     }
