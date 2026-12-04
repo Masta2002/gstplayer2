@@ -1,5 +1,6 @@
 /*
- * eplayer3: command line playback using libeplayer3
+ * gstplayer2: the front end - options, commands on stdin, the main loop;
+ * the playback itself is gst-backend.c (GStreamer)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -32,9 +33,7 @@
 #include "gst-backend.h"
 #include "log.h"
 
-static int g_pfd[2] = {-1, -1}; /* Used to wake up select when new message in the gst bus is available */
-
-int g_terminated = 0;
+static int g_pfd[2] = {-1, -1}; /* wakes up the poll() of the main loop: a new message on the gst bus */
 
 static void SigHandler (int signum)
 {
@@ -44,7 +43,7 @@ static void SigHandler (int signum)
    ssize_t ret = write(g_log_err_fd, msg, sizeof(msg) - 1);
    (void)signum;
    (void)ret;
-   _exit(-1);
+   _exit(GP2_EXIT_CTRL_C);
 }
 
 /* an assertion in GStreamer (g_assert -> abort, e.g. tsdemux with Opus 7.1
@@ -58,7 +57,7 @@ static void AbortHandler(int signum)
    ssize_t ret = write(g_log_err_fd, msg, sizeof(msg) - 1);
    (void)signum;
    (void)ret;
-   _exit(backend_is_opened() ? 1 : 10);
+   _exit(backend_is_opened() ? GP2_EXIT_ERROR : GP2_EXIT_OPEN_FAILED);
 }
 
 /* wait for a command on stdin or a message on the bus (the bus sync handler
@@ -70,7 +69,8 @@ static int WaitForCommand(void)
         { .fd = g_pfd[0], .events = POLLIN },
     };
 
-    /* 1 s, shorter while fast forward / rewind or closed captions run */
+    /* 1 s, shorter while fast forward / rewind, a waiting seek, an early
+     * EOS or closed captions run (backend_poll_interval_ms) */
     if (poll(fds, 2, backend_poll_interval_ms()) <= 0)
     {
         return 0;
@@ -110,7 +110,7 @@ static void InitInOut(void)
     {
         /* without it the main loop cannot wait for gst messages */
         perror("gstplayer: pipe");
-        exit(1);
+        exit(GP2_EXIT_ERROR);
     }
     flags = fcntl(g_pfd[0], F_GETFL);
     fcntl(g_pfd[0], F_SETFL, flags | O_NONBLOCK); /* Make read end nonblocking */
@@ -218,7 +218,7 @@ static int StopWhileOpening(const gboolean eof)
 {
     fprintf(stderr, "{\"PLAYBACK_STOP\":{\"sts\":0, \"opening\":1%s}}\n", eof ? ", \"eof\":1" : "");
     (void)backend_stop_opening();
-    return 11;
+    return GP2_EXIT_QUIT_OPENING;
 }
 
 static void PrintUsage(void)
@@ -229,10 +229,251 @@ static void PrintUsage(void)
            "[--playbin3|--playbin] [--key kid:key]... [-L level] [--log file]\n");
 }
 
+/* the commands of the front end until playback ends; the exit code */
+static int RunCommandLoop(const char *fileArg)
+{
+    char argvBuff[1024] = { 0 };
+    int commandRetVal = 0;   /* backend_play() said 0 */
+    int retCode = 0;
+
+    gboolean quit = FALSE;
+    while(backend_get_playback_info()->isPlaying)
+    {
+        backend_gst_poll();
+
+        /* We made fgets non blocking, so it will return immediately when there is nothing to read */
+        if( NULL == fgets(argvBuff, sizeof(argvBuff)-1 , stdin) )
+        {
+            if (feof(stdin))
+            {
+                /* the front end is gone (stdin closed): stop like on "q";
+                 * poll() would report stdin readable forever */
+                quit = TRUE;
+                if (!backend_is_opened())
+                {
+                    retCode = StopWhileOpening(TRUE);
+                    break;
+                }
+                commandRetVal = backend_stop();
+                fprintf(stderr, "{\"PLAYBACK_STOP\":{\"sts\":%d, \"eof\":1}}\n", commandRetVal);
+                break;
+            }
+            /* wait for a command or a gst message, at most
+             * backend_poll_interval_ms() */
+            WaitForCommand();
+            continue;
+        }
+
+        if(0 == argvBuff[0])
+        {
+            continue;
+        }
+
+        switch(argvBuff[0])
+        {
+        case 'v':
+        case 'a':
+        case 's':
+        {
+            HandleTracks(argvBuff);
+            break;
+        }
+        case 'q':
+        {
+            quit = TRUE;
+            if (!backend_is_opened())
+            {
+                retCode = StopWhileOpening(FALSE);
+                break;
+            }
+            commandRetVal = backend_stop();
+            fprintf(stderr, "{\"PLAYBACK_STOP\":{\"sts\":%d}}\n", commandRetVal);
+            break;
+        }
+        case 'c':
+        {
+            if ('l' == argvBuff[1])
+            {
+                /* cl: the chapter list again */
+                backend_send_chapters();
+                break;
+            }
+            commandRetVal = backend_resume();
+            fprintf(stderr, "{\"PLAYBACK_CONTINUE\":{\"sts\":%d}}\n", commandRetVal);
+            break;
+        }
+        case 'p':
+        {
+            commandRetVal = backend_pause();
+            fprintf(stderr, "{\"PLAYBACK_PAUSE\":{\"sts\":%d}}\n", commandRetVal);
+            break;
+        }
+        case 'm':
+        {
+            /* slow motion m<N>: 1/N of the speed */
+            int ratio = 0;
+            sscanf(argvBuff+1, "%d", &ratio);
+            commandRetVal = (ratio > 1) ? backend_set_speed(1.0f / (float)ratio) : backend_set_speed(1.0f);
+            fprintf(stderr, "{\"PLAYBACK_SLOWMOTION\":{\"speed\":%d, \"sts\":%d}}\n", ratio, commandRetVal);
+            break;
+        }
+        case 'f':
+        {
+            int speed = 0;
+            sscanf(argvBuff+1, "%d", &speed);
+
+            commandRetVal = backend_set_speed(speed);
+            fprintf(stderr, "{\"PLAYBACK_FASTFORWARD\":{\"speed\":%d, \"sts\":%d}}\n", speed, commandRetVal);
+            break;
+        }
+        case 'b':
+        {
+            /* rewind b<N>: N times backwards (it fell through to "g") */
+            int speed = 0;
+            sscanf(argvBuff+1, "%d", &speed);
+            if (speed < 0)
+            {
+                speed = -speed;
+            }
+            commandRetVal = (speed > 0) ? backend_set_speed(-(float)speed) : -1;
+            fprintf(stderr, "{\"PLAYBACK_FASTBACKWARD\":{\"speed\":%d, \"sts\":%d}}\n", speed, commandRetVal);
+            break;
+        }
+        case 'g':
+        {
+            double gotoPos = 0.0;
+            double length  = 0.0;
+            int lengthInt  = 0;
+            double seconds = 0.0;
+            unsigned char force = ('f' == argvBuff[1]) ? 1 : 0; // f - force, c - check
+            /* a - like c, the keyframe at or after the position ("seekms") */
+            unsigned char after = ('a' == argvBuff[1]) ? 1 : 0;
+
+            /* seconds with a fraction (gf123.456), "seekms" */
+            sscanf(argvBuff+2, "%lf", &gotoPos);
+            if(0 <= gotoPos || force)
+            {
+                commandRetVal = backend_query_duration(&length);
+                fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":%d}}\n", length, commandRetVal);
+
+                lengthInt = (int)length;
+                if(10 <= lengthInt || force)
+                {
+                    seconds = gotoPos;
+                    if(!force && gotoPos >= lengthInt)
+                    {
+                        seconds = lengthInt - 10;
+                    }
+
+                    commandRetVal = backend_seek_absolute_snap(seconds, after);
+                    fprintf(stderr, "{\"PLAYBACK_SEEK_ABS\":{\"sec\":%f, \"sts\":%d}}\n", seconds, commandRetVal);
+                }
+            }
+            break;
+        }
+        case 'k':
+        {
+            int seek = 0;
+            double length = 0;
+            int lengthInt = 0;
+            double seconds = 0;
+            int64_t currentMSec = 0;
+            unsigned char force = ('f' == argvBuff[1]) ? 1 : 0; // f - force, c - check
+
+            sscanf(argvBuff+2, "%d", &seek);
+
+            commandRetVal = backend_query_position(&currentMSec);
+            if(0 == commandRetVal)
+            {
+                fprintf(stderr, "{\"J\":{\"ms\":%lld}}\n", (long long)currentMSec);
+            }
+            if(0 == commandRetVal || force)
+            {
+                int CurrentSec = (int) (currentMSec/1000);
+
+                commandRetVal = backend_query_duration(&length);
+                fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":%d}}\n", length, commandRetVal);
+
+                lengthInt = (int)length;
+                if(10 <= lengthInt || force )
+                {
+                    int ergSec = CurrentSec + seek;
+                    if(!force && 0 > ergSec)
+                    {
+                        seconds = 0; /* jump to start position */
+                    }
+                    else if(!force && ergSec >= lengthInt)
+                    {
+                        /* 5 s before the end, but never backwards: already
+                         * there, it stays where it is */
+                        seconds = lengthInt - 5;
+                        if(seconds < CurrentSec)
+                        {
+                            seconds = CurrentSec;
+                        }
+                    }
+                    else
+                    {
+                        seconds = ergSec;
+                    }
+                    commandRetVal = backend_seek_absolute(seconds);
+                    fprintf(stderr, "{\"PLAYBACK_SEEK\":{\"sec\":%lf, \"sts\":%d}}\n", seconds, commandRetVal);
+                }
+            }
+            break;
+        }
+        case 'l':
+        {
+            /* the length on request, as exteplayer3 (E2iPlayer asks every
+             * second: a growing ifd:// file, a live window); only a known
+             * one - an unknown length in the preroll is no 0 */
+            double length = 0;
+            commandRetVal = backend_query_duration(&length);
+            if (0 == commandRetVal && length > 0)
+            {
+                fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":%d}}\n", length, commandRetVal);
+            }
+            break;
+        }
+        case 'j':
+        {
+            int64_t currentMSec = 0;
+            commandRetVal = backend_query_position(&currentMSec);
+            if (0 == commandRetVal)
+            {
+                fprintf(stderr, "{\"J\":{\"ms\":%lld}}\n", (long long)currentMSec);
+            }
+            break;
+        }
+        case 't':
+        {
+            unsigned long long timeout = 0;
+            if( 1 == sscanf(argvBuff+1, "%llu", &timeout))
+            {
+                backend_set_download_timeout(timeout);
+            }
+            break;
+        }
+        default:
+        {
+            break;
+        }
+        }
+    }
+    if (!quit && !backend_is_opened())
+    {
+        /* an error (HTTP 404, a missing file, no demuxer) or the end
+         * before the first preroll: the open failed, exteplayer3 sends
+         * PLAYBACK_OPEN with sts < 0 and exits with 10 */
+        g_autofree gchar *escapedFile = json_escape(fileArg);
+        fprintf(stderr, "{\"PLAYBACK_OPEN\":{\"OutputName\":\"gstreamer\", \"file\":\"%s\", \"sts\":-1}}\n", escapedFile);
+        retCode = GP2_EXIT_OPEN_FAILED;
+    }
+    return retCode;
+}
+
 int main(int argc,char* argv[])
 {
-    char argvBuff[1024];
-    memset(argvBuff, '\0', sizeof(argvBuff));
 
     int audioTrackIdx = -1;
     int audioTrackSts = -1;
@@ -264,11 +505,7 @@ int main(int argc,char* argv[])
     signal(SIGINT, SigHandler);
     signal(SIGABRT, AbortHandler);
     /* inform client that we can handle additional commands */
-#if GST_VERSION_MAJOR < 1
-    int ver = 20;
-#else
-    int ver = 10030;
-#endif
+    int ver = 10031;
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
      * ga<seconds> (keyframe at or after); playbin3 = --playbin3; drmkey =
@@ -282,7 +519,7 @@ int main(int argc,char* argv[])
     if(usedArgs > argc)
     {
         PrintUsage();
-        exit(1);
+        exit(GP2_EXIT_ERROR);
     }
     filename = g_strdup(argv[1]);
 
@@ -319,7 +556,7 @@ int main(int argc,char* argv[])
             if (0 != backend_add_key(optarg))
             {
                 printf("Invalid --key value '%s'\n", optarg);
-                exit(1);
+                exit(GP2_EXIT_ERROR);
             }
             break;
         case 'G':
@@ -344,7 +581,7 @@ int main(int argc,char* argv[])
             {
                 /* the same answer as exteplayer3 */
                 printf("Invalid --start value '%s'\n", optarg);
-                exit(1);
+                exit(GP2_EXIT_ERROR);
             }
             break;
         }
@@ -397,7 +634,7 @@ int main(int argc,char* argv[])
         case '?':
         default:
             PrintUsage();
-            exit(1);
+            exit(GP2_EXIT_ERROR);
         }
 
     InitInOut();
@@ -429,243 +666,7 @@ int main(int argc,char* argv[])
 
     if(0 == commandRetVal)
     {
-        gboolean quit = FALSE;
-        while(!g_terminated && backend_get_playback_info()->isPlaying)
-        {
-            backend_gst_poll();
-
-            /* We made fgets non blocking, so it will return immediately when there is nothing to read */
-            if( NULL == fgets(argvBuff, sizeof(argvBuff)-1 , stdin) )
-            {
-                if (feof(stdin))
-                {
-                    /* the front end is gone (stdin closed): stop like on "q";
-                     * select() would report stdin readable forever */
-                    quit = TRUE;
-                    if (!backend_is_opened())
-                    {
-                        retCode = StopWhileOpening(TRUE);
-                        break;
-                    }
-                    commandRetVal = backend_stop();
-                    fprintf(stderr, "{\"PLAYBACK_STOP\":{\"sts\":%d, \"eof\":1}}\n", commandRetVal);
-                    break;
-                }
-                /* Wait for input command or for gst message - max 1s */
-                WaitForCommand();
-                continue;
-            }
-
-            if(0 == argvBuff[0])
-            {
-                continue;
-            }
-
-            switch(argvBuff[0])
-            {
-            case 'v':
-            case 'a':
-            case 's':
-            {
-                HandleTracks(argvBuff);
-                break;
-            }
-            case 'q':
-            {
-                quit = TRUE;
-                if (!backend_is_opened())
-                {
-                    retCode = StopWhileOpening(FALSE);
-                    break;
-                }
-                commandRetVal = backend_stop();
-                fprintf(stderr, "{\"PLAYBACK_STOP\":{\"sts\":%d}}\n", commandRetVal);
-                break;
-            }
-            case 'c':
-            {
-                if ('l' == argvBuff[1])
-                {
-                    /* cl: the chapter list again */
-                    backend_send_chapters();
-                    break;
-                }
-                commandRetVal = backend_resume();
-                fprintf(stderr, "{\"PLAYBACK_CONTINUE\":{\"sts\":%d}}\n", commandRetVal);
-                break;
-            }
-            case 'p':
-            {
-                commandRetVal = backend_pause();
-                fprintf(stderr, "{\"PLAYBACK_PAUSE\":{\"sts\":%d}}\n", commandRetVal);
-                break;
-            }
-            case 'm':
-            {
-                /* slow motion m<N>: 1/N of the speed */
-                int ratio = 0;
-                sscanf(argvBuff+1, "%d", &ratio);
-                commandRetVal = (ratio > 1) ? backend_set_speed(1.0f / (float)ratio) : backend_set_speed(1.0f);
-                fprintf(stderr, "{\"PLAYBACK_SLOWMOTION\":{\"speed\":%d, \"sts\":%d}}\n", ratio, commandRetVal);
-                break;
-            }
-            case 'f':
-            {
-                int speed = 0;
-                sscanf(argvBuff+1, "%d", &speed);
-
-                commandRetVal = backend_set_speed(speed);
-                fprintf(stderr, "{\"PLAYBACK_FASTFORWARD\":{\"speed\":%d, \"sts\":%d}}\n", speed, commandRetVal);
-                break;
-            }
-            case 'b':
-            {
-                /* rewind b<N>: N times backwards (it fell through to "g") */
-                int speed = 0;
-                sscanf(argvBuff+1, "%d", &speed);
-                if (speed < 0)
-                {
-                    speed = -speed;
-                }
-                commandRetVal = (speed > 0) ? backend_set_speed(-(float)speed) : -1;
-                fprintf(stderr, "{\"PLAYBACK_FASTBACKWARD\":{\"speed\":%d, \"sts\":%d}}\n", speed, commandRetVal);
-                break;
-            }
-            case 'g':
-            {
-                double gotoPos = 0.0;
-                double length  = 0.0;
-                int lengthInt  = 0;
-                double seconds = 0.0;
-                unsigned char force = ('f' == argvBuff[1]) ? 1 : 0; // f - force, c - check
-                /* a - like c, the keyframe at or after the position ("seekms") */
-                unsigned char after = ('a' == argvBuff[1]) ? 1 : 0;
-
-                /* seconds with a fraction (gf123.456), "seekms" */
-                sscanf(argvBuff+2, "%lf", &gotoPos);
-                if(0 <= gotoPos || force)
-                {
-                    commandRetVal = backend_query_duration(&length);
-                    fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":%d}}\n", length, commandRetVal);
-
-                    lengthInt = (int)length;
-                    if(10 <= lengthInt || force)
-                    {
-                        seconds = gotoPos;
-                        if(!force && gotoPos >= lengthInt)
-                        {
-                            seconds = lengthInt - 10;
-                        }
-
-                        commandRetVal = backend_seek_absolute_snap(seconds, after);
-                        fprintf(stderr, "{\"PLAYBACK_SEEK_ABS\":{\"sec\":%f, \"sts\":%d}}\n", seconds, commandRetVal);
-                    }
-                }
-                break;
-            }
-            case 'k':
-            {
-                int seek = 0;
-                double length = 0;
-                int lengthInt = 0;
-                double seconds = 0;
-                int64_t currentMSec = 0;
-                unsigned char force = ('f' == argvBuff[1]) ? 1 : 0; // f - force, c - check
-
-                sscanf(argvBuff+2, "%d", &seek);
-
-                commandRetVal = backend_query_position(&currentMSec);
-                if(0 == commandRetVal)
-                {
-                    fprintf(stderr, "{\"J\":{\"ms\":%lld}}\n", (long long)currentMSec);
-                }
-                if(0 == commandRetVal || force)
-                {
-                    int CurrentSec = (int) (currentMSec/1000);
-
-                    commandRetVal = backend_query_duration(&length);
-                    fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":%d}}\n", length, commandRetVal);
-
-                    lengthInt = (int)length;
-                    if(10 <= lengthInt || force )
-                    {
-                        int ergSec = CurrentSec + seek;
-                        if(!force && 0 > ergSec)
-                        {
-                            seconds = 0; //CurrentSec * -1; // jump to start position
-                        }
-                        else if(!force && ergSec >= lengthInt)
-                        {
-                            /* 5 s before the end, but never backwards: already
-                             * there, it stays where it is */
-                            seconds = lengthInt - 5;
-                            if(seconds < CurrentSec)
-                            {
-                                seconds = CurrentSec;
-                            }
-                        }
-                        else
-                        {
-                            seconds = ergSec; //seek;
-                        }
-                        commandRetVal = backend_seek_absolute(seconds); //backend_seek(seconds);
-                        fprintf(stderr, "{\"PLAYBACK_SEEK\":{\"sec\":%lf, \"sts\":%d}}\n", seconds, commandRetVal);
-                    }
-                }
-                break;
-            }
-            case 'l':
-            {
-                /* the length on request, as exteplayer3 (E2iPlayer asks every
-                 * second: a growing ifd:// file, a live window); only a known
-                 * one - an unknown length in the preroll is no 0 */
-                double length = 0;
-                commandRetVal = backend_query_duration(&length);
-                if (0 == commandRetVal && length > 0)
-                {
-                    fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":%d}}\n", length, commandRetVal);
-                }
-                break;
-            }
-            case 'j':
-            {
-                int64_t currentMSec = 0;
-                commandRetVal = backend_query_position(&currentMSec);
-                if (0 == commandRetVal)
-                {
-                    fprintf(stderr, "{\"J\":{\"ms\":%lld}}\n", (long long)currentMSec);
-                }
-                break;
-            }
-
-            case 'i':
-            {
-                break;
-            }
-            case 't':
-            {
-                unsigned long long timeout = 0;
-                if( 1 == sscanf(argvBuff+1, "%llu", &timeout))
-                {
-                    backend_set_download_timeout(timeout);
-                }
-                break;
-            }
-            default:
-            {
-                break;
-            }
-            }
-        }
-        if (!quit && !backend_is_opened())
-        {
-            /* an error (HTTP 404, a missing file, no demuxer) or the end
-             * before the first preroll: the open failed, exteplayer3 sends
-             * PLAYBACK_OPEN with sts < 0 and exits with 10 */
-            g_autofree gchar *escapedFile = json_escape(argv[1]);
-            fprintf(stderr, "{\"PLAYBACK_OPEN\":{\"OutputName\":\"gstreamer\", \"file\":\"%s\", \"sts\":-1}}\n", escapedFile);
-            retCode = 10;
-        }
+        retCode = RunCommandLoop(argv[1]);
     }
     else
     {
@@ -673,7 +674,7 @@ int main(int argc,char* argv[])
          * reports as missing GStreamer plugins */
         g_autofree gchar *escapedFile = json_escape(argv[1]);
         fprintf(stderr, "{\"PLAYBACK_OPEN\":{\"OutputName\":\"gstreamer\", \"file\":\"%s\", \"sts\":%d}}\n", escapedFile, commandRetVal);
-        retCode = -10;
+        retCode = GP2_EXIT_NO_PIPELINE;
     }
 
     backend_deinit();
@@ -687,19 +688,7 @@ int main(int argc,char* argv[])
         close(g_pfd[1]);
     }
 
-    if(pHeaderFields)
-    {
-        g_free(filename);
-        if(downloadBufferPath)
-        {
-            g_free(downloadBufferPath);
-        }
-        if(pHeaderFields)
-        {
-            /* free pHeaderFields */
-            /* this is not need, memory will be free by the system, after process exit */
-        }
-    }
-
+    /* the strings and headers of the options stay: the backend still points
+     * to them, the process ends here */
     exit(retCode);
 }

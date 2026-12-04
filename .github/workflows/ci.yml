@@ -38,6 +38,12 @@ jobs:
           make PROG=gstplayer2-c23 CSTD=-std=gnu2x WARNFLAGS="$W" 2>&1 | tee build-c23.log
           ! grep -q "warning:" build-c23.log
           rm -f gstplayer2-c23
+          # optimized as the images build it (-O2 enables maybe-uninitialized,
+          # warn_unused_result, _FORTIFY_SOURCE) with stricter warnings
+          W2="$W -Wshadow -Wformat=2 -Wwrite-strings -Wundef -Wvla"
+          make PROG=gstplayer2-o2 CFLAGS="-O2 -g" WARNFLAGS="$W2" 2>&1 | tee build-o2.log
+          ! grep -q "warning:" build-o2.log
+          rm -f gstplayer2-o2
           ./gstplayer2 2>&1 | head -3 || true
           make install DESTDIR="$RUNNER_TEMP/inst"
           test -x "$RUNNER_TEMP/inst/usr/bin/gstplayer2"
@@ -49,6 +55,13 @@ jobs:
             LDFLAGS="-fsanitize=address,undefined" 2>&1 | tee build-asan.log
           # -O1 enables the warn_unused_result checks the plain build does not do
           ! grep -q "warning:" build-asan.log
+
+      - name: unit test of the position rules (no GStreamer)
+        run: |
+          gcc -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -I gstplayer2 \
+            gstplayer2/position.c .github/ci/test_position.c \
+            $(pkg-config --cflags --libs glib-2.0) -o "$RUNNER_TEMP/test_position"
+          "$RUNNER_TEMP/test_position"
 
       - name: build gst-ifdsrc (autotools, like the gst-ifdsrc recipe)
         working-directory: gst-ifdsrc
