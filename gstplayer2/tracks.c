@@ -135,8 +135,12 @@ void UpdateVideoTrackInf_1(G_GNUC_UNUSED const int aspect, const int width, cons
 void UpdateVideoTrackInf_2(const unsigned int framerate)
 {
     TrackDescription_t *pVidTrack = GetVideoTrackForUpdate();
+    const unsigned int prev = g_video_sink_inf.frame_rate;
     g_video_sink_inf.frame_rate = framerate;
-    if(pVidTrack)
+    /* only where the caps gave none (or it came from the sink before): the
+     * decoder's guess for MPEG-4 ASP in AVI is 24 / 50 fps for a 25 fps
+     * file - exteplayer3 gives the container's rate */
+    if(pVidTrack && (0 == pVidTrack->frame_rate || prev == pVidTrack->frame_rate))
     {
         pVidTrack->frame_rate = framerate;
         ReportCurrentTrack('v', FALSE);
@@ -1993,7 +1997,8 @@ static void FillVideoTracks(void)
         g_video_num = j;
     }
 
-    /* what the sink reported wins: it shows what is really decoded */
+    /* what the sink reported wins: it shows what is really decoded - the
+     * frame rate only where the caps have none (UpdateVideoTrackInf_2) */
     if (g_video_num > 0)
     {
         TrackDescription_t *track = NULL;
@@ -2006,7 +2011,7 @@ static void FillVideoTracks(void)
                 track->width = g_video_sink_inf.width;
                 track->height = g_video_sink_inf.height;
             }
-            if (g_video_sink_inf.frame_rate > 0)
+            if (g_video_sink_inf.frame_rate > 0 && 0 == track->frame_rate)
             {
                 track->frame_rate = g_video_sink_inf.frame_rate;
             }
