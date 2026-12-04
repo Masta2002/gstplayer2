@@ -885,6 +885,172 @@ static void ChaptersFromToc(GstToc *toc)
     }
 }
 
+/* the payload of the first box "type" in buf[0..size) (no search inside) */
+static const guint8 *Mp4Box(const guint8 *buf, gsize size, const char *type, gsize *len)
+{
+    gsize pos = 0;
+    while (pos + 8 <= size)
+    {
+        guint64 bsz = GST_READ_UINT32_BE(buf + pos);
+        gsize hdr = 8;
+        if (1 == bsz && pos + 16 <= size)
+        {
+            bsz = GST_READ_UINT64_BE(buf + pos + 8);
+            hdr = 16;
+        }
+        else if (0 == bsz)
+        {
+            bsz = size - pos;
+        }
+        if (bsz < hdr || bsz > size - pos)
+        {
+            return NULL;
+        }
+        if (!memcmp(buf + pos + 4, type, 4))
+        {
+            *len = (gsize)bsz - hdr;
+            return buf + pos + hdr;
+        }
+        pos += (gsize)bsz;
+    }
+    return NULL;
+}
+
+/*
+ * MP4 / MOV chapters in a Nero "chpl" box (moov/udta, as FFmpeg writes them):
+ * qtdemux gives no TOC for them. Only a local file, only when no TOC came;
+ * the moov is read (at most 32 MB) wherever it is in the file.
+ */
+static void ChaptersFromMp4File(void)
+{
+    g_autofree gchar *path = NULL;
+    g_autofree guint8 *moov = NULL;
+    const guint8 *udta, *chpl;
+    gsize moovLen = 0, udtaLen = 0, chplLen = 0, pos;
+    GString *out;
+    FILE *f;
+    int n, i, version;
+    guint64 off = 0;
+    gint64 starts[256];
+    gchar *titles[256];
+
+    if (g_chapters_line || !g_is_local_file || !g_filename)
+    {
+        return;
+    }
+    path = g_str_has_prefix(g_filename, "file://") ? g_filename_from_uri(g_filename, NULL, NULL) : g_strdup(g_filename);
+    if (!path || !(g_str_has_suffix(path, ".mp4") || g_str_has_suffix(path, ".m4v") || g_str_has_suffix(path, ".m4a") ||
+                   g_str_has_suffix(path, ".mov") || g_str_has_suffix(path, ".MP4") || g_str_has_suffix(path, ".MOV")))
+    {
+        return;
+    }
+    f = fopen(path, "rb");
+    if (!f)
+    {
+        return;
+    }
+    for (;;)
+    {
+        guint8 h[16];
+        guint64 bsz;
+        gsize hdr = 8;
+        if (fseeko(f, (off_t)off, SEEK_SET) || 8 != fread(h, 1, 8, f))
+        {
+            break;
+        }
+        bsz = GST_READ_UINT32_BE(h);
+        if (1 == bsz)
+        {
+            if (8 != fread(h + 8, 1, 8, f))
+            {
+                break;
+            }
+            bsz = GST_READ_UINT64_BE(h + 8);
+            hdr = 16;
+        }
+        if (bsz < hdr)
+        {
+            break;
+        }
+        if (!memcmp(h + 4, "moov", 4))
+        {
+            if (bsz - hdr > 32 * 1024 * 1024)
+            {
+                break;
+            }
+            moovLen = (gsize)(bsz - hdr);
+            moov = g_malloc(moovLen);
+            if (moovLen != fread(moov, 1, moovLen, f))
+            {
+                moovLen = 0;
+            }
+            break;
+        }
+        off += bsz;
+    }
+    fclose(f);
+    udta = moovLen ? Mp4Box(moov, moovLen, "udta", &udtaLen) : NULL;
+    chpl = udta ? Mp4Box(udta, udtaLen, "chpl", &chplLen) : NULL;
+    if (!chpl || chplLen < 5)
+    {
+        return;
+    }
+    /* version, flags (3), with version 1 four more bytes, the count (1),
+     * then per chapter: start (u64, 100 ns), title length (1), title */
+    version = chpl[0];
+    pos = version ? 8 : 4;
+    if (pos >= chplLen)
+    {
+        return;
+    }
+    n = chpl[pos++];
+    for (i = 0; i < n && i < 256; ++i)
+    {
+        guint len;
+        if (pos + 9 > chplLen)
+        {
+            break;
+        }
+        starts[i] = (gint64)(GST_READ_UINT64_BE(chpl + pos) / 10000);
+        len = chpl[pos + 8];
+        pos += 9;
+        if (pos + len > chplLen)
+        {
+            break;
+        }
+        titles[i] = g_strndup((const gchar *)chpl + pos, len);
+        pos += len;
+    }
+    n = i;
+    if (n <= 0)
+    {
+        return;
+    }
+    if (g_duration <= 0 && g_gst_playbin)
+    {
+        gint64 d = 0;
+        if (gst_element_query_duration(g_gst_playbin, GST_FORMAT_TIME, &d) && d > 0)
+        {
+            g_duration = d;
+        }
+    }
+    out = g_string_new("{\"c_l\":[");
+    for (i = 0; i < n; ++i)
+    {
+        gint64 end = (i + 1 < n) ? starts[i + 1] : (g_duration > 0 ? (gint64)(g_duration / GST_MSECOND) : -1);
+        /* UTF-8 as FFmpeg writes it, else taken as Latin-1 */
+        g_autofree gchar *conv = g_utf8_validate(titles[i], -1, NULL) ? NULL :
+                                 g_convert(titles[i], -1, "UTF-8", "ISO-8859-1", NULL, NULL, NULL);
+        g_autofree gchar *escaped = json_escape(conv ? conv : (g_utf8_validate(titles[i], -1, NULL) ? titles[i] : ""));
+        g_string_append_printf(out, "%s{\"id\":%d,\"s\":%lld,\"e\":%lld,\"t\":\"%s\"}", i ? "," : "", i,
+                               (long long)starts[i], (long long)end, escaped);
+        g_free(titles[i]);
+    }
+    g_string_append(out, "]}");
+    g_chapters_line = g_string_free(out, FALSE);
+    fprintf(stderr, "%s\n", g_chapters_line);
+}
+
 void backend_send_chapters(void)
 {
     fprintf(stderr, "%s\n", g_chapters_line ? g_chapters_line : "{\"c_l\":[]}");
@@ -1180,6 +1346,7 @@ static void busOnAsyncDone(GstMessage *msg)
         g_autofree gchar *escapedFile = json_escape(g_filename ? g_filename : "");
         g_open_sent = TRUE;
         fprintf(stderr, "{\"PLAYBACK_OPEN\":{\"OutputName\":\"gstreamer\", \"file\":\"%s\", \"sts\":0}}\n", escapedFile);
+        ChaptersFromMp4File();
     }
     if (g_ps.seek_busy)
     {
@@ -3291,7 +3458,10 @@ int backend_query_duration(double *length)
         return -1;
     }
     g_duration = duration;
-    tmpLength = duration / ((double) GST_SECOND);
+    /* a live stream answers -1 (GST_CLOCK_TIME_NONE): length 0, not -0.0
+     * (that stayed below length_sent's "nothing sent" and went out with
+     * every DURATION message of a live DASH) */
+    tmpLength = duration > 0 ? duration / ((double) GST_SECOND) : 0.0;
     if(!length)
     {
         /* unasked only when it changed: a live HLS posts a DURATION message

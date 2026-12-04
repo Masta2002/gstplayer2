@@ -366,7 +366,17 @@ static int RunCommandLoop(const char *fileArg)
                     }
 
                     commandRetVal = backend_seek_absolute_snap(seconds, after);
-                    fprintf(stderr, "{\"PLAYBACK_SEEK_ABS\":{\"sec\":%f, \"sts\":%d}}\n", seconds, commandRetVal);
+                    if (after || seconds != (double)(long long)seconds)
+                    {
+                        /* "seekms" as exteplayer3: the target in ms and the
+                         * keyframe direction for a fraction or "ga" */
+                        fprintf(stderr, "{\"PLAYBACK_SEEK_ABS\":{\"sec\":%f, \"ms\":%lld, \"after\":%d, \"sts\":%d}}\n",
+                                seconds, (long long)(seconds * 1000.0 + 0.5), after, commandRetVal);
+                    }
+                    else
+                    {
+                        fprintf(stderr, "{\"PLAYBACK_SEEK_ABS\":{\"sec\":%f, \"sts\":%d}}\n", seconds, commandRetVal);
+                    }
                 }
             }
             break;
