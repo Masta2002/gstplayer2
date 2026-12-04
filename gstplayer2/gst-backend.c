@@ -885,17 +885,28 @@ static void ChaptersFromToc(GstToc *toc)
     }
 }
 
+/* big endian, byte by byte (box fields are not aligned) */
+static guint64 Be32(const guint8 *p)
+{
+    return ((guint64)p[0] << 24) | ((guint64)p[1] << 16) | ((guint64)p[2] << 8) | p[3];
+}
+
+static guint64 Be64(const guint8 *p)
+{
+    return (Be32(p) << 32) | Be32(p + 4);
+}
+
 /* the payload of the first box "type" in buf[0..size) (no search inside) */
 static const guint8 *Mp4Box(const guint8 *buf, gsize size, const char *type, gsize *len)
 {
     gsize pos = 0;
     while (pos + 8 <= size)
     {
-        guint64 bsz = GST_READ_UINT32_BE(buf + pos);
+        guint64 bsz = Be32(buf + pos);
         gsize hdr = 8;
         if (1 == bsz && pos + 16 <= size)
         {
-            bsz = GST_READ_UINT64_BE(buf + pos + 8);
+            bsz = Be64(buf + pos + 8);
             hdr = 16;
         }
         else if (0 == bsz)
@@ -958,14 +969,14 @@ static void ChaptersFromMp4File(void)
         {
             break;
         }
-        bsz = GST_READ_UINT32_BE(h);
+        bsz = Be32(h);
         if (1 == bsz)
         {
             if (8 != fread(h + 8, 1, 8, f))
             {
                 break;
             }
-            bsz = GST_READ_UINT64_BE(h + 8);
+            bsz = Be64(h + 8);
             hdr = 16;
         }
         if (bsz < hdr)
@@ -1011,7 +1022,7 @@ static void ChaptersFromMp4File(void)
         {
             break;
         }
-        starts[i] = (gint64)(GST_READ_UINT64_BE(chpl + pos) / 10000);
+        starts[i] = (gint64)(Be64(chpl + pos) / 10000);
         len = chpl[pos + 8];
         pos += 9;
         if (pos + len > chplLen)
