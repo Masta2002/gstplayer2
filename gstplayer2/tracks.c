@@ -2063,6 +2063,9 @@ static void FillSubtitlesTracks(void)
     g_subtitle_tracks = g_new0(TrackDescription_t, n_subtitles + 1);
 
     int j = 0;
+    /* tracks with caps but no tags yet: the demuxer's language and title
+     * come a moment later (Matroska: 70 ms), the list waits for them */
+    int untagged = 0;
     for (i = 0; i < n_subtitles; i++)
     {
         gchar *g_codec   = NULL;
@@ -2089,6 +2092,10 @@ static void FillSubtitlesTracks(void)
         }
 
         g_signal_emit_by_name (g_gst_playbin, "get-text-tags", i, &tags);
+        if (!tags || !GST_IS_TAG_LIST(tags) || gst_tag_list_is_empty(tags))
+        {
+            ++untagged;
+        }
         track->Extra = SubtitleExtra((tags && GST_IS_TAG_LIST(tags)) ? tags : NULL);
         if (tags && GST_IS_TAG_LIST(tags))
         {
@@ -2148,7 +2155,7 @@ static void FillSubtitlesTracks(void)
         ++n_subtitles;
     }
     g_subtitle_num = j;
-    g_subtitle_total = n_subtitles;
+    g_subtitle_total = n_subtitles + untagged;
 }
 
 /* the language as exteplayer3 gives it: ISO 639-2/B ("ger", "fre"); the
