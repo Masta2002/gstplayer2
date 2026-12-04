@@ -3367,6 +3367,32 @@ static void dashSinksPlaying(void)
     }
 }
 
+/* playbin3: the decoder time of a dvb sink is the buffer time it got; the
+ * adaptive demuxers (hlsdemux2 / dashdemux2) put their segments 60 s further
+ * (segment start 62 s for the first fragment of a VOD) - the stream time of
+ * the sink's segment is the position. GST_CLOCK_TIME_NONE when it has none */
+static gint64 SinkStreamTime(GstElement *sink, gint64 decoder_time)
+{
+    gint64 out = GST_CLOCK_TIME_NONE;
+    g_autoptr(GstPad) pad = gst_element_get_static_pad(sink, "sink");
+    GstEvent *event = pad ? gst_pad_get_sticky_event(pad, GST_EVENT_SEGMENT, 0) : NULL;
+    if (event)
+    {
+        const GstSegment *segment = NULL;
+        gst_event_parse_segment(event, &segment);
+        if (segment && GST_FORMAT_TIME == segment->format && decoder_time >= (gint64)segment->start)
+        {
+            guint64 t = gst_segment_to_stream_time(segment, GST_FORMAT_TIME, (guint64)decoder_time);
+            if (GST_CLOCK_TIME_IS_VALID(t))
+            {
+                out = (gint64)t;
+            }
+        }
+        gst_event_unref(event);
+    }
+    return out;
+}
+
 int backend_query_position(int64_t *mseconds)
 {
     gint64 pos_ms = -1;
@@ -3432,6 +3458,14 @@ int backend_query_position(int64_t *mseconds)
         {
             from_sink = TRUE;
             g_signal_emit_by_name(timeSink, "get-decoder-time", &decoder_time);
+            if (isPlaybin3() && GST_CLOCK_TIME_IS_VALID(decoder_time))
+            {
+                gint64 streamTime = SinkStreamTime(timeSink, decoder_time);
+                if (GST_CLOCK_TIME_IS_VALID(streamTime))
+                {
+                    decoder_time = streamTime;
+                }
+            }
             gst_object_unref(timeSink);
             /* EOS fix start */
             gint64 timestamp = getTimestamp();
