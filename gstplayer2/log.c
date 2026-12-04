@@ -138,6 +138,9 @@ void LogRingWrite(const char *head)
 
 static void LogRingAtExit(void)
 {
+    /* exit() flushes stdio only after the atexit functions: the last
+     * message (PLAYBACK_STOP) may still be in the buffer of stderr */
+    fflush(stderr);
     g_mutex_lock(&g_ring_lock);
     LogRingWrite("gstplayer2: the last lines, end of the process\n");
     g_mutex_unlock(&g_ring_lock);
