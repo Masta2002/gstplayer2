@@ -2163,14 +2163,23 @@ static const char *LanguageCode(const char *code)
 static gchar* TracksListLine(const char type, const TrackDescription_t *pTracks, const int num)
 {
     GString *out = g_string_new(NULL);
-    int i = 0;
+    int i = 0, listed = 0;
     g_string_append_printf(out, "{\"%c_l\": [", type);
     for (i = 0; i < num; ++i)
     {
+        if ('s' == type && pTracks[i].Encoding && (g_str_has_prefix(pTracks[i].Encoding, "S_GRAPHIC/") ||
+                                                   g_str_has_prefix(pTracks[i].Encoding, "subpicture/") ||
+                                                   !strcmp(pTracks[i].Encoding, "video/x-dvd-subpicture")))
+        {
+            /* picture subtitles (PGS, DVB, VobSub) are taken and dropped:
+             * not offered, as exteplayer3 without -G */
+            continue;
+        }
         g_autofree gchar *e = json_escape(pTracks[i].Encoding);
         g_autofree gchar *n = json_escape(LanguageCode(pTracks[i].Name));
-        g_string_append_printf(out, "%s{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"%s}", (0 < i) ? ", " : "", pTracks[i].Id, e, n,
+        g_string_append_printf(out, "%s{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"%s}", (0 < listed) ? ", " : "", pTracks[i].Id, e, n,
                                pTracks[i].Extra ? pTracks[i].Extra : "");
+        ++listed;
     }
     g_string_append(out, "]}");
     return g_string_free(out, FALSE);
