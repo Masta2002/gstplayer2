@@ -3193,6 +3193,40 @@ static void windTick(void)
     doSeek(target * GST_MSECOND, 0, TRUE);
 }
 
+/* the status line of the log: the position last reported, the decoder time
+ * of the dvb sink, the pipeline position, the state; reads only, the
+ * position rules keep their state */
+void backend_log_status(char *buf, size_t size)
+{
+    gint64 pipeline = GST_CLOCK_TIME_NONE;
+    gint64 decoder = GST_CLOCK_TIME_NONE;
+    GstElement *sink = NULL;
+
+    if (g_gst_playbin && !gst_element_query_position(g_gst_playbin, GST_FORMAT_TIME, &pipeline))
+    {
+        pipeline = GST_CLOCK_TIME_NONE;
+    }
+    if (g_dvbVideoSink || g_dvbAudioSink)
+    {
+        sink = GST_ELEMENT(gst_object_ref(g_dvbVideoSink ? g_dvbVideoSink : g_dvbAudioSink));
+    }
+    if (sink)
+    {
+        if (g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(sink)))
+        {
+            g_signal_emit_by_name(sink, "get-decoder-time", &decoder);
+        }
+        gst_object_unref(sink);
+    }
+    snprintf(buf, size, "position %lld ms, decoder %lld ms, pipeline %lld ms, %s%s%s%s%s",
+             (long long)g_last_pos_ms,
+             (long long)(GST_CLOCK_TIME_IS_VALID(decoder) ? GST_TIME_AS_MSECONDS(decoder) : -1),
+             (long long)(GST_CLOCK_TIME_IS_VALID(pipeline) ? GST_TIME_AS_MSECONDS(pipeline) : -1),
+             isDashPipeline() ? "dash" : (isPlaybin3() ? "playbin3" : "playbin"),
+             g_playback_info.isPaused ? ", paused" : "", g_ps.seek_busy ? ", seeking" : "",
+             g_ps.buffering ? ", buffering" : "", g_ps.wind_speed ? ", winding" : "");
+}
+
 /* how long the main loop may wait for a command: shorter while winding */
 int backend_poll_interval_ms(void)
 {

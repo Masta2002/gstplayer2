@@ -41,6 +41,7 @@ static void SigHandler (int signum)
     * inside a GStreamer call that holds a lock a stop would wait for */
    static const char msg[] = "{\"PLAYBACK_STOP\":{\"sts\":0, \"ctrl-c\":1}}\n";
    ssize_t ret = write(g_log_err_fd, msg, sizeof(msg) - 1);
+   LogRingWrite("gstplayer2: the last lines, ended by SIGINT\n");
    (void)signum;
    (void)ret;
    _exit(GP2_EXIT_CTRL_C);
@@ -55,9 +56,130 @@ static void AbortHandler(int signum)
                              "\"domain\":\"core\",\"src\":\"\",\"http\":0,\"fatal\":1}}\n"
                              "{\"PLAYBACK_STOP\":{\"sts\":-1, \"abort\":1}}\n";
    ssize_t ret = write(g_log_err_fd, msg, sizeof(msg) - 1);
+   LogRingWrite("gstplayer2: the last lines, ended by an assertion in GStreamer (SIGABRT)\n");
    (void)signum;
    (void)ret;
    _exit(backend_is_opened() ? GP2_EXIT_ERROR : GP2_EXIT_OPEN_FAILED);
+}
+
+/* ---- log aids: the start summary, the status line (log.c) ---- */
+
+static void LogReadFirstLine(const char *path, char *buf, size_t size)
+{
+    FILE *f = fopen(path, "r");
+    buf[0] = '\0';
+    if (!f)
+    {
+        return;
+    }
+    if (!fgets(buf, (int)size, f))
+    {
+        buf[0] = '\0';
+    }
+    fclose(f);
+    buf[strcspn(buf, "\r\n")] = '\0';
+}
+
+/* the name and version of the plugin of an element, "-" when it is missing */
+static void LogFactory(GString *out, const char *name)
+{
+    GstElementFactory *f = gst_element_factory_find(name);
+    if (!f)
+    {
+        g_string_append_printf(out, " %s -", name);
+        return;
+    }
+    {
+        GstPlugin *p = gst_plugin_feature_get_plugin(GST_PLUGIN_FEATURE(f));
+        g_string_append_printf(out, " %s %s", name, p ? gst_plugin_get_version(p) : "?");
+        if (p)
+        {
+            gst_object_unref(p);
+        }
+    }
+    gst_object_unref(f);
+}
+
+/* One line at the start: player and GStreamer version, box, audio output
+ * mode, the elements that decide how a stream plays, the GSTPLAYER2_* /
+ * GST_* environment and the arguments (options as they are, URLs without
+ * their query, other values as "..." - headers, cookies and keys stay
+ * out). In the last lines always, printed with -L LOG_TIME. */
+static void LogStartSummary(int argc, char *argv[], int ver, int pb3)
+{
+    extern char **environ;
+    char model[64], ac3[32];
+    GString *line = g_string_new(NULL);
+    int i;
+
+    LogReadFirstLine("/proc/stb/info/vumodel", model, sizeof(model));
+    if (!model[0])
+    {
+        LogReadFirstLine("/proc/stb/info/model", model, sizeof(model));
+    }
+    if (!model[0])
+    {
+        LogReadFirstLine("/proc/stb/info/boxtype", model, sizeof(model));
+    }
+    LogReadFirstLine("/proc/stb/audio/ac3", ac3, sizeof(ac3));
+    {
+        g_autofree gchar *gst = gst_version_string();
+        g_string_append_printf(line, "start: gstplayer2 %d, %s, box %s, ac3 %s, %s, elements", ver, gst,
+                               model[0] ? model : "-", ac3[0] ? ac3 : "-", pb3 ? "playbin3" : "playbin");
+    }
+    LogFactory(line, "dvbvideosink");
+    LogFactory(line, "dvbaudiosink");
+    LogFactory(line, "hlsdemux");
+    LogFactory(line, "hlsdemux2");
+    LogFactory(line, "dashdemux");
+    LogFactory(line, "souphttpsrc");
+    g_string_append(line, ", env");
+    for (i = 0; environ && environ[i]; ++i)
+    {
+        if (0 == strncmp(environ[i], "GSTPLAYER2_", 11) || 0 == strncmp(environ[i], "GST_DEBUG", 9))
+        {
+            g_string_append_printf(line, " %s", environ[i]);
+        }
+    }
+    g_string_append(line, ", args");
+    for (i = 1; i < argc; ++i)
+    {
+        const char *arg = argv[i];
+        if ('-' == arg[0])
+        {
+            g_string_append_printf(line, " %.*s", (int)strcspn(arg, "="), arg);
+        }
+        else if (strstr(arg, "://"))
+        {
+            g_string_append_printf(line, " %.*s", (int)strcspn(arg, "?#"), arg);
+        }
+        else if ('/' == arg[0])
+        {
+            /* a local file: the path */
+            g_string_append_printf(line, " %s", arg);
+        }
+        else
+        {
+            g_string_append(line, " ...");
+        }
+    }
+    LogDiag("%s", line->str);
+    g_string_free(line, TRUE);
+}
+
+/* every 5 s while playing: in the last lines, printed with -L LOG_TIME */
+static void LogStatusTick(void)
+{
+    static gint64 next_ms = 0;
+    gint64 now_ms = g_get_monotonic_time() / 1000;
+    char status[256];
+    if (now_ms < next_ms || !backend_get_playback_info()->isPlaying)
+    {
+        return;
+    }
+    next_ms = now_ms + 5000;
+    backend_log_status(status, sizeof(status));
+    LogDiag("status: %s", status);
 }
 
 /* wait for a command on stdin or a message on the bus (the bus sync handler
@@ -240,6 +362,7 @@ static int RunCommandLoop(const char *fileArg)
     while(backend_get_playback_info()->isPlaying)
     {
         backend_gst_poll();
+        LogStatusTick();
 
         /* We made fgets non blocking, so it will return immediately when there is nothing to read */
         if( NULL == fgets(argvBuff, sizeof(argvBuff)-1 , stdin) )
@@ -509,13 +632,15 @@ int main(int argc,char* argv[])
 
     StrPair_t **pHeaderFields = NULL;
 
+    /* the last lines of the process (log.c), before the first message */
+    LogInit();
     printf("%s >\n", __FILE__);
     /* GSTPLAYER2_LOG=<file>: from the very first line (--log / -L below) */
     LogStart(getenv("GSTPLAYER2_LOG"), -1);
     signal(SIGINT, SigHandler);
     signal(SIGABRT, AbortHandler);
     /* inform client that we can handle additional commands */
-    int ver = 10031;
+    int ver = 10032;
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
      * ga<seconds> (keyframe at or after); playbin3 = --playbin3; drmkey =
@@ -575,8 +700,13 @@ int main(int argc,char* argv[])
             break;
         case 'L':
         {
-            /* -L <level> as exteplayer3: GStreamer's debug level 0..9 */
+            /* -L <level> as exteplayer3: GStreamer's debug level 0..9;
+             * -L KEY:VALUE as exteplayer3 (LOG_TIME:1|2) */
             int level = 0;
+            if (LogOption(optarg))
+            {
+                break;
+            }
             if (ParseInt(optarg, &level) && level >= 0)
             {
                 LogStart(NULL, level);
@@ -650,6 +780,7 @@ int main(int argc,char* argv[])
     InitInOut();
     backend_init(&argc, &argv, g_pfd[1]);
     LogGst();
+    LogStartSummary(argc, argv, ver, usePlaybin3);
     if (isLive != -1)
         backend_set_is_live(isLive);
     if (downloadTimeout != -1)
