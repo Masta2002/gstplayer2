@@ -467,16 +467,8 @@ void CcDetach(void)
         gst_pad_remove_probe(g_cc_pad, g_cc_probe);
     }
     g_cc_probe = 0;
-    if (g_cc_pad)
-    {
-        gst_object_unref(g_cc_pad);
-        g_cc_pad = NULL;
-    }
-    if (g_cc_sink)
-    {
-        gst_object_unref(g_cc_sink);
-        g_cc_sink = NULL;
-    }
+    gst_clear_object(&g_cc_pad);
+    gst_clear_object(&g_cc_sink);
 }
 
 /* the dvb video sink is known: the probe on its sink pad */

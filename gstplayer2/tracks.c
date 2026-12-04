@@ -304,14 +304,13 @@ static gchar *AudioExtra(const GstStructure *s, GstTagList *tags, int idx, const
     gint rate = 0;
     gint bps = 0;
     const gchar *format = s ? gst_structure_get_string(s, "format") : NULL;
-    gchar *title = (hlsTitle && *hlsTitle) ? g_strdup(hlsTitle) : TagString(tags, GST_TAG_TITLE);
-    gchar *codec = TagString(tags, GST_TAG_AUDIO_CODEC);
+    g_autofree gchar *title = (hlsTitle && *hlsTitle) ? g_strdup(hlsTitle) : TagString(tags, GST_TAG_TITLE);
+    g_autofree gchar *codec = TagString(tags, GST_TAG_AUDIO_CODEC);
     const gchar *desc = AudioDescription(s);
     const gchar *tagDesc = NULL;
     gboolean decoded = FALSE;
     g_autofree gchar *et = json_escape(title ? title : "");
-    gchar *ed = NULL;
-    gchar *out = NULL;
+    g_autofree gchar *ed = NULL;
     if (s && !strcmp(gst_structure_get_name(s), "audio/x-raw") && NULL != (tagDesc = AudioDescriptionFromTag(codec)))
     {
         /* decoded by playbin: the codec from the tag, the sample format
@@ -371,12 +370,8 @@ static gchar *AudioExtra(const GstStructure *s, GstTagList *tags, int idx, const
             bps = (gint)aiBits;
         }
     }
-    out = g_strdup_printf(",\"c\":%d,\"d\":\"%s\",\"t\":\"%s\",\"sr\":%d,\"br\":%u,\"cl\":\"%s\",\"bps\":%d",
-                          channels, ed, et, rate, TagBitrate(tags), ChannelLayout(channels), bps);
-    g_free(title);
-    g_free(codec);
-    g_free(ed);
-    return out;
+    return g_strdup_printf(",\"c\":%d,\"d\":\"%s\",\"t\":\"%s\",\"sr\":%d,\"br\":%u,\"cl\":\"%s\",\"bps\":%d",
+                           channels, ed, et, rate, TagBitrate(tags), ChannelLayout(channels), bps);
 }
 
 /* colorimetry "range:matrix:transfer:primaries" (numbers) or a name:
@@ -417,9 +412,8 @@ static gchar *VideoExtra(const GstStructure *s, GstTagList *tags)
     const gchar *transfer = "";
     const gchar *profile = s ? gst_structure_get_string(s, "profile") : NULL;
     const gchar *level = s ? gst_structure_get_string(s, "level") : NULL;
-    gchar *pr = NULL;
-    gchar *epr = NULL;
-    gchar *out = NULL;
+    g_autofree gchar *pr = NULL;
+    g_autofree gchar *epr = NULL;
     if (s)
     {
         gst_structure_get_fraction(s, "pixel-aspect-ratio", &parN, &parD);
@@ -459,21 +453,16 @@ static gchar *VideoExtra(const GstStructure *s, GstTagList *tags)
     }
     pr = (profile && level) ? g_strdup_printf("%s@%s", profile, level) : g_strdup(profile ? profile : "");
     epr = json_escape(pr);
-    out = g_strdup_printf(",\"an\":%d,\"ad\":%d,\"hdr\":%d,\"pr\":\"%s\",\"bd\":%d,\"br\":%u,\"dv\":0,\"cr\":\"%s\",\"tc\":\"%s\"",
-                          parN, parD, hdr, epr, bd, TagBitrate(tags), primaries, transfer);
-    g_free(pr);
-    g_free(epr);
-    return out;
+    return g_strdup_printf(",\"an\":%d,\"ad\":%d,\"hdr\":%d,\"pr\":\"%s\",\"bd\":%d,\"br\":%u,\"dv\":0,\"cr\":\"%s\",\"tc\":\"%s\"",
+                           parN, parD, hdr, epr, bd, TagBitrate(tags), primaries, transfer);
 }
 
 /* ",\"f\":0,\"t\":..": GStreamer has no forced flag of its own */
 static gchar *SubtitleExtra(GstTagList *tags)
 {
-    gchar *title = TagString(tags, GST_TAG_TITLE);
+    g_autofree gchar *title = TagString(tags, GST_TAG_TITLE);
     g_autofree gchar *et = json_escape(title ? title : "");
-    gchar *out = g_strdup_printf(",\"f\":0,\"t\":\"%s\"", et);
-    g_free(title);
-    return out;
+    return g_strdup_printf(",\"f\":0,\"t\":\"%s\"", et);
 }
 
 /* the dvb video sink reported the gamma of the decoded picture */
@@ -844,8 +833,7 @@ void TracksReset(void)
     int i;
     for (i = 0; i < TRACK_LINE_NUM; ++i)
     {
-        g_free(g_track_lines[i]);
-        g_track_lines[i] = NULL;
+        g_clear_pointer(&g_track_lines[i], g_free);
     }
     /* the lists of the stream before: with them still there, the first
      * refresh of a restarted stream took the default track instead of the
@@ -985,24 +973,16 @@ static void Pb3DropCollection(void)
     if (g_pb3_collection)
     {
         g_signal_handlers_disconnect_by_func(g_pb3_collection, Pb3StreamNotify, NULL);
-        gst_object_unref(g_pb3_collection);
-        g_pb3_collection = NULL;
+        gst_clear_object(&g_pb3_collection);
     }
 }
 
 void Pb3Reset(void)
 {
-    if (g_pb3_lang)
-    {
-        g_hash_table_destroy(g_pb3_lang);
-        g_pb3_lang = NULL;
-    }
+    g_clear_pointer(&g_pb3_lang, g_hash_table_destroy);
     Pb3DropCollection();
-    if (g_pb3_selected)
-    {
-        g_ptr_array_free(g_pb3_selected, TRUE);
-        g_pb3_selected = NULL;
-    }
+    /* the only reference: unref frees it with its ids */
+    g_clear_pointer(&g_pb3_selected, g_ptr_array_unref);
 }
 
 /* the n-th stream of a type in the collection, NULL if there is none */
@@ -1830,11 +1810,7 @@ static void FillAudioTracks(void)
         {
             continue;
         }
-#if GST_VERSION_MAJOR < 1
-        GstCaps* caps = gst_pad_get_negotiated_caps(pad);
-#else
         GstCaps* caps = gst_pad_get_current_caps(pad);
-#endif
         TracksWatchCaps(pad);
         AudioInfoWatch(pad, i, caps);
         gst_object_unref(pad);
@@ -1850,11 +1826,7 @@ static void FillAudioTracks(void)
         g_codec = NULL;
         g_lang = NULL;
         g_signal_emit_by_name (g_gst_playbin, "get-audio-tags", i, &tags);
-#if GST_VERSION_MAJOR < 1
-        if (tags && gst_is_tag_list(tags))
-#else
         if (tags && GST_IS_TAG_LIST(tags))
-#endif
         {
             if (gst_tag_list_get_string(tags, GST_TAG_AUDIO_CODEC, &g_codec))
             {
@@ -1964,11 +1936,7 @@ static void FillVideoTracks(void)
             g_signal_emit_by_name(g_gst_playbin, "get-video-pad", i, &videopad);
             if (videopad)
             {
-#if GST_VERSION_MAJOR < 1
-                GstCaps* caps = gst_pad_get_negotiated_caps(videopad);
-#else
                 GstCaps* caps = gst_pad_get_current_caps(videopad);
-#endif
                 TracksWatchCaps(videopad);
                 if (caps)
                 {
@@ -2449,9 +2417,9 @@ static TrackDescription_t* ReportCurrentTrack(const char type, gboolean force)
             line = g_strdup_printf("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"%s}}", type, 'c', track->Id , e, n,
                                    track->Extra ? track->Extra : "");
         }
-        else // video
+        else
         {
-            // information about only current video track will be stored
+            /* video: only the current track has a line */
             line = g_strdup_printf("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\",\"w\":%d,\"h\":%d,\"f\":%u,\"p\":%d%s}}", type, 'c', track->Id , e, n, track->width, track->height, track->frame_rate, track->progressive,
                                    track->Extra ? track->Extra : "");
         }

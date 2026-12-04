@@ -1,0 +1,166 @@
+/*
+ * Host test of the position rules (gstplayer2/position.c): every rule with
+ * the case on the box that made it. Only GLib is needed:
+ *   cc -I gstplayer2 gstplayer2/position.c .github/ci/test_position.c \
+ *      $(pkg-config --cflags --libs glib-2.0) -o test_position && ./test_position
+ */
+#include <stdio.h>
+#include "position.h"
+
+#define MS(x) ((gint64)(x) * POS_MSECOND)
+#define NOW_US ((gint64)1000000000)   /* an arbitrary monotonic "now" */
+#define NOW_MS (NOW_US / 1000)
+
+static int g_failed = 0;
+
+static void expect(const char *name, gint64 got, gint64 want)
+{
+    if (got == want)
+    {
+        printf("  [ok] %s: %lld\n", name, (long long)got);
+    }
+    else
+    {
+        printf("  [FAIL] %s: %lld, expected %lld\n", name, (long long)got, (long long)want);
+        g_failed = 1;
+    }
+}
+
+static PosInputs playing(gint64 decoder_ms, gint64 pipeline_ms)
+{
+    PosInputs in = { 0 };
+    in.prerolled = TRUE;
+    in.playing = TRUE;
+    in.has_pipeline = TRUE;
+    in.pipeline_ns = MS(pipeline_ms);
+    in.from_sink = TRUE;
+    in.decoder_ns = decoder_ms < 0 ? POS_NONE : MS(decoder_ms);
+    in.ready = TRUE;
+    in.now_us = NOW_US;
+    return in;
+}
+
+static PosState fresh(void)
+{
+    PosState st = { 0 };
+    st.last_pos_ms = -1;
+    st.seek_target_ms = -1;
+    return st;
+}
+
+int main(void)
+{
+    printf("position rules\n");
+    {
+        /* MKV with subtitles, j in the preroll: the pipeline gives the first
+         * cue (9200 ms), the decoder then 89 ms */
+        PosInputs in = playing(30, 9200);
+        PosState st = fresh();
+        in.playing = FALSE;
+        expect("preroll: text sink time is no position", computePosition(&in, &st), 0);
+    }
+    {
+        /* HLS: the decoder still has 62 s of the stream before, the
+         * pipeline 1 s */
+        PosInputs in = playing(62084, 1000);
+        PosState st = fresh();
+        expect("stale decoder time: the pipeline time", computePosition(&in, &st), 1000);
+        expect("stale: not synced yet", st.dec_synced, FALSE);
+    }
+    {
+        /* ARD live: raw PTS for 200 ms, the pipeline even further */
+        PosInputs in = playing(7192825, 1249253700);
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        st.first_play_at_ms = NOW_MS - 200;
+        expect("live raw PTS in the first 3 s: 0", computePosition(&in, &st), 0);
+        st.first_play_at_ms = NOW_MS - 4000;
+        expect("the same time after 3 s: taken", computePosition(&in, &st), 7192825);
+    }
+    {
+        /* live HLS with WebVTT: the text sink pulls the pipeline to 600 s */
+        PosInputs in = playing(9000, 600000);
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        expect("decoder far behind the pipeline: the decoder", computePosition(&in, &st), 9000);
+    }
+    {
+        /* a dvb sink before its first frame: far ahead of the pipeline */
+        PosInputs in = playing(95442641, 5000);
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        st.last_pos_ms = 4000;
+        expect("decoder far ahead: the last position", computePosition(&in, &st), 4000);
+    }
+    {
+        /* playbin3: gf 50, the decoder starts again near 0 */
+        PosInputs in = playing(4600, 61440);
+        PosState st = fresh();
+        in.playbin3 = TRUE;
+        st.dec_synced = TRUE;
+        st.seek_target_pending = TRUE;
+        st.seek_target_ms = 50000;
+        st.seek_started_ms = NOW_MS - 5000;
+        expect("playbin3 after a seek: from the target", computePosition(&in, &st), 50000);
+        expect("playbin3: the seek is done", st.seek_target_pending, FALSE);
+        in.decoder_ns = MS(6600);
+        expect("playbin3: the offset stays", computePosition(&in, &st), 52000);
+    }
+    {
+        /* playbin3: the seek landed on a keyframe before the target */
+        PosInputs in = playing(44000, 61440);
+        PosState st = fresh();
+        in.playbin3 = TRUE;
+        st.dec_synced = TRUE;
+        st.seek_target_pending = TRUE;
+        st.seek_target_ms = 50000;
+        st.seek_started_ms = NOW_MS - 1000;
+        expect("playbin3 keyframe before the target: no offset", computePosition(&in, &st), 44000);
+    }
+    {
+        /* --start 5 on an HTTP TS: the seek target is consumed, the decoder
+         * time still counts as stale - the pipeline time, not 0 */
+        PosInputs in = playing(9894, 4000);
+        PosState st = fresh();
+        st.seek_target_ms = 5000;
+        st.dec_wait_since_us = NOW_US - 1000000;
+        expect("--start, stale decoder: the pipeline time", computePosition(&in, &st), 4000);
+    }
+    {
+        /* a decoder without a time (HiSilicon): the pipeline position */
+        PosInputs in = playing(-1, 12000);
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        expect("no decoder time: the pipeline", computePosition(&in, &st), 12000);
+        st = fresh();
+        st.first_play_at_ms = NOW_MS - 500;
+        in.pipeline_ns = MS(7192947);
+        expect("no decoder time, live time in the first 3 s: 0", computePosition(&in, &st), 0);
+    }
+    {
+        /* own DASH pipeline: its position is the download */
+        PosInputs in = playing(-1, 61418);
+        PosState st = fresh();
+        in.dash_pipeline = TRUE;
+        st.last_pos_ms = 3000;
+        expect("DASH without a decoder time: the last position", computePosition(&in, &st), 3000);
+    }
+    {
+        /* paused after gf 600: the decoder keeps the old time */
+        PosInputs in = playing(3000, 600000);
+        PosState st = fresh();
+        in.playing = FALSE;
+        st.dec_synced = TRUE;
+        st.seek_target_pending = TRUE;
+        st.seek_target_ms = 600000;
+        st.last_pos_ms = 600000;
+        expect("paused after a seek: the target", computePosition(&in, &st), 600000);
+    }
+    {
+        PosInputs in = playing(5000, 5000);
+        PosState st = fresh();
+        in.prerolled = FALSE;
+        expect("not prerolled, no position yet: none", computePosition(&in, &st), -1);
+    }
+    return g_failed;
+}

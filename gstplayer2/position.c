@@ -1,0 +1,133 @@
+/*
+ * The position the player reports (J), as rules on plain numbers: the
+ * backend asks the pipeline and the dvb sink, this decides. Kept apart so a
+ * host test (.github/ci/test_position.c) pins each rule with the case that
+ * made it.
+ */
+#include "position.h"
+
+static gint64 AbsDiff(gint64 a, gint64 b)
+{
+    return a > b ? a - b : b - a;
+}
+
+gint64 computePosition(const PosInputs *in, PosState *st)
+{
+    gint64 pos_ms = -1;
+    const gint64 now_ms = in->now_us / 1000;
+
+    if (in->prerolled && in->has_pipeline)
+    {
+        const gint64 decoder = in->decoder_ns;
+        const gint64 pipeline = in->pipeline_ns;
+        if (POS_NONE != decoder && (decoder > 0 || pipeline < POS_SECOND))
+        {
+            /* validate time from decoder */
+            gint64 diff = AbsDiff(decoder, pipeline);
+            /* no playbin3 exception: in PLAYING its pipeline position is how
+             * far the dvb sinks got the data, as with playbin (box,
+             * POS_DEBUG: 61440 ms = the end of DASH tpl_num from the first
+             * second while the decoder said 2.1 .. 8.2 s); also for the DASH
+             * pipeline, whose position runs ahead by the download: it keeps
+             * out the value a dvb sink gives before its first frame
+             * (95442641 ms). Paused or still prerolling after a seek: the
+             * decoder keeps the old time, the target is where it is */
+            gboolean at_target = st->seek_target_pending && (!in->playing || in->seek_busy);
+            gboolean stale = FALSE;
+            if (!st->dec_synced)
+            {
+                if (in->playing && 0 == st->dec_wait_since_us)
+                {
+                    st->dec_wait_since_us = in->now_us;
+                }
+                if (decoder > pipeline + 2 * POS_SECOND &&
+                    (0 == st->dec_wait_since_us || in->now_us - st->dec_wait_since_us < 5 * G_USEC_PER_SEC))
+                {
+                    /* ahead: still the time of the stream played before (HLS
+                     * 62 s at the start of a 29 s stream) */
+                    stale = TRUE;
+                }
+                else if (in->playing)
+                {
+                    st->dec_synced = TRUE;
+                }
+            }
+            if (stale || (!in->playing && st->last_pos_ms < 0))
+            {
+                /* the preroll before it ever played: the decoder still has
+                 * the time of the stream played before. The pipeline time
+                 * only when it fits the time played so far (or a seek /
+                 * --start goes there): in the preroll a text sink gives its
+                 * first cue (MKV 9200 ms) and a live HLS its live time
+                 * (7194 s), the decoder then said 89 ms */
+                gint64 pb_ms = pipeline / POS_MSECOND;
+                gint64 played_ms = st->dec_wait_since_us ? (in->now_us - st->dec_wait_since_us) / 1000 : 0;
+                pos_ms = (st->seek_target_pending || st->seek_target_ms >= 0 || pb_ms <= played_ms + 2000) ? pb_ms : 0;
+            }
+            /* far apart: wrong only when the decoder is ahead (the value a
+             * dvb sink gives before its first frame); far behind is the
+             * pipeline pulled away - the text sink of a live HLS with WebVTT
+             * carries the live time (600 s vs 9 s), the position stood at
+             * the first value */
+            else if ((diff / POS_SECOND < 180 || decoder < pipeline) && !at_target)
+            {
+                gint64 dec_ms = decoder / POS_MSECOND;
+                gint64 since_seek = now_ms - st->seek_started_ms;
+                if (in->playbin3 && st->seek_target_pending && in->playing && st->seek_target_ms > 0 &&
+                    dec_ms < st->seek_target_ms - 2000 && dec_ms <= since_seek + 2000)
+                {
+                    /* playbin3 (hlsdemux2 / dashdemux2): after a seek the
+                     * decoder time starts again near 0 (gf 50 -> 4.6 s 5 s
+                     * later): it counts from the seek target. Only a time
+                     * that started again (small): a keyframe before the
+                     * target is no restart */
+                    st->pb3_offset_ms = st->seek_target_ms - dec_ms;
+                }
+                pos_ms = dec_ms + (in->playbin3 ? st->pb3_offset_ms : 0);
+                {
+                    /* the first 200 ms of a live HLS: the dvb sink gives the
+                     * raw PTS (7192825 ms) until its segment comes, then
+                     * 1064 ms - far ahead of the time played in the first
+                     * 3 s, while this stream had no seek: 0 */
+                    gint64 played_ms = st->first_play_at_ms ? now_ms - st->first_play_at_ms : 0;
+                    if (st->seek_target_ms < 0 && st->first_play_at_ms && played_ms < 3000 &&
+                        pos_ms > played_ms + 10000)
+                    {
+                        pos_ms = 0;
+                    }
+                }
+                /* no "target until the decoder got there": a TS seek that
+                 * does not take place (tsdemux) looks the same as a decoder
+                 * that still has the old time - it was reported as the
+                 * target for 5 s, then jumped back */
+                if (in->playing)
+                {
+                    st->seek_target_pending = FALSE;
+                }
+            }
+        }
+        else if (in->from_sink && !in->dash_pipeline && pipeline > 0)
+        {
+            /* the decoder gives no time (HiSilicon MP4, an audio decoder that
+             * stays at 0): the pipeline position, as servicemp3. Not in the
+             * first 3 s when it does not fit the time played: a live HLS
+             * gives its live time (7192947 ms) before the decoder's first
+             * time (1073 ms) */
+            gint64 pb_ms = pipeline / POS_MSECOND;
+            gint64 played_ms = st->first_play_at_ms ? now_ms - st->first_play_at_ms : 0;
+            pos_ms = (!st->dec_synced && st->seek_target_ms < 0 && played_ms < 3000 && pb_ms > played_ms + 2000) ? 0 : pb_ms;
+        }
+    }
+
+    if (pos_ms >= 0)
+    {
+        st->last_pos_ms = pos_ms;
+    }
+    else if (st->last_pos_ms >= 0 && in->ready)
+    {
+        /* paused, just seeked (the decoder still has the old time) or no
+         * time for a moment: the last position or the seek target */
+        pos_ms = st->last_pos_ms;
+    }
+    return pos_ms;
+}

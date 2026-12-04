@@ -1,13 +1,27 @@
 /*
- * What gst-backend.c, tracks.c and closedcaptions.c share - nothing else of
- * one file is visible to the others. Not for the front end (gstplayer.c
- * sees only gst-backend.h).
+ * What gst-backend.c, tracks.c, closedcaptions.c, audioinfo.c and cencdec.c
+ * share - nothing else of one file is visible to the others. Not for the
+ * front end (gstplayer.c sees only gst-backend.h).
  */
 #ifndef GSTPLAYER2_BACKEND_INTERNAL_H
 #define GSTPLAYER2_BACKEND_INTERNAL_H
 
 #include "gst-backend.h"
 #include "log.h"
+
+/* the oldest versions the code builds with: a clear message instead of
+ * errors deep in the sources. Inside #ifdef: cppcheck runs without the
+ * GStreamer / GLib headers and cannot evaluate the macros */
+#ifdef GST_CHECK_VERSION
+#if !GST_CHECK_VERSION(1, 16, 0)
+#error "gstplayer2 needs GStreamer >= 1.16 (GstVideoCaptionMeta with its caption type)"
+#endif
+#endif
+#ifdef GLIB_CHECK_VERSION
+#if !GLIB_CHECK_VERSION(2, 44, 0)
+#error "gstplayer2 needs GLib >= 2.44 (g_autoptr / g_autofree)"
+#endif
+#endif
 
 /* the id exteplayer3 gives its closed caption track: front ends know it */
 #define CC_TRACK_ID 65536

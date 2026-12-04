@@ -26,6 +26,17 @@
 
 #define DUMP_BOOL(x) ((x) ? "true" : "false")
 
+/* exit codes, as exteplayer3 (README: Exit codes) */
+enum
+{
+    GP2_EXIT_OK = 0,
+    GP2_EXIT_ERROR = 1,          /* usage, option value, stop watchdog, abort after the open */
+    GP2_EXIT_OPEN_FAILED = 10,   /* the open failed, or an abort before it */
+    GP2_EXIT_QUIT_OPENING = 11,  /* q / stdin closed while opening */
+    GP2_EXIT_NO_PIPELINE = -10,  /* 246: no playbin (missing GStreamer plugins) */
+    GP2_EXIT_CTRL_C = -1         /* 255: SIGINT */
+};
+
 typedef enum {
   GST_PLAY_FLAG_VIDEO         = (1 << 0),
   GST_PLAY_FLAG_AUDIO         = (1 << 1),
@@ -45,20 +56,12 @@ typedef struct PlaybackInfo_s
     unsigned char isPlaying;
     unsigned char isPaused;
     unsigned char isForwarding;
-    unsigned char isSeeking;
-    unsigned char isCreationPhase;
 
     float BackWard;
     int   SlowMotion;
     int   Speed;
     int   AVSync;
     int   BufferingPercent;
-
-    unsigned char isVideo;
-    unsigned char isAudio;
-    unsigned char isSubtitle;
-
-
 } PlaybackInfo_t;
 
 typedef struct StrPair_s
@@ -100,7 +103,6 @@ int  backend_set_playbin3(const int enable);
 void backend_send_chapters(void);
 int  backend_set_speed(const float speed);
 int  backend_poll_interval_ms(void);
-int  backend_reset(void);
 int  backend_pause(void);
 int  backend_resume(void);
 int  backend_query_position(int64_t *ms);
