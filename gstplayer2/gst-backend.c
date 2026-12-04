@@ -118,6 +118,17 @@ static void eosWaitTick(void);
 /* --start: seek there at the first preroll, before PLAYING (0: none) */
 static double g_start_sec = 0.0;
 
+/* tsdemux reading a local file: the dvb sinks take the whole file within a
+ * second, the demuxer is at EOS long before the picture. A flush seek after
+ * that finds no PCR any more: every PTS unknown, the stream plays on from
+ * where it was or stalls (all TS files with playbin, gstplayer of the image
+ * the same). Such a seek goes through READY - the demuxer scans the file
+ * again - and is done after the preroll, like --start */
+static gint g_ts_demux_eos = 0;
+static double g_ts_reseek_sec = -1.0;
+static int g_ts_reseek_after = 0;
+static gint g_ts_reseek_audio = -1;   /* playbin's current-audio before READY */
+
 /* c_l: the last chapter list (TOC), sent again on "cl" */
 static gchar *g_chapters_line = NULL;
 
@@ -795,6 +806,40 @@ static void mqCapBytes(GObject *mq, G_GNUC_UNUSED GParamSpec *pspec, G_GNUC_UNUS
     }
 }
 
+static GstPadProbeReturn tsEosProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, G_GNUC_UNUSED gpointer data)
+{
+    GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
+    if (event && GST_EVENT_TYPE(event) == GST_EVENT_EOS)
+    {
+        g_atomic_int_set(&g_ts_demux_eos, 1);
+    }
+    else if (event && GST_EVENT_TYPE(event) == GST_EVENT_FLUSH_STOP)
+    {
+        g_atomic_int_set(&g_ts_demux_eos, 0);
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+static void tsPadAdded(G_GNUC_UNUSED GstElement *element, GstPad *pad, G_GNUC_UNUSED gpointer data)
+{
+    if (GST_PAD_IS_SRC(pad))
+    {
+        gst_pad_add_probe(pad, (GstPadProbeType)(GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH),
+                          tsEosProbe, NULL, NULL);
+    }
+}
+
+/* playbin: the EOS of tsdemux (g_ts_demux_eos) */
+static void tsEosHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element,
+                      G_GNUC_UNUSED gpointer data)
+{
+    GstElementFactory *factory = gst_element_get_factory(element);
+    if (factory && !strcmp(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)), "tsdemux"))
+    {
+        g_signal_connect(element, "pad-added", G_CALLBACK(tsPadAdded), NULL);
+    }
+}
+
 static void mqCapHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element,
                       G_GNUC_UNUSED gpointer data)
 {
@@ -1359,7 +1404,32 @@ static void busOnAsyncDone(GstMessage *msg)
         fprintf(stderr, "{\"PLAYBACK_OPEN\":{\"OutputName\":\"gstreamer\", \"file\":\"%s\", \"sts\":0}}\n", escapedFile);
         ChaptersFromMp4File();
     }
-    if (g_ps.seek_busy)
+    if (g_ts_reseek_sec >= 0 && g_playback_info.isReady)
+    {
+        /* the TS seek through READY prerolled again: playing, then the
+         * seek itself (a flush seek of the paused preroll does not
+         * preroll again on every sink, as with --start) */
+        double sec = g_ts_reseek_sec;
+        g_ts_reseek_sec = -1.0;
+        if (g_ts_reseek_audio >= 0)
+        {
+            /* the stream chosen before (a<N>), not the first one again */
+            gint now = -1;
+            g_object_get(G_OBJECT(g_gst_playbin), "current-audio", &now, NULL);
+            if (now != g_ts_reseek_audio)
+            {
+                g_object_set(G_OBJECT(g_gst_playbin), "current-audio", g_ts_reseek_audio, NULL);
+            }
+            g_ts_reseek_audio = -1;
+        }
+        if (!g_ps.user_paused)
+        {
+            gst_element_set_state(g_gst_playbin, GST_STATE_PLAYING);
+        }
+        g_ps.seek_busy = FALSE;
+        doSeek((gint64)(sec * GST_SECOND), g_ts_reseek_after, FALSE);
+    }
+    else if (g_ps.seek_busy)
     {
         /* the flush seek prerolled: the next one may go */
         seekDone();
@@ -2331,6 +2401,8 @@ static gboolean hasFactory(const gchar *name)
 /* the state of the stream before: everything a new stream starts without */
 static void playStateReset(void)
 {
+    g_atomic_int_set(&g_ts_demux_eos, 0);
+    g_ts_reseek_sec = -1.0;
     TracksReset();
     CcReset();
     brDetach();
@@ -2452,6 +2524,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         {
             /* playbin3 has no *-changed signals: stream collections instead */
             TracksConnectPlaybin(g_gst_playbin);
+            g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(tsEosHook), NULL);
         }
         if( strstr(filename, "://") )
         {
@@ -2901,11 +2974,25 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
     {
         time_nanoseconds = 0;
     }
-    result = gst_element_seek( g_gst_playbin, 1.0,
-                               GST_FORMAT_TIME,
-                               flags,
-                               GST_SEEK_TYPE_SET, time_nanoseconds,
-                               GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE );
+    if (!trick && g_is_local_file && isPlaybin() && g_atomic_int_get(&g_ts_demux_eos))
+    {
+        g_atomic_int_set(&g_ts_demux_eos, 0);
+        g_ts_reseek_sec = time_nanoseconds / (double)GST_SECOND;
+        g_ts_reseek_after = after;
+        g_object_get(G_OBJECT(g_gst_playbin), "current-audio", &g_ts_reseek_audio, NULL);
+        gst_element_set_state(g_gst_playbin, GST_STATE_READY);
+        result = (GST_STATE_CHANGE_FAILURE != gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED));
+        if (!result)
+        {
+            g_ts_reseek_sec = -1.0;
+        }
+    }
+    else
+    {
+        result = gst_element_seek(g_gst_playbin, 1.0, GST_FORMAT_TIME, flags,
+                                  GST_SEEK_TYPE_SET, time_nanoseconds,
+                                  GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE);
+    }
 
     memset(&g_eos_fix, 0, sizeof(g_eos_fix));
     if (result)
