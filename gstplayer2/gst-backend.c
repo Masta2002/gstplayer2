@@ -3411,6 +3411,7 @@ int backend_query_position(int64_t *mseconds)
         in.playbin3 = isPlaybin3();
         in.seek_busy = g_ps.seek_busy;
         in.ready = g_playback_info.isReady ? TRUE : FALSE;
+        in.live = in.ready && noLength();
         in.now_us = g_get_monotonic_time();
         pos_ms = computePosition(&in, &ps);
         g_last_pos_ms = ps.last_pos_ms;

@@ -119,6 +119,15 @@ gint64 computePosition(const PosInputs *in, PosState *st)
         }
     }
 
+    if (pos_ms >= 0 && in->live && st->last_pos_ms > pos_ms && st->last_pos_ms - pos_ms < 15000 &&
+        !st->seek_target_pending && !in->seek_busy && now_ms - st->seek_started_ms > 5000)
+    {
+        /* a live stream without a seek does not go back: the playlist stood
+         * still for 18 s (hlive_freeze), the decoder ran dry and came back
+         * 1.3 s lower (42088 -> 40833 ms); it stays until the time is
+         * there again */
+        pos_ms = st->last_pos_ms;
+    }
     if (pos_ms >= 0)
     {
         st->last_pos_ms = pos_ms;

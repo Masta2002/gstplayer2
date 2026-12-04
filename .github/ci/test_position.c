@@ -162,5 +162,37 @@ int main(void)
         in.prerolled = FALSE;
         expect("not prerolled, no position yet: none", computePosition(&in, &st), -1);
     }
+    {
+        /* hlive_freeze: the playlist stood still, the decoder came back
+         * 1.3 s lower (42088 -> 40833 ms) */
+        PosInputs in = playing(40833, 40833);
+        PosState st = fresh();
+        in.live = TRUE;
+        st.dec_synced = TRUE;
+        st.last_pos_ms = 42088;
+        expect("live, no seek: does not go back", computePosition(&in, &st), 42088);
+        in = playing(50168, 50168);
+        in.live = TRUE;
+        expect("live: on again once the time is there", computePosition(&in, &st), 50168);
+    }
+    {
+        /* the same on a stream with a length: the decoder time counts */
+        PosInputs in = playing(40833, 40833);
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        st.last_pos_ms = 42088;
+        expect("VOD: back is back", computePosition(&in, &st), 40833);
+    }
+    {
+        /* live, a seek back 3 s ago: the new time counts */
+        PosInputs in = playing(30000, 30000);
+        PosState st = fresh();
+        in.live = TRUE;
+        st.dec_synced = TRUE;
+        st.last_pos_ms = 40000;
+        st.seek_target_ms = 30000;
+        st.seek_started_ms = NOW_MS - 3000;
+        expect("live after a seek back: the new time", computePosition(&in, &st), 30000);
+    }
     return g_failed;
 }
