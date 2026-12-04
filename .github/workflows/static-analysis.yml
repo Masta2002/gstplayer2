@@ -70,7 +70,8 @@ jobs:
         cppcheck --version
 
     # one translation unit per .c (gstplayer.c, gst-backend.c, tracks.c,
-    # closedcaptions.c, cea608.c); GST_VERSION_MAJOR=1 picks the 1.x branches
+    # closedcaptions.c, cea608.c); GST_VERSION_MAJOR=1 as the headers set it
+    # (they are not read: no system includes)
     - name: cppcheck
       run: |
         out="$RUNNER_TEMP/cppcheck"
