@@ -89,6 +89,9 @@ static int g_audio_total = 0;
 static gint64 g_audio_partial_since = 0;
 static int g_subtitle_total = 0;
 static gint64 g_subtitle_partial_since = 0;
+/* playbin3: the video track has no size yet (the collection's caps
+ * before the parser saw a frame, MPEG-PS) */
+static gint64 g_video_partial_since = 0;
 
 /* what the video sink reported (eventSizeChanged, ...): caps read again later
  * must not undo it */
@@ -132,8 +135,12 @@ void UpdateVideoTrackInf_1(G_GNUC_UNUSED const int aspect, const int width, cons
 void UpdateVideoTrackInf_2(const unsigned int framerate)
 {
     TrackDescription_t *pVidTrack = GetVideoTrackForUpdate();
+    const unsigned int prev = g_video_sink_inf.frame_rate;
     g_video_sink_inf.frame_rate = framerate;
-    if(pVidTrack)
+    /* only where the caps gave none (or it came from the sink before): the
+     * decoder's guess for MPEG-4 ASP in AVI is 24 / 50 fps for a 25 fps
+     * file - exteplayer3 gives the container's rate */
+    if(pVidTrack && (0 == pVidTrack->frame_rate || prev == pVidTrack->frame_rate))
     {
         pVidTrack->frame_rate = framerate;
         ReportCurrentTrack('v', FALSE);
@@ -450,11 +457,17 @@ static gchar *VideoExtra(const GstStructure *s, GstTagList *tags)
             /* main-10, high-10, main-12, ... */
             bd = strstr(profile, "12") ? 12 : strstr(profile, "10") ? 10 : 8;
         }
+        /* no profile in the caps (VP9 of Matroska / WebM without a parser):
+         * PQ and HLG are 10 bit at least */
+        if (0 == bd && (1 == hdr || 2 == hdr))
+        {
+            bd = 10;
+        }
     }
     pr = (profile && level) ? g_strdup_printf("%s@%s", profile, level) : g_strdup(profile ? profile : "");
     epr = json_escape(pr);
-    return g_strdup_printf(",\"an\":%d,\"ad\":%d,\"hdr\":%d,\"pr\":\"%s\",\"bd\":%d,\"br\":%u,\"dv\":0,\"cr\":\"%s\",\"tc\":\"%s\"",
-                           parN, parD, hdr, epr, bd, TagBitrate(tags), primaries, transfer);
+    return g_strdup_printf(",\"an\":%d,\"ad\":%d,\"hdr\":%d,\"pr\":\"%s\",\"bd\":%d,\"br\":%u,\"dv\":%d,\"cr\":\"%s\",\"tc\":\"%s\"",
+                           parN, parD, hdr, epr, bd, TagBitrate(tags), g_atomic_int_get(&g_bitstream_dv), primaries, transfer);
 }
 
 /* ",\"f\":0,\"t\":..": GStreamer has no forced flag of its own */
@@ -482,13 +495,15 @@ void TracksSetSinkGamma(int gamma)
 /* --- subtitle formats: exteplayer3's names, the text of a buffer --- */
 
 /* WebVTT in Matroska / WebM: matroskademux (up to 1.28 at least) has no
- * caps of its own for it and gives application/x-subtitle-unknown with the
- * codec id */
+ * caps of its own for it and gives application/x-subtitle-unknown - 1.28
+ * without the codec id (older ones with it). The text subtitle Matroska
+ * streams it knows all have caps of their own, so an unknown one without the
+ * id is taken as WebVTT (SubtitleText drops a payload that is no UTF-8 text) */
 static gboolean IsMatroskaWebVtt(const GstStructure *s)
 {
     const gchar *id = s ? gst_structure_get_string(s, "codec-id") : NULL;
-    return (s && gst_structure_has_name(s, "application/x-subtitle-unknown") && id &&
-            (!strcmp(id, "D_WEBVTT/SUBTITLES") || !strcmp(id, "S_TEXT/WEBVTT"))) ? TRUE : FALSE;
+    return (s && gst_structure_has_name(s, "application/x-subtitle-unknown") &&
+            (!id || !strcmp(id, "D_WEBVTT/SUBTITLES") || !strcmp(id, "S_TEXT/WEBVTT"))) ? TRUE : FALSE;
 }
 
 static gboolean IsAssCaps(const gchar *name)
@@ -789,6 +804,12 @@ gchar *SubtitleText(const GstStructure *s, const guint8 *data, gsize size)
     g_autofree gchar *raw = NULL;
     if (s && IsVttCaps(s))
     {
+        if (gst_structure_has_name(s, "application/x-subtitle-unknown") &&
+            !g_utf8_validate((const gchar *)data, (gssize)size, NULL))
+        {
+            /* an unknown Matroska subtitle codec that is no text */
+            return NULL;
+        }
         raw = g_strndup((const gchar *)data, size);
         return VttText(raw);
     }
@@ -848,6 +869,7 @@ void TracksReset(void)
     g_audio_partial_since = 0;
     g_subtitle_total = 0;
     g_subtitle_partial_since = 0;
+    g_video_partial_since = 0;
     g_video_sink_inf.width = 0;
     g_video_sink_inf.height = 0;
     g_video_sink_inf.frame_rate = 0;
@@ -1975,7 +1997,8 @@ static void FillVideoTracks(void)
         g_video_num = j;
     }
 
-    /* what the sink reported wins: it shows what is really decoded */
+    /* what the sink reported wins: it shows what is really decoded - the
+     * frame rate only where the caps have none (UpdateVideoTrackInf_2) */
     if (g_video_num > 0)
     {
         TrackDescription_t *track = NULL;
@@ -1988,7 +2011,7 @@ static void FillVideoTracks(void)
                 track->width = g_video_sink_inf.width;
                 track->height = g_video_sink_inf.height;
             }
-            if (g_video_sink_inf.frame_rate > 0)
+            if (g_video_sink_inf.frame_rate > 0 && 0 == track->frame_rate)
             {
                 track->frame_rate = g_video_sink_inf.frame_rate;
             }
@@ -2045,6 +2068,9 @@ static void FillSubtitlesTracks(void)
     g_subtitle_tracks = g_new0(TrackDescription_t, n_subtitles + 1);
 
     int j = 0;
+    /* tracks with caps but no tags yet: the demuxer's language and title
+     * come a moment later (Matroska: 70 ms), the list waits for them */
+    int untagged = 0;
     for (i = 0; i < n_subtitles; i++)
     {
         gchar *g_codec   = NULL;
@@ -2071,6 +2097,10 @@ static void FillSubtitlesTracks(void)
         }
 
         g_signal_emit_by_name (g_gst_playbin, "get-text-tags", i, &tags);
+        if (!tags || !GST_IS_TAG_LIST(tags) || gst_tag_list_is_empty(tags))
+        {
+            ++untagged;
+        }
         track->Extra = SubtitleExtra((tags && GST_IS_TAG_LIST(tags)) ? tags : NULL);
         if (tags && GST_IS_TAG_LIST(tags))
         {
@@ -2130,7 +2160,7 @@ static void FillSubtitlesTracks(void)
         ++n_subtitles;
     }
     g_subtitle_num = j;
-    g_subtitle_total = n_subtitles;
+    g_subtitle_total = n_subtitles + untagged;
 }
 
 /* the language as exteplayer3 gives it: ISO 639-2/B ("ger", "fre"); the
@@ -2149,14 +2179,23 @@ static const char *LanguageCode(const char *code)
 static gchar* TracksListLine(const char type, const TrackDescription_t *pTracks, const int num)
 {
     GString *out = g_string_new(NULL);
-    int i = 0;
+    int i = 0, listed = 0;
     g_string_append_printf(out, "{\"%c_l\": [", type);
     for (i = 0; i < num; ++i)
     {
+        if ('s' == type && pTracks[i].Encoding && (g_str_has_prefix(pTracks[i].Encoding, "S_GRAPHIC/") ||
+                                                   g_str_has_prefix(pTracks[i].Encoding, "subpicture/") ||
+                                                   !strcmp(pTracks[i].Encoding, "video/x-dvd-subpicture")))
+        {
+            /* picture subtitles (PGS, DVB, VobSub) are taken and dropped:
+             * not offered, as exteplayer3 without -G */
+            continue;
+        }
         g_autofree gchar *e = json_escape(pTracks[i].Encoding);
         g_autofree gchar *n = json_escape(LanguageCode(pTracks[i].Name));
-        g_string_append_printf(out, "%s{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"%s}", (0 < i) ? ", " : "", pTracks[i].Id, e, n,
+        g_string_append_printf(out, "%s{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\"%s}", (0 < listed) ? ", " : "", pTracks[i].Id, e, n,
                                pTracks[i].Extra ? pTracks[i].Extra : "");
+        ++listed;
     }
     g_string_append(out, "]}");
     return g_string_free(out, FALSE);
@@ -2292,7 +2331,17 @@ void TracksRefresh(void)
     }
 
     FillVideoTracks();
-    if (g_video_num > 0)
+    if (g_video_num > 0 && isPlaybin3() &&
+        !TrackListReady(g_video_tracks[0].width > 0 ? 1 : 0, 1, &g_video_partial_since))
+    {
+        /* a size of 0 is no news: the parsed caps come a moment later */
+        if (0 == g_tracks_retry_at)
+        {
+            g_tracks_retry_step = 250;
+            g_tracks_retry_at = g_get_monotonic_time() / 1000 + g_tracks_retry_step;
+        }
+    }
+    else if (g_video_num > 0)
     {
         ReportCurrentTrack('v', FALSE);
     }
