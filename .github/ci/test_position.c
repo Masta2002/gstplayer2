@@ -93,7 +93,32 @@ int main(void)
         PosInputs in = playing(9000, 600000);
         PosState st = fresh();
         st.dec_synced = TRUE;
+        st.first_play_at_ms = NOW_MS - 10000;
         expect("decoder far behind the pipeline: the decoder", computePosition(&in, &st), 9000);
+    }
+    {
+        /* timing_mp4_local: the decoder PTS of the run before (2702 ms),
+         * below the pipeline (the data in the sinks), 0.2 s after PLAY */
+        PosInputs in = playing(2702, 4000);
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        st.first_play_at_ms = NOW_MS - 200;
+        expect("file, stale decoder below the pipeline: 0", computePosition(&in, &st), 0);
+        in.decoder_ns = MS(1200);
+        expect("file, 1.2 s after 0.2 s played: taken", computePosition(&in, &st), 1200);
+        st.first_play_at_ms = NOW_MS - 4000;
+        in.decoder_ns = MS(9000);
+        expect("file after 3 s: taken", computePosition(&in, &st), 9000);
+    }
+    {
+        /* ZDF live: the raw PTS before PLAYING (no first_play_at yet) */
+        PosInputs in = playing(10792952, 20000000);
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        in.live = TRUE;
+        expect("live raw PTS before PLAYING: 0", computePosition(&in, &st), 0);
+        in.decoder_ns = MS(1064);
+        expect("live 1064 ms: taken", computePosition(&in, &st), 1064);
     }
     {
         /* a dvb sink before its first frame: far ahead of the pipeline */
