@@ -214,7 +214,7 @@ static gboolean LogPathCopy(char *out, size_t size, const char *path)
     {
         return FALSE;
     }
-    snprintf(out, size, "%s", path);
+    memcpy(out, path, n + 1);
     return TRUE;
 }
 
