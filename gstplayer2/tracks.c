@@ -554,7 +554,7 @@ static gboolean IsVttCaps(const GstStructure *s)
 static const gchar *SubtitleEncoding(const GstStructure *s, const gchar *demux, const gchar *codec)
 {
     const gchar *name = s ? gst_structure_get_name(s) : "";
-    if (!strcmp(name, "closedcaption/x-cea-608")) return "S_TEXT/EIA608";
+    if (!strcmp(name, "closedcaption/x-cea-608") || (s && gst_structure_has_field(s, "gst2-cea608"))) return "S_TEXT/EIA608";
     if (IsAssCaps(name)) return "S_TEXT/ASS";
     if (s && IsVttCaps(s)) return "S_TEXT/WEBVTT";
     if (!strcmp(name, "subpicture/x-pgs")) return "S_GRAPHIC/PGS";
@@ -696,6 +696,12 @@ static GstCaps *SubtitleSourceCaps(GstPad *textPad, gchar **demux)
 int SubtitleCcPayload(const GstStructure *s)
 {
     const gchar *format = NULL;
+    if (s && gst_structure_has_field(s, "gst2-cea608"))
+    {
+        /* as text/x-raw (SubPadCaps in gst-backend.c) */
+        format = gst_structure_get_string(s, "gst2-cea608");
+        return (format && !strcmp(format, "raw")) ? CEA608_PAYLOAD_608_RAW : CEA608_PAYLOAD_608_S334_1A;
+    }
     if (!s || !gst_structure_has_name(s, "closedcaption/x-cea-608"))
     {
         return -1;

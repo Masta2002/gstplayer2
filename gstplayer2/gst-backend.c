@@ -2594,11 +2594,18 @@ static void Ac3ParseHook(GstBin *bin, GstBin *subBin, GstElement *element, gpoin
     }
 }
 
-/* playbin3: WebVTT of Matroska (application/x-subtitle-unknown) found no
- * "decoder" in parsebin and decodebin3 left the stream out (exteplayer3
- * lists it). As text/x-raw, marked so tracks.c still names it WebVTT and
- * takes the tags off, it goes to subsink. NULL: other caps */
-static GstCaps *MkvVttCaps(const GstCaps *caps)
+/*
+ * Subtitle streams the pipelines leave out, given caps they take (marked, so
+ * tracks.c / closedcaptions.c still know what they are):
+ *  - CEA-608 of MOV / MP4 (closedcaption/x-cea-608): playbin knows no such
+ *    stream type and drops the pad ("unknown type"), playbin3's text chain
+ *    got no buffers: text/x-raw with gst2-cea608 = the format
+ *  - playbin3: WebVTT of Matroska (application/x-subtitle-unknown) found no
+ *    "decoder" in parsebin and decodebin3 left the stream out: text/x-raw
+ *    with gst2-webvtt
+ * NULL: other caps
+ */
+static GstCaps *SubPadCaps(const GstCaps *caps)
 {
     const GstStructure *s;
     const gchar *id;
@@ -2607,8 +2614,13 @@ static GstCaps *MkvVttCaps(const GstCaps *caps)
         return NULL;
     }
     s = gst_caps_get_structure(caps, 0);
+    if (gst_structure_has_name(s, "closedcaption/x-cea-608"))
+    {
+        const gchar *format = gst_structure_get_string(s, "format");
+        return gst_caps_new_simple("text/x-raw", "gst2-cea608", G_TYPE_STRING, format ? format : "s334-1a", NULL);
+    }
     id = gst_structure_get_string(s, "codec-id");
-    if (!gst_structure_has_name(s, "application/x-subtitle-unknown") ||
+    if (!isPlaybin3() || !gst_structure_has_name(s, "application/x-subtitle-unknown") ||
         (id && strcmp(id, "D_WEBVTT/SUBTITLES") && strcmp(id, "S_TEXT/WEBVTT")))
     {
         return NULL;
@@ -2616,7 +2628,7 @@ static GstCaps *MkvVttCaps(const GstCaps *caps)
     return gst_caps_new_simple("text/x-raw", "format", G_TYPE_STRING, "utf8", "gst2-webvtt", G_TYPE_BOOLEAN, TRUE, NULL);
 }
 
-static GstPadProbeReturn MkvVttProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, G_GNUC_UNUSED gpointer data)
+static GstPadProbeReturn SubPadProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, G_GNUC_UNUSED gpointer data)
 {
     GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
     GstCaps *caps = NULL;
@@ -2626,7 +2638,7 @@ static GstPadProbeReturn MkvVttProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo 
         return GST_PAD_PROBE_OK;
     }
     gst_event_parse_caps(ev, &caps);
-    out = MkvVttCaps(caps);
+    out = SubPadCaps(caps);
     if (out)
     {
         GST_PAD_PROBE_INFO_DATA(info) = gst_event_new_caps(out);
@@ -2636,9 +2648,9 @@ static GstPadProbeReturn MkvVttProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo 
     return GST_PAD_PROBE_OK;
 }
 
-/* before parsebin's own pad-added handler (connected when the demuxer was
- * added): parsebin decides on the caps stored on the pad */
-static void MkvVttPadAdded(G_GNUC_UNUSED GstElement *demux, GstPad *pad, G_GNUC_UNUSED gpointer data)
+/* before the pad-added handler of (uri)decodebin / parsebin (connected when
+ * the demuxer was added): they decide on the caps stored on the pad */
+static void SubPadAdded(G_GNUC_UNUSED GstElement *demux, GstPad *pad, G_GNUC_UNUSED gpointer data)
 {
     g_autoptr(GstCaps) caps = NULL;
     GstCaps *out;
@@ -2647,7 +2659,7 @@ static void MkvVttPadAdded(G_GNUC_UNUSED GstElement *demux, GstPad *pad, G_GNUC_
         return;
     }
     caps = gst_pad_get_current_caps(pad);
-    out = MkvVttCaps(caps);
+    out = SubPadCaps(caps);
     if (out)
     {
         GstEvent *ev = gst_event_new_caps(out);
@@ -2655,7 +2667,19 @@ static void MkvVttPadAdded(G_GNUC_UNUSED GstElement *demux, GstPad *pad, G_GNUC_
         gst_event_unref(ev);
         gst_caps_unref(out);
     }
-    gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, MkvVttProbe, NULL, NULL);
+    gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, SubPadProbe, NULL, NULL);
+}
+
+/* deep-element-added of playbin / playbin3 */
+static void SubDemuxHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element,
+                         G_GNUC_UNUSED gpointer data)
+{
+    GstElementFactory *factory = gst_element_get_factory(element);
+    const gchar *name = factory ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)) : "";
+    if (!strcmp(name, "qtdemux") || (isPlaybin3() && !strcmp(name, "matroskademux")))
+    {
+        g_signal_connect(element, "pad-added", G_CALLBACK(SubPadAdded), NULL);
+    }
 }
 
 static void Pb3ElementAdded(GstBin *bin, GstBin *subBin, GstElement *element, gpointer data)
@@ -2666,13 +2690,6 @@ static void Pb3ElementAdded(GstBin *bin, GstBin *subBin, GstElement *element, gp
     if (g_str_has_prefix(GST_OBJECT_NAME(element), "dashdemux"))
     {
         dashFixRate(element);
-    }
-    {
-        GstElementFactory *factory = gst_element_get_factory(element);
-        if (factory && !strcmp(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)), "matroskademux"))
-        {
-            g_signal_connect(element, "pad-added", G_CALLBACK(MkvVttPadAdded), NULL);
-        }
     }
     if (g_dash.maxWidth > 0 && g_dash.maxHeight > 0 &&
         g_object_class_find_property(G_OBJECT_GET_CLASS(element), "max-video-width") &&
@@ -2827,6 +2844,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
     if (g_gst_playbin)
     {
         g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(mqCapHook), NULL);
+        g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(SubDemuxHook), NULL);
     }
     if(g_gst_playbin && g_is_pb3)
     {
