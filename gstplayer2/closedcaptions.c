@@ -70,6 +70,7 @@ static int g_cc_codec = 0;                /* 264, 265 or 0 (other) */
 static int g_cc_nal_len = 0;              /* avc / hvc length size, 0 = Annex B */
 static int g_cc_scan_misses = 0;          /* frames searched without captions */
 gint g_bitstream_hdr = 0;
+gint g_bitstream_dv = 0;
 
 static void CcEnqueue(gint64 ms, guint16 pair);
 
@@ -206,6 +207,117 @@ static gboolean CcSei(const guint8 *nal, gsize size, gint64 ms)
     return any;
 }
 
+/* bits of an RBSP, MSB first (out of data: zeros, ok cleared) */
+typedef struct
+{
+    const guint8 *d;
+    gsize size;
+    gsize bit;
+    gboolean ok;
+} Bits_t;
+
+static guint BitsGet(Bits_t *b, int n)
+{
+    guint v = 0;
+    while (n-- > 0)
+    {
+        if (b->bit >= b->size * 8)
+        {
+            b->ok = FALSE;
+            return 0;
+        }
+        v = (v << 1) | ((b->d[b->bit >> 3] >> (7 - (b->bit & 7))) & 1);
+        ++b->bit;
+    }
+    return v;
+}
+
+static guint BitsUe(Bits_t *b)
+{
+    int zeros = 0;
+    while (b->ok && 0 == BitsGet(b, 1) && zeros < 31)
+    {
+        ++zeros;
+    }
+    return b->ok ? ((1u << zeros) - 1 + BitsGet(b, zeros)) : 0;
+}
+
+/*
+ * A Dolby Vision RPU (HEVC NAL type 62, header removed, emulation prevention
+ * still in it): the profile from its header as dovi_tool derives it
+ * (vdr_rpu_profile 0 + full range = 5; 1 = 8, or 7 / 4 with an enhancement
+ * layer). 0 when it is none
+ */
+static int DvRpuProfile(const guint8 *nal, gsize size)
+{
+    guint8 rbsp[64];
+    gsize n = 0, i, zeros = 0;
+    Bits_t b;
+    guint rpuType, rpuFormat, profile, coefType, fullRange;
+    guint vdrDepth = 0, elFilter = 0, noResidual = 0;
+    for (i = 0; i < size && n < sizeof(rbsp); ++i)
+    {
+        if (zeros >= 2 && 0x03 == nal[i])
+        {
+            zeros = 0;
+            continue;
+        }
+        zeros = (0 == nal[i]) ? zeros + 1 : 0;
+        rbsp[n++] = nal[i];
+    }
+    if (n < 4 || 0x19 != rbsp[0])
+    {
+        return 0;
+    }
+    b.d = rbsp + 1;
+    b.size = n - 1;
+    b.bit = 0;
+    b.ok = TRUE;
+    rpuType = BitsGet(&b, 6);
+    rpuFormat = BitsGet(&b, 11);
+    if (2 != rpuType)
+    {
+        return 0;
+    }
+    profile = BitsGet(&b, 4);
+    BitsGet(&b, 4);                         /* vdr_rpu_level */
+    if (!BitsGet(&b, 1))                    /* vdr_seq_info_present_flag */
+    {
+        return 0;
+    }
+    BitsGet(&b, 1);                         /* chroma_resampling_explicit_filter_flag */
+    coefType = BitsGet(&b, 2);
+    if (0 == coefType)
+    {
+        BitsUe(&b);                         /* coefficient_log2_denom */
+    }
+    BitsGet(&b, 2);                         /* vdr_rpu_normalized_idc */
+    fullRange = BitsGet(&b, 1);
+    if (0 == (rpuFormat & 0x700))
+    {
+        BitsUe(&b);                         /* bl_bit_depth_minus8 */
+        BitsUe(&b);                         /* el_bit_depth_minus8 */
+        vdrDepth = BitsUe(&b);              /* vdr_bit_depth_minus8 */
+        BitsGet(&b, 1);                     /* spatial_resampling_filter_flag */
+        BitsGet(&b, 3);                     /* reserved */
+        elFilter = BitsGet(&b, 1);
+        noResidual = BitsGet(&b, 1);
+    }
+    if (!b.ok)
+    {
+        return 0;
+    }
+    if (0 == profile)
+    {
+        return fullRange ? 5 : 0;
+    }
+    if (1 == profile)
+    {
+        return (elFilter && !noResidual) ? ((4 == vdrDepth) ? 7 : 4) : 8;
+    }
+    return 0;
+}
+
 /* the SEI NAL units of an access unit (lock held) */
 static gboolean CcScanAccessUnit(const guint8 *d, gsize size, gint64 ms)
 {
@@ -263,6 +375,16 @@ static gboolean CcScanAccessUnit(const guint8 *d, gsize size, gint64 ms)
         else if (265 == g_cc_codec && len > 2 && 39 == ((d[start] >> 1) & 0x3F))
         {
             any |= CcSei(d + start + 2, len - 2, ms);
+        }
+        else if (265 == g_cc_codec && len > 2 && 62 == ((d[start] >> 1) & 0x3F) &&
+                 0 == g_atomic_int_get(&g_bitstream_dv))
+        {
+            int dv = DvRpuProfile(d + start + 2, len - 2);
+            if (dv)
+            {
+                g_atomic_int_set(&g_bitstream_dv, dv);
+                TracksMarkDirty(); /* v_c again */
+            }
         }
     }
     return any;
@@ -506,6 +628,7 @@ void CcReset(void)
     g_mutex_unlock(&g_cc_lock);
     g_atomic_int_set(&g_cc_seen, 0);
     g_atomic_int_set(&g_bitstream_hdr, 0);
+    g_atomic_int_set(&g_bitstream_dv, 0);
     g_atomic_int_set(&g_cc_stream_feed, 0);
     g_cc_enabled = FALSE;
     g_cc_stream = FALSE;

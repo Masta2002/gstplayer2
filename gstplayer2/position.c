@@ -62,7 +62,18 @@ gint64 computePosition(const PosInputs *in, PosState *st)
                  * (7194 s), the decoder then said 89 ms */
                 gint64 pb_ms = pipeline / POS_MSECOND;
                 gint64 played_ms = st->dec_wait_since_us ? (in->now_us - st->dec_wait_since_us) / 1000 : 0;
-                pos_ms = (st->seek_target_pending || st->seek_target_ms >= 0 || pb_ms <= played_ms + 2000) ? pb_ms : 0;
+                if (st->seek_target_pending || st->seek_target_ms >= 0)
+                {
+                    pos_ms = pb_ms;
+                }
+                else
+                {
+                    /* no more than the time played: the pipeline time is how
+                     * far the data got into the sinks, 2000 .. 4680 ms in the
+                     * first 0.2 s (stalestart_nob: J 1920 ms on a file
+                     * from 0) */
+                    pos_ms = (pb_ms <= played_ms + 2000) ? MIN(pb_ms, played_ms) : 0;
+                }
             }
             /* far apart: wrong only when the decoder is ahead (the value a
              * dvb sink gives before its first frame); far behind is the
@@ -90,8 +101,21 @@ gint64 computePosition(const PosInputs *in, PosState *st)
                      * 1064 ms - far ahead of the time played in the first
                      * 3 s, while this stream had no seek: 0 */
                     gint64 played_ms = st->first_play_at_ms ? now_ms - st->first_play_at_ms : 0;
-                    if (st->seek_target_ms < 0 && st->first_play_at_ms && played_ms < 3000 &&
-                        pos_ms > played_ms + 10000)
+                    /* before PLAYING only while no position came yet: a
+                     * PLAYING that never comes must not hold it at 0 */
+                    gboolean early = st->seek_target_ms < 0 && played_ms < 3000 &&
+                                     (st->first_play_at_ms || st->last_pos_ms <= 0);
+                    /* also before PLAYING (no first_play_at yet): ZDF live
+                     * gave 10792952 ms 2.8 s after PLAYBACK_PLAY, then 96.
+                     * A file from the start without a seek: a time more
+                     * than 1.5 s ahead of the time played is the decoder
+                     * PTS of the run before, below the pipeline time that
+                     * shows how far the data got (timing_mp4_local: 2702,
+                     * 6058, then 86 ms, all in the first 0.3 s). Only in
+                     * the first second: a TS with a PTS wrap is ahead from
+                     * the start (ts_wrap 4798 ms 2.9 s after PLAY) */
+                    if (early && (pos_ms > played_ms + 10000 ||
+                                  (!in->live && played_ms < 1000 && pos_ms > played_ms + 1500)))
                     {
                         pos_ms = 0;
                     }
@@ -115,10 +139,25 @@ gint64 computePosition(const PosInputs *in, PosState *st)
              * time (1073 ms) */
             gint64 pb_ms = pipeline / POS_MSECOND;
             gint64 played_ms = st->first_play_at_ms ? now_ms - st->first_play_at_ms : 0;
-            pos_ms = (!st->dec_synced && st->seek_target_ms < 0 && played_ms < 3000 && pb_ms > played_ms + 2000) ? 0 : pb_ms;
+            /* also when the decoder had a time before: playbin3 gives none
+             * for a moment at the start, the pipeline then ramps with the
+             * download (Apple TS 1044 .. 11000 ms in 0.5 s, timing_mp4_local
+             * 6805 ms, then 90) */
+            gboolean early = st->seek_target_ms < 0 && played_ms < 3000 &&
+                             (st->first_play_at_ms || st->last_pos_ms <= 0);
+            pos_ms = (early && pb_ms > played_ms + 2000) ? 0 : pb_ms;
         }
     }
 
+    if (pos_ms >= 0 && in->live && st->last_pos_ms > pos_ms && st->last_pos_ms - pos_ms < 15000 &&
+        !st->seek_target_pending && !in->seek_busy && now_ms - st->seek_started_ms > 5000)
+    {
+        /* a live stream without a seek does not go back: the playlist stood
+         * still for 18 s (hlive_freeze), the decoder ran dry and came back
+         * 1.3 s lower (42088 -> 40833 ms); it stays until the time is
+         * there again */
+        pos_ms = st->last_pos_ms;
+    }
     if (pos_ms >= 0)
     {
         st->last_pos_ms = pos_ms;

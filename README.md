@@ -181,8 +181,9 @@ gstplayer2 <url or file> [options]
 | `-v <sink>`, `-a <sink>` | GStreamer video / audio sink instead of the image's |
 | `--start <s>` | start position in seconds (not for live streams); an invalid value stops with "Invalid --start value" |
 | `--playbin3` / `--playbin` | playbin3 / playbin (default); also `GSTPLAYER2_PLAYBIN3=1` / `=0` in the environment |
-| `--log <file>` | log file: every JSON line with the time and GStreamer's debug output (level 2 = warnings unless `-L` / `GST_DEBUG`); also `GSTPLAYER2_LOG=<file>`; stderr stays as it is |
+| `--log <file>` | log file (an absolute path of letters, digits, `/ . _ - +`): every JSON line with the time and GStreamer's debug output (level 2 = warnings unless `-L` / `GST_DEBUG`); also `GSTPLAYER2_LOG=<file>`; stderr stays as it is |
 | `-L <level>` | GStreamer debug level 0..9 as exteplayer3's `-L` (into the log file, without one on stderr) |
+| `-L LOG_TIME:1` / `:2` | as exteplayer3: the printed debug lines start with the local time (`HH:MM:SS.mmm`) / the seconds since the start of the system like the kernel log (`[ 1234.567890]`, to lay player and `dmesg` side by side; also the times of the log file); prints the start summary and the status line every 5 s on stdout. Other `-L KEY:VALUE` of exteplayer3 are taken and left |
 | `--key <kid>:<key>` | CENC content key, 32 hex digits each (repeatable; only `<key>` = for every KID), as exteplayer3; an invalid value stops with "Invalid --key value" |
 
 A front end should pass an option only when the player reports it (`GSTPLAYER_EXTENDED`, see below): an unknown
@@ -195,6 +196,21 @@ option stops gstplayer2 with its usage text.
 | `GSTPLAYER2_LOG=<file>` | as `--log <file>` |
 | `GSTPLAYER2_POS_DEBUG=1` | a `GST_WARNING` "position debug" line for every position query: state, decoder time, pipeline time, last position (for a position that stands or jumps) |
 | `GSTPLAYER2_CENC_DEBUG=1` | the encryption info of every CENC sample as `GST_WARNING` |
+| `GSTPLAYER2_LAST_LOG=<file>` | the file of the last lines instead of `/var/run/gstplayer2_last.log` (an absolute path as for `--log`) |
+| `GSTPLAYER2_PB3_DASH=1` | DASH with playbin3's dashdemux2 under `--playbin3` (by default DASH plays with the own DASH pipeline in both modes) |
+
+Logs for bug reports, as exteplayer3, without any option:
+
+- **The last lines:** the last 200 lines are kept in memory - the messages to the front end (not the `J` / `BR`
+  answers), GStreamer's warnings and errors, the start summary (player and GStreamer version, box model,
+  `/proc/stb/audio/ac3`, playbin or playbin3, the versions of the dvb sinks and the demuxers, the `GSTPLAYER2_*` /
+  `GST_DEBUG` environment, the arguments: URLs without their query, other values as `...`) and a status line every
+  5 s (position, decoder and pipeline time, paused / seeking / buffering). They are written to
+  `/var/run/gstplayer2_last.log` (mode 0600, no symlink followed) at the end of the process, on `SIGINT`, an
+  assertion in GStreamer (`SIGABRT`) and a crash (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`).
+- **HTTP errors** of GStreamer (a segment, a key, the stream), also without any debug level, as one line on stdout
+  `{"log":"gst: error: Not Found (404), URL: http://host/path/seg12.ts, ..."}` (URLs without their query, the same
+  text at most once in 5 s).
 
 | Exit code | When (as exteplayer3) |
 |---|---|
@@ -305,6 +321,7 @@ and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiv
 
 | Version | Changes |
 |---|---|
+| 10032 | logs for bug reports as exteplayer3: `-L LOG_TIME:1\|2`, the last 200 lines in `/var/run/gstplayer2_last.log` (also on a crash), start summary, status line, HTTP errors as `{"log":...}`; DASH with the own DASH pipeline under playbin3 too (dashdemux2 waited minutes for the live edge, a VOD did not end), `GSTPLAYER2_PB3_DASH=1` for dashdemux2; playbin3: the position from the stream time of the sink's segment (adaptivedemux2 adds 60 s: positions 60 / 66 s), the video track waits for its size; TS: a seek after tsdemux read a local file to its end goes through READY (the seek was lost: picture from 0 or standing); a DASH audio switch seeks to the nearest segment start (it replayed up to a segment); the subtitle list waits for the language tags; MP4 chapters (`chpl` / `chap`), the `seekms` answer, the length of a live stream; WebVTT in Matroska of GStreamer 1.28, the Dolby Vision profile, base64 keys; a live position does not go back; picture subtitles are not offered (as exteplayer3 without `-G`); the frame rate of the container wins over the decoder's guess (AVI MPEG-4 24 / 50 fps); start position: no time of the stream played before (the decoder's old PTS, the pipeline time that shows the download) |
 | 10031 | the multiqueue of decodebin capped at 8 MB (an https HLS with WebVTT grew to 187 MB and 106 % CPU, a Dolby Vision 4K60 HLS to 166 MB; now 66 / 64 MB); code: GStreamer >= 1.16 / GLib >= 2.44 checked at build time, `g_autoptr` / `g_autofree`, the position rules as a pure function (`position.c`) with a host unit test, the bus handler, `backend_play` and `main` split into functions, the per-stream state in one struct, exit codes as an enum, CI with `-O2` and stricter warnings |
 | 10030 | DASH: `PLAYING` once audio and video sink have their caps (the video sink started first and its first write blocked with the driver's AV sync: no picture and no position in about every second start); a multi-period MPD plays on with playbin3 from where it was; playbin3: position after a seek from the seek target, the codec of an HLS rendition without CODECS from the other renditions, the subtitle list waits for the demuxer's caps; positions at the start (no first subtitle cue, live time or raw PTS before the decoder's first time) and after a seek (the target until the decoder got there); code review: no deadlock of the log file with `-L` 5, a restart keeps the chosen audio / subtitle track and makes no second pipeline, an audio switch on DASH no longer loses the sound, `c` keeps a buffering pause, `p` before the open stays paused, `l` answers the length, `PLAYBACK_LENGTH` unasked only when it changed; CI: LeakSanitizer for the player's own code |
 | 10029 | as exteplayer3: exit code 11 for q while opening, 10 and `PLAYBACK_OPEN` sts -1 for an open that fails, `PLAYBACK_OPEN` sts 0; subtitle names `S_TEXT/SUBRIP` `/ASS` `/WEBVTT` `/MOV` `/EIA608`, languages ISO 639-2/B; WebVTT in Matroska / WebM, ASS without ssaparse, CEA-608 tracks of MOV / MP4 through the CC decoder; HLS audio names of `/tmp/gsthlsaudiometa.info`; HDR from the sink's `eventGammaChanged`; the early EOS of the dvb sinks waits for the decoder (ends after a seek, short files); no flush seek on an audio switch of live DASH; seeking unpause after a long pause (rtmp, ifdsrc); the video plane is blanked at the end (`GSTPLAYER2_NO_BLANK=1`); an assertion in GStreamer ends with `GST_ERROR` / `PLAYBACK_STOP` `abort` instead of a crash; `--log <file>` / `GSTPLAYER2_LOG` / `-L <level>`; an open with a server error (5xx) is retried (3 times); positions: no stale decoder time of the stream before at the start, no `J` unasked at the preroll, live HLS with WebVTT runs on (the text sink no longer drops the decoder time), DASH asks its video sink; track lines with only a new bitrate at most once a minute; `GSTPLAYER2_POS_DEBUG`; playbin3: closed captions (CC1), track names and AAC channels from the caps the sinks get, positions as with playbin |

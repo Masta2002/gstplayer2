@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10031
+VERSION = 10032
 FAILED = []
 
 
@@ -544,6 +544,25 @@ def test_log(tmp):
     check('log: no GStreamer debug lines on stderr', not gst_on_stderr, repr(gst_on_stderr[:2]))
 
 
+def test_last_lines(tmp):
+    # 10032: the last lines (start summary, messages without the J answers,
+    # status every 5 s) in a file at the end; -L LOG_TIME:2 is taken
+    last = os.path.join(tmp, 'last.log')
+    print('last lines: local MP4 file, -L LOG_TIME:2')
+    run = Run([os.path.join(MEDIA, 'a.mp4'), '-L', 'LOG_TIME:2'] + SYNC_SINKS, env={'GSTPLAYER2_LAST_LOG': last},
+              timeout=60, commands=[(1, 'j'), (1, 'q')])
+    common_checks('last', run)
+    text = open(last, encoding='utf-8', errors='replace').read() if os.path.exists(last) else ''
+    check('last: the file is written at the end', text.startswith('gstplayer2: the last'), text[:200])
+    check('last: start summary', 'start: gstplayer2 %d' % VERSION in text, text[:600])
+    check('last: the messages', 'PLAYBACK_PLAY' in text and 'PLAYBACK_STOP' in text,
+          'PLAY %s STOP %s\n%s' % ('PLAYBACK_PLAY' in text, 'PLAYBACK_STOP' in text, text[-3000:]))
+    check('last: no J answers', '{"J"' not in text, text[-800:])
+    check('last: a status line', 'status: position' in text, text[-800:])
+    check('last: LOG_TIME is no level (no GStreamer lines on stderr)',
+          not [line for line in run.lines if ' INFO ' in line or ' WARN ' in line], repr(run.lines[:3]))
+
+
 def test_cenc(tmp):
     # 10028: --key kid:key, the decryptor of the player; software decoders
     # behind it (SYNC_SINKS take only raw video / audio), so a wrong key
@@ -603,6 +622,7 @@ def main():
     test_controls(tmp, base)
     test_cenc(tmp)
     test_log(tmp)
+    test_last_lines(tmp)
     test_tracks_local(tmp)
     test_tracks_dash(tmp, base)
     test_tracks_ifd_live_mkv(tmp)

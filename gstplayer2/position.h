@@ -24,6 +24,7 @@ typedef struct
     gboolean playbin3;
     gboolean seek_busy;      /* a flush seek has not settled yet */
     gboolean ready;          /* the stream prerolled once */
+    gboolean live;           /* no length (live HLS / DASH) */
     gint64 now_us;           /* g_get_monotonic_time() */
 } PosInputs;
 

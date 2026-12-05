@@ -91,6 +91,54 @@ static gboolean Hex16(const char *s, size_t len, guint8 out[16])
     return 16 == n;
 }
 
+/*
+ * A KID or key as exteplayer3 takes it: 32 hex digits (a "0x" in front and
+ * UUID dashes allowed) or 16 bytes in base64 / base64url, with or without
+ * the "=" padding
+ */
+static gboolean Key16(const char *s, size_t len, guint8 out[16])
+{
+    char b64[25];
+    size_t i, n = 0;
+    gsize outLen = 0;
+    g_autofree guchar *dec = NULL;
+    if (len > 2 && '0' == s[0] && ('x' == s[1] || 'X' == s[1]))
+    {
+        return Hex16(s + 2, len - 2, out);
+    }
+    if (Hex16(s, len, out))
+    {
+        return TRUE;
+    }
+    /* base64: 22 characters of data, "==" at most */
+    while (len > 0 && '=' == s[len - 1])
+    {
+        --len;
+    }
+    if (22 != len)
+    {
+        return FALSE;
+    }
+    for (i = 0; i < len; ++i)
+    {
+        char c = s[i];
+        if ('-' == c) c = '+';
+        else if ('_' == c) c = '/';
+        else if (!g_ascii_isalnum(c) && '+' != c && '/' != c) return FALSE;
+        b64[n++] = c;
+    }
+    b64[n++] = '=';
+    b64[n++] = '=';
+    b64[n] = '\0';
+    dec = g_base64_decode(b64, &outLen);
+    if (!dec || 16 != outLen)
+    {
+        return FALSE;
+    }
+    memcpy(out, dec, 16);
+    return TRUE;
+}
+
 /* --key "kid:key" (or only "key"): FALSE when it is none */
 gboolean CencAddKey(const char *arg)
 {
@@ -105,14 +153,14 @@ gboolean CencAddKey(const char *arg)
     memset(k, 0, sizeof(*k));
     if (colon)
     {
-        if (!Hex16(arg, (size_t)(colon - arg), k->kid) || !Hex16(colon + 1, strlen(colon + 1), key))
+        if (!Key16(arg, (size_t)(colon - arg), k->kid) || !Key16(colon + 1, strlen(colon + 1), key))
         {
             return FALSE;
         }
     }
     else
     {
-        if (!Hex16(arg, strlen(arg), key))
+        if (!Key16(arg, strlen(arg), key))
         {
             return FALSE;
         }

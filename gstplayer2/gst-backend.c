@@ -99,6 +99,9 @@ static struct
     gchar *asink;
     gboolean subtitles;
 } g_play_args;
+/* doSeek / backend_seek_absolute_snap "after": 0 the keyframe before, 1 the
+ * one after, SEEK_SNAP_NEAREST the nearest */
+#define SEEK_SNAP_NEAREST 2
 static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean trick);
 static void seekDone(void);
 static gboolean dashSinksReady(void);
@@ -117,6 +120,17 @@ static void eosWaitTick(void);
 
 /* --start: seek there at the first preroll, before PLAYING (0: none) */
 static double g_start_sec = 0.0;
+
+/* tsdemux reading a local file: the dvb sinks take the whole file within a
+ * second, the demuxer is at EOS long before the picture. A flush seek after
+ * that finds no PCR any more: every PTS unknown, the stream plays on from
+ * where it was or stalls (all TS files with playbin, gstplayer of the image
+ * the same). Such a seek goes through READY - the demuxer scans the file
+ * again - and is done after the preroll, like --start */
+static gint g_ts_demux_eos = 0;
+static double g_ts_reseek_sec = -1.0;
+static int g_ts_reseek_after = 0;
+static gint g_ts_reseek_audio = -1;   /* playbin's current-audio before READY */
 
 /* c_l: the last chapter list (TOC), sent again on "cl" */
 static gchar *g_chapters_line = NULL;
@@ -264,18 +278,21 @@ static gboolean PosDebug(void)
 
 gchar *json_escape(const gchar *str)
 {
-    const guchar *p = NULL;
     GString *out = NULL;
+    size_t len;
+    size_t i;
 
     if (NULL == str)
     {
         return g_strdup("");
     }
 
-    out = g_string_sized_new(strlen(str) + 8);
-    for (p = (const guchar *) str; *p; ++p)
+    len = strlen(str);
+    out = g_string_sized_new(len + 8);
+    for (i = 0; i < len; ++i)
     {
-        switch (*p)
+        const guchar c = (guchar)str[i];
+        switch (c)
         {
             case '"':  g_string_append(out, "\\\""); break;
             case '\\': g_string_append(out, "\\\\"); break;
@@ -283,13 +300,13 @@ gchar *json_escape(const gchar *str)
             case '\r': g_string_append(out, "\\r"); break;
             case '\t': g_string_append(out, "\\t"); break;
             default:
-                if (*p < 0x20)
+                if (c < 0x20)
                 {
-                    g_string_append_printf(out, "\\u%04x", *p);
+                    g_string_append_printf(out, "\\u%04x", c);
                 }
                 else
                 {
-                    g_string_append_c(out, *p);
+                    g_string_append_c(out, (gchar)c);
                 }
                 break;
         }
@@ -795,6 +812,40 @@ static void mqCapBytes(GObject *mq, G_GNUC_UNUSED GParamSpec *pspec, G_GNUC_UNUS
     }
 }
 
+static GstPadProbeReturn tsEosProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, G_GNUC_UNUSED gpointer data)
+{
+    GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
+    if (event && GST_EVENT_TYPE(event) == GST_EVENT_EOS)
+    {
+        g_atomic_int_set(&g_ts_demux_eos, 1);
+    }
+    else if (event && GST_EVENT_TYPE(event) == GST_EVENT_FLUSH_STOP)
+    {
+        g_atomic_int_set(&g_ts_demux_eos, 0);
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+static void tsPadAdded(G_GNUC_UNUSED GstElement *element, GstPad *pad, G_GNUC_UNUSED gpointer data)
+{
+    if (GST_PAD_IS_SRC(pad))
+    {
+        gst_pad_add_probe(pad, (GstPadProbeType)(GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH),
+                          tsEosProbe, NULL, NULL);
+    }
+}
+
+/* playbin: the EOS of tsdemux (g_ts_demux_eos) */
+static void tsEosHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element,
+                      G_GNUC_UNUSED gpointer data)
+{
+    GstElementFactory *factory = gst_element_get_factory(element);
+    if (factory && !strcmp(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)), "tsdemux"))
+    {
+        g_signal_connect(element, "pad-added", G_CALLBACK(tsPadAdded), NULL);
+    }
+}
+
 static void mqCapHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element,
                       G_GNUC_UNUSED gpointer data)
 {
@@ -883,6 +934,183 @@ static void ChaptersFromToc(GstToc *toc)
     {
         g_string_free(out, TRUE);
     }
+}
+
+/* big endian, byte by byte (box fields are not aligned) */
+static guint64 Be32(const guint8 *p)
+{
+    return ((guint64)p[0] << 24) | ((guint64)p[1] << 16) | ((guint64)p[2] << 8) | p[3];
+}
+
+static guint64 Be64(const guint8 *p)
+{
+    return (Be32(p) << 32) | Be32(p + 4);
+}
+
+/* the payload of the first box "type" in buf[0..size) (no search inside) */
+static const guint8 *Mp4Box(const guint8 *buf, gsize size, const char *type, gsize *len)
+{
+    gsize pos = 0;
+    while (pos + 8 <= size)
+    {
+        guint64 bsz = Be32(buf + pos);
+        gsize hdr = 8;
+        if (1 == bsz && pos + 16 <= size)
+        {
+            bsz = Be64(buf + pos + 8);
+            hdr = 16;
+        }
+        else if (0 == bsz)
+        {
+            bsz = size - pos;
+        }
+        if (bsz < hdr || bsz > size - pos)
+        {
+            return NULL;
+        }
+        if (!memcmp(buf + pos + 4, type, 4))
+        {
+            *len = (gsize)bsz - hdr;
+            return buf + pos + hdr;
+        }
+        pos += (gsize)bsz;
+    }
+    return NULL;
+}
+
+/*
+ * MP4 / MOV chapters in a Nero "chpl" box (moov/udta, as FFmpeg writes them):
+ * qtdemux gives no TOC for them. Only a local file, only when no TOC came;
+ * the moov is read (at most 32 MB) wherever it is in the file.
+ */
+static void ChaptersFromMp4File(void)
+{
+    g_autofree gchar *path = NULL;
+    g_autofree guint8 *moov = NULL;
+    const guint8 *udta, *chpl;
+    gsize moovLen = 0, udtaLen = 0, chplLen = 0, pos;
+    GString *out;
+    FILE *f;
+    int n, i, version;
+    guint64 off = 0;
+    gint64 starts[256];
+    gchar *titles[256];
+
+    if (g_chapters_line || !g_is_local_file || !g_filename)
+    {
+        return;
+    }
+    path = g_str_has_prefix(g_filename, "file://") ? g_filename_from_uri(g_filename, NULL, NULL) : g_strdup(g_filename);
+    if (!path || !(g_str_has_suffix(path, ".mp4") || g_str_has_suffix(path, ".m4v") || g_str_has_suffix(path, ".m4a") ||
+                   g_str_has_suffix(path, ".mov") || g_str_has_suffix(path, ".MP4") || g_str_has_suffix(path, ".MOV")))
+    {
+        return;
+    }
+    f = fopen(path, "rb");
+    if (!f)
+    {
+        return;
+    }
+    for (;;)
+    {
+        guint8 h[16];
+        guint64 bsz;
+        gsize hdr = 8;
+        if (fseeko(f, (off_t)off, SEEK_SET) || 8 != fread(h, 1, 8, f))
+        {
+            break;
+        }
+        bsz = Be32(h);
+        if (1 == bsz)
+        {
+            if (8 != fread(h + 8, 1, 8, f))
+            {
+                break;
+            }
+            bsz = Be64(h + 8);
+            hdr = 16;
+        }
+        if (bsz < hdr)
+        {
+            break;
+        }
+        if (!memcmp(h + 4, "moov", 4))
+        {
+            if (bsz - hdr > 32 * 1024 * 1024)
+            {
+                break;
+            }
+            moovLen = (gsize)(bsz - hdr);
+            moov = g_malloc(moovLen);
+            if (moovLen != fread(moov, 1, moovLen, f))
+            {
+                moovLen = 0;
+            }
+            break;
+        }
+        off += bsz;
+    }
+    fclose(f);
+    udta = moovLen ? Mp4Box(moov, moovLen, "udta", &udtaLen) : NULL;
+    chpl = udta ? Mp4Box(udta, udtaLen, "chpl", &chplLen) : NULL;
+    if (!chpl || chplLen < 5)
+    {
+        return;
+    }
+    /* version, flags (3), with version 1 four more bytes, the count (1),
+     * then per chapter: start (u64, 100 ns), title length (1), title */
+    version = chpl[0];
+    pos = version ? 8 : 4;
+    if (pos >= chplLen)
+    {
+        return;
+    }
+    n = chpl[pos++];
+    for (i = 0; i < n && i < 256; ++i)
+    {
+        guint len;
+        if (pos + 9 > chplLen)
+        {
+            break;
+        }
+        starts[i] = (gint64)(Be64(chpl + pos) / 10000);
+        len = chpl[pos + 8];
+        pos += 9;
+        if (pos + len > chplLen)
+        {
+            break;
+        }
+        titles[i] = g_strndup((const gchar *)chpl + pos, len);
+        pos += len;
+    }
+    n = i;
+    if (n <= 0)
+    {
+        return;
+    }
+    if (g_duration <= 0 && g_gst_playbin)
+    {
+        gint64 d = 0;
+        if (gst_element_query_duration(g_gst_playbin, GST_FORMAT_TIME, &d) && d > 0)
+        {
+            g_duration = d;
+        }
+    }
+    out = g_string_new("{\"c_l\":[");
+    for (i = 0; i < n; ++i)
+    {
+        gint64 end = (i + 1 < n) ? starts[i + 1] : (g_duration > 0 ? (gint64)(g_duration / GST_MSECOND) : -1);
+        /* UTF-8 as FFmpeg writes it, else taken as Latin-1 */
+        g_autofree gchar *conv = g_utf8_validate(titles[i], -1, NULL) ? NULL :
+                                 g_convert(titles[i], -1, "UTF-8", "ISO-8859-1", NULL, NULL, NULL);
+        g_autofree gchar *escaped = json_escape(conv ? conv : (g_utf8_validate(titles[i], -1, NULL) ? titles[i] : ""));
+        g_string_append_printf(out, "%s{\"id\":%d,\"s\":%lld,\"e\":%lld,\"t\":\"%s\"}", i ? "," : "", i,
+                               (long long)starts[i], (long long)end, escaped);
+        g_free(titles[i]);
+    }
+    g_string_append(out, "]}");
+    g_chapters_line = g_string_free(out, FALSE);
+    fprintf(stderr, "%s\n", g_chapters_line);
 }
 
 void backend_send_chapters(void)
@@ -1180,8 +1408,34 @@ static void busOnAsyncDone(GstMessage *msg)
         g_autofree gchar *escapedFile = json_escape(g_filename ? g_filename : "");
         g_open_sent = TRUE;
         fprintf(stderr, "{\"PLAYBACK_OPEN\":{\"OutputName\":\"gstreamer\", \"file\":\"%s\", \"sts\":0}}\n", escapedFile);
+        ChaptersFromMp4File();
     }
-    if (g_ps.seek_busy)
+    if (g_ts_reseek_sec >= 0 && g_playback_info.isReady)
+    {
+        /* the TS seek through READY prerolled again: playing, then the
+         * seek itself (a flush seek of the paused preroll does not
+         * preroll again on every sink, as with --start) */
+        double sec = g_ts_reseek_sec;
+        g_ts_reseek_sec = -1.0;
+        if (g_ts_reseek_audio >= 0)
+        {
+            /* the stream chosen before (a<N>), not the first one again */
+            gint now = -1;
+            g_object_get(G_OBJECT(g_gst_playbin), "current-audio", &now, NULL);
+            if (now != g_ts_reseek_audio)
+            {
+                g_object_set(G_OBJECT(g_gst_playbin), "current-audio", g_ts_reseek_audio, NULL);
+            }
+            g_ts_reseek_audio = -1;
+        }
+        if (!g_ps.user_paused)
+        {
+            gst_element_set_state(g_gst_playbin, GST_STATE_PLAYING);
+        }
+        g_ps.seek_busy = FALSE;
+        doSeek((gint64)(sec * GST_SECOND), g_ts_reseek_after, FALSE);
+    }
+    else if (g_ps.seek_busy)
     {
         /* the flush seek prerolled: the next one may go */
         seekDone();
@@ -2018,8 +2272,10 @@ int dashSwitchAudio(int i)
     }
     else
     {
-        /* the new set was not linked, so dashdemux did not download it */
-        backend_seek_absolute(havePos ? posMs / 1000.0 : 0.0);
+        /* the new set was not linked, so dashdemux did not download it.
+         * To the nearest segment start: the one before replayed up to a
+         * segment (dashsw_2sets 7.6 -> 6.0 s with 2 s segments) */
+        backend_seek_absolute_snap(havePos ? posMs / 1000.0 : 0.0, SEEK_SNAP_NEAREST);
     }
     TracksMarkDirty();
     return 0;
@@ -2090,14 +2346,15 @@ int backend_add_key(const char *arg)
  * sink pad templates of the video and audio sink are added, plus the
  * subtitle formats subsink takes. A CEA-608 stream (MOV c608) as well:
  * without it decodebin3 looks for a caption decoder (missing plugin), the
- * stream never reaches subsink and CcStreamBuffer gets nothing.
+ * stream never reaches subsink and CcStreamBuffer gets nothing. WebVTT of
+ * Matroska / WebM comes as application/x-subtitle-unknown (no decoder).
  */
 static GstCaps *Pb3StopCaps(const gchar *videosink, const gchar *audiosink)
 {
     const gchar *names[2];
     GstCaps *caps = gst_caps_from_string("video/x-raw(ANY); audio/x-raw(ANY); text/x-raw(ANY); "
         "subpicture/x-dvb; subpicture/x-pgs; subpicture/x-dvd; video/x-dvd-subpicture; subpicture/x-xsub; "
-        "closedcaption/x-cea-608");
+        "closedcaption/x-cea-608; application/x-subtitle-unknown");
     int k;
     names[0] = pickFactory(videosink, "dreamvideosink", "dvbvideosink");
     names[1] = (audiosink && *audiosink) ? audiosink : "dvbaudiosink";
@@ -2152,6 +2409,8 @@ static gboolean hasFactory(const gchar *name)
 /* the state of the stream before: everything a new stream starts without */
 static void playStateReset(void)
 {
+    g_atomic_int_set(&g_ts_demux_eos, 0);
+    g_ts_reseek_sec = -1.0;
     TracksReset();
     CcReset();
     brDetach();
@@ -2161,11 +2420,21 @@ static void playStateReset(void)
 }
 
 /* playbin or playbin3 (on request, or a multi-period MPD after the DASH
- * pipeline met its next period) */
+ * pipeline met its next period). DASH plays with the own DASH pipeline in
+ * both modes: dashdemux2 (GStreamer 1.28) waits minutes for the live edge
+ * and does not end a VOD by itself; GSTPLAYER2_PB3_DASH=1 gives DASH to
+ * playbin3 again */
 static void choosePipeline(const gchar *filename)
 {
+    gboolean dash = isDashUri(filename);
+    const gchar *pb3Dash = g_getenv("GSTPLAYER2_PB3_DASH");
+    gboolean pb3 = (g_use_pb3 == 1);
+    if (pb3 && dash && !(pb3Dash && '1' == pb3Dash[0]))
+    {
+        pb3 = FALSE;
+    }
     g_is_pb3 = FALSE;
-    if (g_use_pb3 == 1 || (g_dash_pb3_fallback && isDashUri(filename)))
+    if (pb3 || (g_dash_pb3_fallback && dash))
     {
         if (hasFactory("playbin3"))
         {
@@ -2273,6 +2542,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         {
             /* playbin3 has no *-changed signals: stream collections instead */
             TracksConnectPlaybin(g_gst_playbin);
+            g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(tsEosHook), NULL);
         }
         if( strstr(filename, "://") )
         {
@@ -2367,17 +2637,17 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
                     /* ASS / SSA as the demuxer gives them (exteplayer3's
                      * S_TEXT/ASS, the dialogue fields are taken off here),
                      * a CEA-608 stream (MOV c608) for the caption decoder,
-                     * WebVTT in Matroska / WebM that matroskademux only
-                     * knows by its codec id. Not application/x-subtitle-vtt:
-                     * HLS / DASH give whole WebVTT documents, subparse
-                     * times their cues (X-TIMESTAMP-MAP) */
+                     * WebVTT in Matroska / WebM that matroskademux does not
+                     * know (application/x-subtitle-unknown, 1.28 without the
+                     * codec id: a structure with the id is no superset and
+                     * the stream was never linked). Not
+                     * application/x-subtitle-vtt: HLS / DASH give whole
+                     * WebVTT documents, subparse times their cues
+                     * (X-TIMESTAMP-MAP) */
                     g_autoptr(GstCaps) subcaps = gst_caps_from_string("text/plain; text/x-plain; text/x-raw; text/x-pango-markup; "
                         "application/x-ssa; application/x-ass; closedcaption/x-cea-608; "
-                        "subpicture/x-dvb; subpicture/x-pgs; subpicture/x-dvd; video/x-dvd-subpicture; subpicture/x-xsub");
-                    gst_caps_append_structure(subcaps, gst_structure_new("application/x-subtitle-unknown",
-                        "codec-id", G_TYPE_STRING, "D_WEBVTT/SUBTITLES", NULL));
-                    gst_caps_append_structure(subcaps, gst_structure_new("application/x-subtitle-unknown",
-                        "codec-id", G_TYPE_STRING, "S_TEXT/WEBVTT", NULL));
+                        "subpicture/x-dvb; subpicture/x-pgs; subpicture/x-dvd; video/x-dvd-subpicture; subpicture/x-xsub; "
+                        "application/x-subtitle-unknown");
                     g_object_set (G_OBJECT (g_subsink), "caps", subcaps, NULL);
                     /* the receiver times the subtitles: a synced sink blocks the
                      * text stream on cues far off the video clock (WebVTT of a
@@ -2708,7 +2978,12 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
     GstSeekFlags flags = g_seek_flags;
     gboolean result = FALSE;
 
-    if (after)
+    if (SEEK_SNAP_NEAREST == after)
+    {
+        /* the keyframe / segment start nearest to the position */
+        flags = (GstSeekFlags)(flags | GST_SEEK_FLAG_SNAP_NEAREST);
+    }
+    else if (after)
     {
         /* the keyframe at or after the position (exteplayer3 "ga") */
         flags = (GstSeekFlags)(flags | GST_SEEK_FLAG_SNAP_AFTER);
@@ -2722,11 +2997,25 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
     {
         time_nanoseconds = 0;
     }
-    result = gst_element_seek( g_gst_playbin, 1.0,
-                               GST_FORMAT_TIME,
-                               flags,
-                               GST_SEEK_TYPE_SET, time_nanoseconds,
-                               GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE );
+    if (!trick && g_is_local_file && isPlaybin() && g_atomic_int_get(&g_ts_demux_eos))
+    {
+        g_atomic_int_set(&g_ts_demux_eos, 0);
+        g_ts_reseek_sec = time_nanoseconds / (double)GST_SECOND;
+        g_ts_reseek_after = after;
+        g_object_get(G_OBJECT(g_gst_playbin), "current-audio", &g_ts_reseek_audio, NULL);
+        gst_element_set_state(g_gst_playbin, GST_STATE_READY);
+        result = (GST_STATE_CHANGE_FAILURE != gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED));
+        if (!result)
+        {
+            g_ts_reseek_sec = -1.0;
+        }
+    }
+    else
+    {
+        result = gst_element_seek(g_gst_playbin, 1.0, GST_FORMAT_TIME, flags,
+                                  GST_SEEK_TYPE_SET, time_nanoseconds,
+                                  GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE);
+    }
 
     memset(&g_eos_fix, 0, sizeof(g_eos_fix));
     if (result)
@@ -2905,6 +3194,40 @@ static void windTick(void)
         return;
     }
     doSeek(target * GST_MSECOND, 0, TRUE);
+}
+
+/* the status line of the log: the position last reported, the decoder time
+ * of the dvb sink, the pipeline position, the state; reads only, the
+ * position rules keep their state */
+void backend_log_status(char *buf, size_t size)
+{
+    gint64 pipeline = GST_CLOCK_TIME_NONE;
+    gint64 decoder = GST_CLOCK_TIME_NONE;
+    GstElement *sink = NULL;
+
+    if (g_gst_playbin && !gst_element_query_position(g_gst_playbin, GST_FORMAT_TIME, &pipeline))
+    {
+        pipeline = GST_CLOCK_TIME_NONE;
+    }
+    if (g_dvbVideoSink || g_dvbAudioSink)
+    {
+        sink = GST_ELEMENT(gst_object_ref(g_dvbVideoSink ? g_dvbVideoSink : g_dvbAudioSink));
+    }
+    if (sink)
+    {
+        if (g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(sink)))
+        {
+            g_signal_emit_by_name(sink, "get-decoder-time", &decoder);
+        }
+        gst_object_unref(sink);
+    }
+    snprintf(buf, size, "position %lld ms, decoder %lld ms, pipeline %lld ms, %s%s%s%s%s",
+             (long long)g_last_pos_ms,
+             (long long)(GST_CLOCK_TIME_IS_VALID(decoder) ? GST_TIME_AS_MSECONDS(decoder) : -1),
+             (long long)(GST_CLOCK_TIME_IS_VALID(pipeline) ? GST_TIME_AS_MSECONDS(pipeline) : -1),
+             isDashPipeline() ? "dash" : (isPlaybin3() ? "playbin3" : "playbin"),
+             g_playback_info.isPaused ? ", paused" : "", g_ps.seek_busy ? ", seeking" : "",
+             g_ps.buffering ? ", buffering" : "", g_ps.wind_speed ? ", winding" : "");
 }
 
 /* how long the main loop may wait for a command: shorter while winding */
@@ -3101,6 +3424,48 @@ static void dashSinksPlaying(void)
     }
 }
 
+/* playbin3: the decoder time of a dvb sink is the buffer time it got; the
+ * adaptive demuxers (hlsdemux2 / dashdemux2) put their segments 60 s further
+ * (segment start 62 s for the first fragment of a VOD) - the stream time of
+ * the sink's segment is the position. GST_CLOCK_TIME_NONE when it has none */
+static gint64 SinkStreamTime(GstElement *sink, gint64 decoder_time)
+{
+    gint64 out = GST_CLOCK_TIME_NONE;
+    g_autoptr(GstPad) pad = gst_element_get_static_pad(sink, "sink");
+    GstEvent *event = pad ? gst_pad_get_sticky_event(pad, GST_EVENT_SEGMENT, 0) : NULL;
+    if (event)
+    {
+        const GstSegment *segment = NULL;
+        gst_event_parse_segment(event, &segment);
+        if (segment && GST_FORMAT_TIME == segment->format)
+        {
+            /* also before the segment start: a seek lands on the keyframe
+             * before the target, the decoder shows it first (start5_hls:
+             * 60069 ms raw, start 65 s) - the stream time before the
+             * target, at least 0 */
+            guint64 t = GST_CLOCK_TIME_NONE;
+            int sign = gst_segment_to_stream_time_full(segment, GST_FORMAT_TIME, (guint64)decoder_time, &t);
+            if (sign > 0 && GST_CLOCK_TIME_IS_VALID(t))
+            {
+                out = (gint64)t;
+            }
+            else if (sign < 0)
+            {
+                out = 0;
+            }
+            if (PosDebug())
+            {
+                fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"segment debug\",\"raw\":%lld,\"start\":%lld,\"time\":%lld,\"base\":%lld,\"out\":%lld}}\n",
+                        (long long)GST_TIME_AS_MSECONDS(decoder_time), (long long)GST_TIME_AS_MSECONDS(segment->start),
+                        (long long)GST_TIME_AS_MSECONDS(segment->time), (long long)GST_TIME_AS_MSECONDS(segment->base),
+                        (long long)(out >= 0 ? GST_TIME_AS_MSECONDS(out) : -1));
+            }
+        }
+        gst_event_unref(event);
+    }
+    return out;
+}
+
 int backend_query_position(int64_t *mseconds)
 {
     gint64 pos_ms = -1;
@@ -3166,6 +3531,14 @@ int backend_query_position(int64_t *mseconds)
         {
             from_sink = TRUE;
             g_signal_emit_by_name(timeSink, "get-decoder-time", &decoder_time);
+            if (isPlaybin3() && GST_CLOCK_TIME_IS_VALID(decoder_time))
+            {
+                gint64 streamTime = SinkStreamTime(timeSink, decoder_time);
+                if (GST_CLOCK_TIME_IS_VALID(streamTime))
+                {
+                    decoder_time = streamTime;
+                }
+            }
             gst_object_unref(timeSink);
             /* EOS fix start */
             gint64 timestamp = getTimestamp();
@@ -3243,6 +3616,7 @@ int backend_query_position(int64_t *mseconds)
         in.playbin3 = isPlaybin3();
         in.seek_busy = g_ps.seek_busy;
         in.ready = g_playback_info.isReady ? TRUE : FALSE;
+        in.live = in.ready && noLength();
         in.now_us = g_get_monotonic_time();
         pos_ms = computePosition(&in, &ps);
         g_last_pos_ms = ps.last_pos_ms;
@@ -3290,7 +3664,10 @@ int backend_query_duration(double *length)
         return -1;
     }
     g_duration = duration;
-    tmpLength = duration / ((double) GST_SECOND);
+    /* a live stream answers -1 (GST_CLOCK_TIME_NONE): length 0, not -0.0
+     * (that stayed below length_sent's "nothing sent" and went out with
+     * every DURATION message of a live DASH) */
+    tmpLength = duration > 0 ? duration / ((double) GST_SECOND) : 0.0;
     if(!length)
     {
         /* unasked only when it changed: a live HLS posts a DURATION message

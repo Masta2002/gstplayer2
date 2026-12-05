@@ -64,8 +64,19 @@ int main(void)
          * pipeline 1 s */
         PosInputs in = playing(62084, 1000);
         PosState st = fresh();
-        expect("stale decoder time: the pipeline time", computePosition(&in, &st), 1000);
+        expect("stale decoder time: no more than played (0)", computePosition(&in, &st), 0);
         expect("stale: not synced yet", st.dec_synced, FALSE);
+    }
+    {
+        /* stalestart_nob: the decoder has the PTS of the run before, the
+         * pipeline time is the data in the sinks (1920 ms 0.2 s after PLAY):
+         * the time played */
+        PosInputs in = playing(95442717, 1920);
+        PosState st = fresh();
+        st.dec_wait_since_us = NOW_US - 200000;
+        expect("stale decoder, pipeline ahead: the time played", computePosition(&in, &st), 200);
+        in = playing(95442717, 150);
+        expect("stale decoder, pipeline behind: the pipeline time", computePosition(&in, &st), 150);
     }
     {
         /* ARD live: raw PTS for 200 ms, the pipeline even further */
@@ -82,7 +93,38 @@ int main(void)
         PosInputs in = playing(9000, 600000);
         PosState st = fresh();
         st.dec_synced = TRUE;
+        st.first_play_at_ms = NOW_MS - 10000;
         expect("decoder far behind the pipeline: the decoder", computePosition(&in, &st), 9000);
+    }
+    {
+        /* timing_mp4_local: the decoder PTS of the run before (2702 ms),
+         * below the pipeline (the data in the sinks), 0.2 s after PLAY */
+        PosInputs in = playing(2702, 4000);
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        st.first_play_at_ms = NOW_MS - 200;
+        expect("file, stale decoder below the pipeline: 0", computePosition(&in, &st), 0);
+        in.decoder_ns = MS(1200);
+        expect("file, 1.2 s after 0.2 s played: taken", computePosition(&in, &st), 1200);
+        st.first_play_at_ms = NOW_MS - 2800;
+        in.decoder_ns = MS(4798);
+        expect("file ahead after 1 s (ts_wrap): taken", computePosition(&in, &st), 4798);
+        st.first_play_at_ms = NOW_MS - 4000;
+        in.decoder_ns = MS(9000);
+        expect("file after 3 s: taken", computePosition(&in, &st), 9000);
+    }
+    {
+        /* ZDF live: the raw PTS before PLAYING (no first_play_at yet) */
+        PosInputs in = playing(10792952, 20000000);
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        in.live = TRUE;
+        expect("live raw PTS before PLAYING: 0", computePosition(&in, &st), 0);
+        in.decoder_ns = MS(1064);
+        expect("live 1064 ms: taken", computePosition(&in, &st), 1064);
+        in.live = FALSE;
+        in.decoder_ns = MS(9000);
+        expect("no PLAYING after a position came: taken", computePosition(&in, &st), 9000);
     }
     {
         /* a dvb sink before its first frame: far ahead of the pipeline */
@@ -131,7 +173,13 @@ int main(void)
         PosInputs in = playing(-1, 12000);
         PosState st = fresh();
         st.dec_synced = TRUE;
+        st.first_play_at_ms = NOW_MS - 10000;
         expect("no decoder time: the pipeline", computePosition(&in, &st), 12000);
+        st = fresh();
+        st.dec_synced = TRUE;
+        st.first_play_at_ms = NOW_MS - 300;
+        in.pipeline_ns = MS(6805);
+        expect("playbin3, no decoder time at the start, pipeline ramps: 0", computePosition(&in, &st), 0);
         st = fresh();
         st.first_play_at_ms = NOW_MS - 500;
         in.pipeline_ns = MS(7192947);
@@ -161,6 +209,38 @@ int main(void)
         PosState st = fresh();
         in.prerolled = FALSE;
         expect("not prerolled, no position yet: none", computePosition(&in, &st), -1);
+    }
+    {
+        /* hlive_freeze: the playlist stood still, the decoder came back
+         * 1.3 s lower (42088 -> 40833 ms) */
+        PosInputs in = playing(40833, 40833);
+        PosState st = fresh();
+        in.live = TRUE;
+        st.dec_synced = TRUE;
+        st.last_pos_ms = 42088;
+        expect("live, no seek: does not go back", computePosition(&in, &st), 42088);
+        in = playing(50168, 50168);
+        in.live = TRUE;
+        expect("live: on again once the time is there", computePosition(&in, &st), 50168);
+    }
+    {
+        /* the same on a stream with a length: the decoder time counts */
+        PosInputs in = playing(40833, 40833);
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        st.last_pos_ms = 42088;
+        expect("VOD: back is back", computePosition(&in, &st), 40833);
+    }
+    {
+        /* live, a seek back 3 s ago: the new time counts */
+        PosInputs in = playing(30000, 30000);
+        PosState st = fresh();
+        in.live = TRUE;
+        st.dec_synced = TRUE;
+        st.last_pos_ms = 40000;
+        st.seek_target_ms = 30000;
+        st.seek_started_ms = NOW_MS - 3000;
+        expect("live after a seek back: the new time", computePosition(&in, &st), 30000);
     }
     return g_failed;
 }
