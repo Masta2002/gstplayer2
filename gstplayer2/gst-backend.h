@@ -103,6 +103,8 @@ int  backend_set_playbin3(const int enable);
 void backend_send_chapters(void);
 int  backend_set_speed(const float speed);
 int  backend_poll_interval_ms(void);
+/* the status line of the log (position, decoder and pipeline time, ...) */
+void backend_log_status(char *buf, size_t size);
 int  backend_pause(void);
 int  backend_resume(void);
 int  backend_query_position(int64_t *ms);
