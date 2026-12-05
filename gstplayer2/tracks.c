@@ -205,6 +205,14 @@ guint TracksFrameRate(const GstStructure *str)
 
 /* --- the track details exteplayer3 v188 reports, from caps and tags --- */
 
+/* E-AC-3 with an AC-3 core: ac3parse tags it "AC-3 (ATSC A/52)" (its first
+ * frame), the caps (gst-backend.c Ac3ParseCapsProbe) say E-AC-3 */
+static gboolean Eac3TaggedAc3(const GstStructure *s, const gchar *codec)
+{
+    return (s && codec && gst_structure_has_name(s, "audio/x-eac3") && strstr(codec, "AC-3") &&
+            !strstr(codec, "E-AC-3")) ? TRUE : FALSE;
+}
+
 static gchar *TagString(GstTagList *tags, const gchar *tag)
 {
     gchar *v = NULL;
@@ -1404,6 +1412,11 @@ static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks, int *unknown
              * ("MPEG-4 AAC" for audio/mpeg mpegversion 4, like the parser tag) */
             codec = gst_pb_utils_get_codec_description(caps);
         }
+        if (codec && type == GST_STREAM_TYPE_AUDIO && Eac3TaggedAc3(str, codec))
+        {
+            g_free(codec);
+            codec = gst_pb_utils_get_codec_description(caps);
+        }
         SetStr(&(t->Name), lang ? lang : "und");
         SetStr(&(t->Encoding), (type == GST_STREAM_TYPE_VIDEO || !codec) ? (str ? gst_structure_get_name(str) : "unknown") : codec);
         if (type == GST_STREAM_TYPE_TEXT && (str || codec))
@@ -1885,7 +1898,10 @@ static void FillAudioTracks(void)
         {
             if (gst_tag_list_get_string(tags, GST_TAG_AUDIO_CODEC, &g_codec))
             {
-                SetStr(&(track->Encoding), (char *)g_codec);
+                if (!Eac3TaggedAc3(caps ? gst_caps_get_structure(caps, 0) : NULL, g_codec))
+                {
+                    SetStr(&(track->Encoding), (char *)g_codec);
+                }
                 g_free(g_codec);
             }
             if (gst_tag_list_get_string(tags, GST_TAG_LANGUAGE_CODE, &g_lang))

@@ -2562,15 +2562,11 @@ static GstPadProbeReturn Ac3ParseCapsProbe(G_GNUC_UNUSED GstPad *pad, GstPadProb
     {
         return GST_PAD_PROBE_OK;
     }
-    /* in pull mode (a local raw file behind typefind) the sink pad gets no
-     * caps event: then the caps of the pad it pulls from */
+    /* only with a caps event over the link (push mode, a demuxer in front):
+     * a raw file pulled through typefind stays AC-3 - as E-AC-3 the sink
+     * never reached its end there */
     sinkPad = gst_element_get_static_pad(GST_ELEMENT(data), "sink");
     inCaps = sinkPad ? gst_pad_get_current_caps(sinkPad) : NULL;
-    if (!inCaps && sinkPad)
-    {
-        g_autoptr(GstPad) peer = gst_pad_get_peer(sinkPad);
-        inCaps = peer ? gst_pad_get_current_caps(peer) : NULL;
-    }
     if (!inCaps || gst_caps_is_empty(inCaps) ||
         !gst_structure_has_name(gst_caps_get_structure(inCaps, 0), "audio/x-eac3"))
     {
