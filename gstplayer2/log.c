@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <gst/gst.h>
@@ -115,9 +116,72 @@ void LogRingAdd(const char *fmt, ...)
     va_end(vl);
 }
 
+/* "name 0x<hex>" into buf (async-signal-safe), the length */
+static size_t LogHex(char *buf, const char *name, unsigned long v)
+{
+    static const char digits[] = "0123456789abcdef";
+    size_t n = 0;
+    int shift;
+    while (*name)
+    {
+        buf[n++] = *name++;
+    }
+    buf[n++] = ' ';
+    buf[n++] = '0';
+    buf[n++] = 'x';
+    for (shift = (int)(sizeof(v) * 8) - 4; shift >= 0; shift -= 4)
+    {
+        buf[n++] = digits[(v >> shift) & 0xF];
+    }
+    buf[n++] = ' ';
+    return n;
+}
+
+/* the crash registers and the memory map: the place of the crash offline
+ * (addr2line -e <module> <pc - module start>) - the unwinder of backtrace()
+ * stops at the signal frame on ARM */
+static void LogCrashPlace(int fd, const siginfo_t *si, const void *ucv)
+{
+    char line[160];
+    size_t n = 0;
+    char buf[1024];
+    ssize_t r;
+    ssize_t unused = 0;
+    int maps;
+    const ucontext_t *uc = (const ucontext_t *)ucv;
+    n += LogHex(line + n, "fault", si ? (unsigned long)si->si_addr : 0);
+#if defined(__arm__)
+    n += LogHex(line + n, "pc", uc ? uc->uc_mcontext.arm_pc : 0);
+    n += LogHex(line + n, "lr", uc ? uc->uc_mcontext.arm_lr : 0);
+#elif defined(__x86_64__)
+    n += LogHex(line + n, "pc", uc ? (unsigned long)uc->uc_mcontext.gregs[REG_RIP] : 0);
+#elif defined(__aarch64__)
+    n += LogHex(line + n, "pc", uc ? (unsigned long)uc->uc_mcontext.pc : 0);
+    n += LogHex(line + n, "lr", uc ? (unsigned long)uc->uc_mcontext.regs[30] : 0);
+#elif defined(__mips__)
+    n += LogHex(line + n, "pc", uc ? (unsigned long)uc->uc_mcontext.pc : 0);
+#else
+    (void)uc;
+#endif
+    line[n++] = '\n';
+    unused = write(fd, "registers: ", 11);
+    unused = write(fd, line, n);
+    maps = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (maps >= 0)
+    {
+        unused = write(fd, "maps:\n", 6);
+        while ((r = read(maps, buf, sizeof(buf))) > 0)
+        {
+            unused = write(fd, buf, (size_t)r);
+        }
+        close(maps);
+    }
+    (void)unused;
+}
+
 /* async-signal-safe: open / write / close only, no lock (crash handler) */
 /* the ring into the file; bt: the call stack after it (crash signal) */
-static void LogRingWriteBt(const char *head, gboolean bt)
+static void LogRingWriteBt(const char *head, gboolean bt, const siginfo_t *si, const void *uc)
 {
     unsigned int count = g_ring_count;
     unsigned int i = count > LOG_RING_LINES ? count - LOG_RING_LINES : 0;
@@ -143,6 +207,7 @@ static void LogRingWriteBt(const char *head, gboolean bt)
         int n = backtrace(frames, (int)(sizeof(frames) / sizeof(frames[0])));
         unused = write(fd, "backtrace:\n", 11);
         backtrace_symbols_fd(frames, n, fd);
+        LogCrashPlace(fd, si, uc);
     }
     close(fd);
     (void)unused;
@@ -150,7 +215,7 @@ static void LogRingWriteBt(const char *head, gboolean bt)
 
 void LogRingWrite(const char *head)
 {
-    LogRingWriteBt(head, FALSE);
+    LogRingWriteBt(head, FALSE, NULL, NULL);
 }
 
 static void LogRingAtExit(void)
@@ -163,9 +228,9 @@ static void LogRingAtExit(void)
     g_mutex_unlock(&g_ring_lock);
 }
 
-static void LogCrash(int sig)
+static void LogCrash(int sig, siginfo_t *si, void *uc)
 {
-    LogRingWriteBt("gstplayer2: the last lines, ended by a crash signal (see the kernel log)\n", TRUE);
+    LogRingWriteBt("gstplayer2: the last lines, ended by a crash signal (see the kernel log)\n", TRUE, si, uc);
     (void)sig;
     /* SA_RESETHAND: the default action ends the process when the fault
      * comes again */
@@ -258,8 +323,8 @@ void LogInit(void)
         stderr = err;
     }
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = LogCrash;
-    sa.sa_flags = SA_RESETHAND;
+    sa.sa_sigaction = LogCrash;
+    sa.sa_flags = SA_RESETHAND | SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     for (i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i)
     {

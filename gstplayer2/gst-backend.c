@@ -1942,6 +1942,64 @@ static GstPadProbeReturn dashVideoCapsProbe(G_GNUC_UNUSED GstPad *pad, GstPadPro
     return GST_PAD_PROBE_OK;
 }
 
+/* the sink pad template of a (new) sink takes these caps */
+static gboolean dashSinkTakes(GstElement *sink, GstCaps *caps)
+{
+    g_autoptr(GstPad) pad = gst_element_get_static_pad(sink, "sink");
+    g_autoptr(GstCaps) tmpl = pad ? gst_pad_get_pad_template_caps(pad) : NULL;
+    return tmpl ? gst_caps_can_intersect(tmpl, caps) : TRUE;
+}
+
+/* "decoder ! audioconvert ! audioresample" in a bin with ghost pads, for an
+ * audio codec the hardware sink does not take; NULL: no decoder */
+static GstElement *dashAudioDecoder(GstCaps *caps)
+{
+    GList *all = gst_element_factory_list_get_elements(GST_ELEMENT_FACTORY_TYPE_DECODER |
+                                                       GST_ELEMENT_FACTORY_TYPE_MEDIA_AUDIO, GST_RANK_MARGINAL);
+    GList *fit = gst_element_factory_list_filter(all, caps, GST_PAD_SINK, FALSE);
+    GstElement *dec = NULL;
+    GstElement *bin = NULL;
+    GstElement *conv = NULL;
+    GstElement *res = NULL;
+    fit = g_list_sort(fit, gst_plugin_feature_rank_compare_func);
+    if (fit)
+    {
+        dec = gst_element_factory_create(GST_ELEMENT_FACTORY(fit->data), NULL);
+    }
+    gst_plugin_feature_list_free(fit);
+    gst_plugin_feature_list_free(all);
+    conv = gst_element_factory_make("audioconvert", NULL);
+    res = gst_element_factory_make("audioresample", NULL);
+    if (!dec || !conv || !res)
+    {
+        /* floating references: sunk, then dropped */
+        GstElement *made[] = { dec, conv, res };
+        guint i;
+        for (i = 0; i < G_N_ELEMENTS(made); ++i)
+        {
+            if (made[i])
+            {
+                gst_object_unref(gst_object_ref_sink(made[i]));
+            }
+        }
+        return NULL;
+    }
+    bin = gst_bin_new(NULL);
+    gst_bin_add_many(GST_BIN(bin), dec, conv, res, NULL);
+    if (!gst_element_link_many(dec, conv, res, NULL))
+    {
+        gst_object_unref(gst_object_ref_sink(bin));
+        return NULL;
+    }
+    {
+        g_autoptr(GstPad) in = gst_element_get_static_pad(dec, "sink");
+        g_autoptr(GstPad) out = gst_element_get_static_pad(res, "src");
+        gst_element_add_pad(bin, gst_ghost_pad_new("sink", in));
+        gst_element_add_pad(bin, gst_ghost_pad_new("src", out));
+    }
+    return bin;
+}
+
 /*
  * parsebin exposed the elementary stream of a linked adaptation set: add the
  * sink for it. Sinks exist only for streams the MPD really has, so a
@@ -2013,6 +2071,18 @@ static void dashParsedPadAdded(GstElement *parsebin, GstPad *pad, gpointer data)
                 g_autoptr(GstCaps) fcaps = gst_caps_from_string("audio/mpeg,mpegversion=4,framed=true,stream-format=raw");
                 filter = gst_element_factory_make("capsfilter", NULL);
                 g_object_set(G_OBJECT(filter), "caps", fcaps, NULL);
+            }
+        }
+        if (!isVideo && !filter && !dashSinkTakes(sink, caps))
+        {
+            /* Opus / Vorbis / FLAC (WebM DASH): decoded, as playbin does */
+            filter = dashAudioDecoder(caps);
+            if (!filter)
+            {
+                gst_object_unref(gst_object_ref_sink(sink));
+                g_clear_pointer(&locker, g_mutex_locker_free);
+                GST_ELEMENT_ERROR(parsebin, CORE, MISSING_PLUGIN, ("DASH: no decoder for %s", media), (NULL));
+                return;
             }
         }
 
@@ -2325,12 +2395,64 @@ static GstElement* createDashPlaybackPipeline(const gchar* uri, const gchar *vid
     return pipeline;
 }
 
+/* E-AC-3 sync frame at d: its length in bytes, 0 when it is none (bsid 11..16;
+ * AC-3 is left to GStreamer's own typefinder) */
+static guint Eac3FrameLen(const guint8 *d)
+{
+    guint bsid = d[5] >> 3;
+    if (0x0B != d[0] || 0x77 != d[1] || bsid <= 10 || bsid > 16)
+    {
+        return 0;
+    }
+    return ((((guint)d[2] & 0x07) << 8) | d[3]) * 2 + 2;
+}
+
+/* a raw E-AC-3 file (.eac3 / .ec3): GStreamer's ac3 typefinder gave up on
+ * one with Atmos (JOC: an independent and a dependent substream per frame)
+ * - "could not determine type". Four sync frames in a row, within the
+ * first 4 KB */
+static void Eac3TypeFind(GstTypeFind *tf, gpointer data)
+{
+    guint64 off;
+    (void)data;
+    for (off = 0; off < 4096; ++off)
+    {
+        const guint8 *d = gst_type_find_peek(tf, off, 6);
+        guint64 pos = off;
+        int frames = 0;
+        if (!d)
+        {
+            return;
+        }
+        while (frames < 4)
+        {
+            const guint8 *f = gst_type_find_peek(tf, pos, 6);
+            guint len = f ? Eac3FrameLen(f) : 0;
+            if (!len)
+            {
+                break;
+            }
+            pos += len;
+            ++frames;
+        }
+        if (4 == frames)
+        {
+            gst_type_find_suggest_simple(tf, GST_TYPE_FIND_MAXIMUM, "audio/x-eac3", "framed", G_TYPE_BOOLEAN, FALSE, NULL);
+            return;
+        }
+    }
+}
+
 void backend_init(int *argc, char **argv[], const int sfd)
 {
     g_sfd = sfd;
     gst_init(argc, argv);
     /* --key: the CENC decryptor for decodebin / parsebin */
     CencRegister();
+    {
+        g_autoptr(GstCaps) caps = gst_caps_new_empty_simple("audio/x-eac3");
+        gst_type_find_register(NULL, "gstplayer2-eac3", GST_RANK_PRIMARY + 1, Eac3TypeFind, "eac3,ec3", caps, NULL, NULL);
+    }
 }
 
 /* --key kid:key (ClearKey), before backend_init */
@@ -2379,6 +2501,47 @@ static GstCaps *Pb3StopCaps(const gchar *videosink, const gchar *audiosink)
 }
 
 /* playbin3: -M for hlsdemux2 / dashdemux2 (and the legacy demuxers) */
+/* ac3parse in playbin3's parsebin negotiates before its source pad is
+ * linked: no peer, so it took the first caps of its template, audio/x-ac3,
+ * and an E-AC-3 7.1 stream reached the sink as its AC-3 5.1 core. Unlinked,
+ * the caps query is answered with E-AC-3 first (the dvb audio sink takes
+ * both, as with playbin). */
+static GstPadProbeReturn Ac3ParseCapsProbe(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    GstQuery *query = GST_PAD_PROBE_INFO_QUERY(info);
+    GstCaps *filter = NULL;
+    (void)data;
+    if (!query || GST_QUERY_CAPS != GST_QUERY_TYPE(query) || gst_pad_is_linked(pad))
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    gst_query_parse_caps(query, &filter);
+    {
+        g_autoptr(GstCaps) pref = gst_caps_from_string("audio/x-eac3; audio/x-ac3");
+        g_autoptr(GstCaps) res = filter ? gst_caps_intersect_full(pref, filter, GST_CAPS_INTERSECT_FIRST)
+                                        : gst_caps_ref(pref);
+        gst_query_set_caps_result(query, res);
+    }
+    return GST_PAD_PROBE_HANDLED;
+}
+
+/* deep-element-added of playbin3 and of the DASH pipeline (parsebin) */
+static void Ac3ParseHook(GstBin *bin, GstBin *subBin, GstElement *element, gpointer data)
+{
+    GstElementFactory *factory = gst_element_get_factory(element);
+    (void)bin;
+    (void)subBin;
+    (void)data;
+    if (factory && !strcmp(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)), "ac3parse"))
+    {
+        g_autoptr(GstPad) src = gst_element_get_static_pad(element, "src");
+        if (src)
+        {
+            gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM, Ac3ParseCapsProbe, NULL, NULL);
+        }
+    }
+}
+
 static void Pb3ElementAdded(GstBin *bin, GstBin *subBin, GstElement *element, gpointer data)
 {
     (void)bin;
@@ -2456,6 +2619,7 @@ static int playDash(const gchar *filename, const gchar *videosink, const gchar *
 {
     g_gst_playbin = createDashPlaybackPipeline(filename, videosink, audiosink);
     if (!g_gst_playbin) return -1;
+    g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(Ac3ParseHook), NULL);
     if (g_ptr_http_header_fields)
     {
         g_autoptr(GstElement) dashsrc = gst_bin_get_by_name(GST_BIN(g_gst_playbin), "dashsrc");
@@ -2535,6 +2699,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         /* no NATIVE_AUDIO (like playbin): audio decoded in software (Vorbis
          * gives F32) still needs audioconvert in front of dvbaudiosink */
         g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(Pb3ElementAdded), NULL);
+        g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(Ac3ParseHook), NULL);
     }
     if(g_gst_playbin)
     {
