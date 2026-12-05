@@ -62,7 +62,18 @@ gint64 computePosition(const PosInputs *in, PosState *st)
                  * (7194 s), the decoder then said 89 ms */
                 gint64 pb_ms = pipeline / POS_MSECOND;
                 gint64 played_ms = st->dec_wait_since_us ? (in->now_us - st->dec_wait_since_us) / 1000 : 0;
-                pos_ms = (st->seek_target_pending || st->seek_target_ms >= 0 || pb_ms <= played_ms + 2000) ? pb_ms : 0;
+                if (st->seek_target_pending || st->seek_target_ms >= 0)
+                {
+                    pos_ms = pb_ms;
+                }
+                else
+                {
+                    /* no more than the time played: the pipeline time is how
+                     * far the data got into the sinks, 2000 .. 4680 ms in the
+                     * first 0.2 s (stalestart_nob: J 1920 ms on a file
+                     * from 0) */
+                    pos_ms = (pb_ms <= played_ms + 2000) ? MIN(pb_ms, played_ms) : 0;
+                }
             }
             /* far apart: wrong only when the decoder is ahead (the value a
              * dvb sink gives before its first frame); far behind is the

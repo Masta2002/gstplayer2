@@ -64,8 +64,19 @@ int main(void)
          * pipeline 1 s */
         PosInputs in = playing(62084, 1000);
         PosState st = fresh();
-        expect("stale decoder time: the pipeline time", computePosition(&in, &st), 1000);
+        expect("stale decoder time: no more than played (0)", computePosition(&in, &st), 0);
         expect("stale: not synced yet", st.dec_synced, FALSE);
+    }
+    {
+        /* stalestart_nob: the decoder has the PTS of the run before, the
+         * pipeline time is the data in the sinks (1920 ms 0.2 s after PLAY):
+         * the time played */
+        PosInputs in = playing(95442717, 1920);
+        PosState st = fresh();
+        st.dec_wait_since_us = NOW_US - 200000;
+        expect("stale decoder, pipeline ahead: the time played", computePosition(&in, &st), 200);
+        in = playing(95442717, 150);
+        expect("stale decoder, pipeline behind: the pipeline time", computePosition(&in, &st), 150);
     }
     {
         /* ARD live: raw PTS for 200 ms, the pipeline even further */
