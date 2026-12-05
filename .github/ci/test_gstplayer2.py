@@ -610,7 +610,7 @@ def test_hls_cenc(tmp, base):
         check('%s: ends by itself' % name, not run.timed_out, run.dump())
         missing = [line for line in run.lines if 'GST_MISSING_PLUGIN' in line]
         check('%s: the decryptor is plugged (no missing plugin)' % name, not missing, repr(missing[:2]))
-        check('%s: fragments read from the server' % name, paths.count('/enc.mp4') >= 3, repr(paths[:12]))
+        check('%s: fragments read from the server' % name, len([p for p in paths if p.startswith('/hlscenc/seg_')]) >= 2, repr(paths[:12]))
         if key_file:
             check('%s: the key file fetched' % name, '/hlscenc/cenc.key' in paths, repr(paths[:12]))
         noinfo = any('without encryption info' in w.get('msg', '') for w in run.events('GST_WARNING'))

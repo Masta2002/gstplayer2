@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""HLS fMP4 playlists over the fragments of enc.mp4 (CENC, fragmented) by
-byte range, behind #EXT-X-KEY:METHOD=SAMPLE-AES as exteplayer3 takes them:
+"""HLS fMP4 playlists over the fragments of enc.mp4 (CENC, fragmented) as
+files of their own (the test server has no Range requests), behind
+#EXT-X-KEY:METHOD=SAMPLE-AES as exteplayer3 takes them:
   hlscenc/file.m3u8   key file by URI (cenc.key, the 16 key bytes)
   hlscenc/kid.m3u8    URI="keys://<kid>=<key>"
   hlscenc/master.m3u8 a master playlist over file.m3u8
@@ -42,15 +43,20 @@ def main():
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, 'cenc.key'), 'wb') as f:
         f.write(bytes.fromhex(key))
+    with open(os.path.join(out, 'init.mp4'), 'wb') as f:
+        f.write(data[:init_end])
+    for n, (off, length) in enumerate(frags):
+        with open(os.path.join(out, 'seg_%d.m4s' % n), 'wb') as f:
+            f.write(data[off:off + length])
     dur = 4.0 / len(frags)
 
     def playlist(name, key_uri):
         lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:%d' % (int(dur) + 1),
                  '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-PLAYLIST-TYPE:VOD',
                  '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="%s"' % key_uri,
-                 '#EXT-X-MAP:URI="../enc.mp4",BYTERANGE="%d@0"' % init_end]
-        for off, length in frags:
-            lines += ['#EXTINF:%.3f,' % dur, '#EXT-X-BYTERANGE:%d@%d' % (length, off), '../enc.mp4']
+                 '#EXT-X-MAP:URI="init.mp4"']
+        for n in range(len(frags)):
+            lines += ['#EXTINF:%.3f,' % dur, 'seg_%d.m4s' % n]
         lines.append('#EXT-X-ENDLIST')
         with open(os.path.join(out, name), 'w') as f:
             f.write('\n'.join(lines) + '\n')
