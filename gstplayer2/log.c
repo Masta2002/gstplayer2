@@ -207,22 +207,14 @@ static ssize_t LogErrWrite(G_GNUC_UNUSED void *cookie, const char *buf, size_t s
  * only the characters of a plain file name - copied into out */
 static gboolean LogPathCopy(char *out, size_t size, const char *path)
 {
-    size_t i;
+    static const char allowed[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+";
     size_t n = path ? strlen(path) : 0;
-    if (n < 2 || n >= size || '/' != path[0] || strstr(path, "/../") || g_str_has_suffix(path, "/.."))
+    if (n < 2 || n >= size || '/' != path[0] || strstr(path, "/../") || g_str_has_suffix(path, "/..") ||
+        strspn(path, allowed) != n)
     {
         return FALSE;
     }
-    for (i = 0; i < n; ++i)
-    {
-        char c = path[i];
-        if (!g_ascii_isalnum(c) && '/' != c && '.' != c && '_' != c && '-' != c && '+' != c)
-        {
-            return FALSE;
-        }
-        out[i] = c;
-    }
-    out[n] = '\0';
+    snprintf(out, size, "%s", path);
     return TRUE;
 }
 
