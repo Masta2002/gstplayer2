@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10032
+VERSION = 10033
 FAILED = []
 
 
@@ -593,6 +593,30 @@ def test_cenc(tmp):
           run.returncode != 0, run.dump())
 
 
+def test_hls_cenc(tmp, base):
+    # 10033: keys in the HLS playlist (exteplayer3's SAMPLE-AES URIs): the
+    # player takes them and plays the playlists through its proxy without
+    # the KEY lines; the fragments come straight from the server
+    for name, path, key_file in (('hls-cenc-file', 'hlscenc/file.m3u8', True),
+                                 ('hls-cenc-kid', 'hlscenc/kid.m3u8', False),
+                                 ('hls-cenc-master', 'hlscenc/master.m3u8', True)):
+        print('HLS CENC: %s' % path)
+        with REQUESTS_LOCK:
+            del REQUESTS[:]
+        run = Run(['%s/%s' % (base, path)] + SYNC_SINKS, timeout=60)
+        with REQUESTS_LOCK:
+            paths = [p for p, _ in REQUESTS]
+        check('%s: no crash' % name, run.returncode is not None and run.returncode >= 0, run.dump())
+        check('%s: ends by itself' % name, not run.timed_out, run.dump())
+        missing = [line for line in run.lines if 'GST_MISSING_PLUGIN' in line]
+        check('%s: the decryptor is plugged (no missing plugin)' % name, not missing, repr(missing[:2]))
+        check('%s: fragments read from the server' % name, paths.count('/enc.mp4') >= 3, repr(paths[:12]))
+        if key_file:
+            check('%s: the key file fetched' % name, '/hlscenc/cenc.key' in paths, repr(paths[:12]))
+        lengths = [e.get('length', 0) for e in run.events('PLAYBACK_LENGTH')]
+        check('%s: duration reported' % name, any(3.0 < length < 5.0 for length in lengths), repr(lengths))
+
+
 def test_mpd_in_query(tmp, base):
     print('HLS URL with ".mpd" in the query (must not use the DASH pipeline)')
     run = Run(['%s/hls/index.m3u8?src=file.mpd' % base] + SINKS, timeout=60)
@@ -621,6 +645,7 @@ def main():
     test_playbin3(tmp, base)
     test_controls(tmp, base)
     test_cenc(tmp)
+    test_hls_cenc(tmp, base)
     test_log(tmp)
     test_last_lines(tmp)
     test_tracks_local(tmp)

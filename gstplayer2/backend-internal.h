@@ -67,6 +67,8 @@ gboolean isPlaybin3(void);
 gboolean isDashPipeline(void);
 /* DASH pipeline: play another audio adaptation set */
 int dashSwitchAudio(int i);
+/* the -H fields (and ssl-strict off) for an http source */
+void gstApplyHttpHeaders(GstElement *element);
 
 /* ---- tracks.c ---- */
 
@@ -137,5 +139,12 @@ guint AudioInfoAacChannels(const GstStructure *s);
 
 gboolean CencAddKey(const char *arg);
 gboolean CencRegister(void);
+
+/* ---- drmprep.c ---- */
+
+/* keys of the MPD / HLS playlists; the URI to play instead or NULL */
+gchar *DrmPrepare(const gchar *uri);
+/* WebM video in the last MPD: no Representation switches */
+gboolean DrmMpdWebm(void);
 
 #endif

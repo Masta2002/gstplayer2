@@ -504,7 +504,7 @@ static gboolean isConfigurableHttpSrc(GstElement *element)
  * DASH pipeline's source and every http source adaptive demuxers
  * (hlsdemux, dashdemux) create for playlists, fragments and keys.
  */
-static void gstApplyHttpHeaders(GstElement *element)
+void gstApplyHttpHeaders(GstElement *element)
 {
     g_autoptr(GstStructure) extraHeaders = NULL;
     StrPair_t **headerField = NULL;
@@ -2351,6 +2351,17 @@ int dashSwitchAudio(int i)
     return 0;
 }
 
+/* WebM DASH: one Representation for the whole play (DrmMpdWebm) */
+static void dashFixRate(GstElement *demux)
+{
+    GParamSpec *ps = DrmMpdWebm() ? g_object_class_find_property(G_OBJECT_GET_CLASS(demux), "connection-speed") : NULL;
+    if (ps && G_TYPE_UINT == ps->value_type)
+    {
+        /* kbit/s: the best Representation the -M limit leaves */
+        g_object_set(G_OBJECT(demux), "connection-speed", (guint)1000000, NULL);
+    }
+}
+
 static GstElement* createDashPlaybackPipeline(const gchar* uri, const gchar *videosink, const gchar *audiosink)
 {
     GstElement *pipeline = gst_pipeline_new("dash-player");
@@ -2381,6 +2392,7 @@ static GstElement* createDashPlaybackPipeline(const gchar* uri, const gchar *vid
     {
         g_object_set(G_OBJECT(demux), "max-video-width", (guint)g_dash.maxWidth, "max-video-height", (guint)g_dash.maxHeight, NULL);
     }
+    dashFixRate(demux);
 
     gst_bin_add_many(GST_BIN(pipeline), src, demux, NULL);
     if (!gst_element_link(src, demux))
@@ -2397,20 +2409,40 @@ static GstElement* createDashPlaybackPipeline(const gchar* uri, const gchar *vid
 
 /* E-AC-3 sync frame at d: its length in bytes, 0 when it is none (bsid 11..16;
  * AC-3 is left to GStreamer's own typefinder) */
-static guint Eac3FrameLen(const guint8 *d)
+/* AC-3 frame sizes in 16-bit words, per frmsizecod / 2, for 48 / 44.1 / 32 kHz */
+static const guint16 g_ac3_words[3][19] = {
+    { 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1152, 1280 },
+    { 69, 87, 104, 121, 139, 174, 208, 243, 278, 348, 417, 487, 557, 696, 835, 975, 1114, 1253, 1393 },
+    { 96, 120, 144, 168, 192, 240, 288, 336, 384, 480, 576, 672, 768, 960, 1152, 1344, 1536, 1728, 1920 },
+};
+
+/* the length of the (E-)AC-3 sync frame at d (6 bytes), 0 if none;
+ * *eac3 TRUE for an E-AC-3 frame */
+static guint Ac3FrameLen(const guint8 *d, gboolean *eac3)
 {
     guint bsid = d[5] >> 3;
-    if (0x0B != d[0] || 0x77 != d[1] || bsid <= 10 || bsid > 16)
+    if (0x0B != d[0] || 0x77 != d[1] || bsid > 16)
     {
         return 0;
     }
-    return ((((guint)d[2] & 0x07) << 8) | d[3]) * 2 + 2;
+    *eac3 = bsid > 10;
+    if (*eac3)
+    {
+        return ((((guint)d[2] & 0x07) << 8) | d[3]) * 2 + 2;
+    }
+    if (bsid > 8 || (d[4] >> 6) > 2 || (d[4] & 0x3F) > 37)
+    {
+        return 0;
+    }
+    /* 44.1 kHz: odd frmsizecod one word more */
+    return (g_ac3_words[d[4] >> 6][(d[4] & 0x3F) >> 1] + ((1 == (d[4] >> 6)) ? (d[4] & 1) : 0)) * 2;
 }
 
 /* a raw E-AC-3 file (.eac3 / .ec3): GStreamer's ac3 typefinder gave up on
- * one with Atmos (JOC: an independent and a dependent substream per frame)
- * - "could not determine type". Four sync frames in a row, within the
- * first 4 KB */
+ * one with Atmos / 7.1 (an AC-3 core or E-AC-3 independent frame, then
+ * E-AC-3 dependent frames) - "could not determine type". Six sync frames in
+ * a row within the first 4 KB, at least one of them E-AC-3; plain AC-3 is
+ * left to GStreamer's own typefinder */
 static void Eac3TypeFind(GstTypeFind *tf, gpointer data)
 {
     guint64 off;
@@ -2420,22 +2452,25 @@ static void Eac3TypeFind(GstTypeFind *tf, gpointer data)
         const guint8 *d = gst_type_find_peek(tf, off, 6);
         guint64 pos = off;
         int frames = 0;
+        gboolean anyEac3 = FALSE;
         if (!d)
         {
             return;
         }
-        while (frames < 4)
+        while (frames < 6)
         {
             const guint8 *f = gst_type_find_peek(tf, pos, 6);
-            guint len = f ? Eac3FrameLen(f) : 0;
+            gboolean eac3 = FALSE;
+            guint len = f ? Ac3FrameLen(f, &eac3) : 0;
             if (!len)
             {
                 break;
             }
+            anyEac3 |= eac3;
             pos += len;
             ++frames;
         }
-        if (4 == frames)
+        if (6 == frames && anyEac3)
         {
             gst_type_find_suggest_simple(tf, GST_TYPE_FIND_MAXIMUM, "audio/x-eac3", "framed", G_TYPE_BOOLEAN, FALSE, NULL);
             return;
@@ -2501,28 +2536,39 @@ static GstCaps *Pb3StopCaps(const gchar *videosink, const gchar *audiosink)
 }
 
 /* playbin3: -M for hlsdemux2 / dashdemux2 (and the legacy demuxers) */
-/* ac3parse in playbin3's parsebin negotiates before its source pad is
- * linked: no peer, so it took the first caps of its template, audio/x-ac3,
- * and an E-AC-3 7.1 stream reached the sink as its AC-3 5.1 core. Unlinked,
- * the caps query is answered with E-AC-3 first (the dvb audio sink takes
- * both, as with playbin). */
-static GstPadProbeReturn Ac3ParseCapsProbe(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+/* ac3parse names its output after the first frame: E-AC-3 whose independent
+ * substream is an AC-3 core (bsid 6, 7.1 / Atmos as E-AC-3 dependent frames)
+ * left it as audio/x-ac3 with the dependent frames still in the stream, the
+ * sink took it as AC-3 and played the 5.1 core. Input E-AC-3 stays E-AC-3. */
+static GstPadProbeReturn Ac3ParseCapsProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, gpointer data)
 {
-    GstQuery *query = GST_PAD_PROBE_INFO_QUERY(info);
-    GstCaps *filter = NULL;
-    (void)data;
-    if (!query || GST_QUERY_CAPS != GST_QUERY_TYPE(query) || gst_pad_is_linked(pad))
+    GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
+    GstCaps *caps = NULL;
+    g_autoptr(GstPad) sinkPad = NULL;
+    g_autoptr(GstCaps) inCaps = NULL;
+    GstCaps *out;
+    if (!ev || GST_EVENT_CAPS != GST_EVENT_TYPE(ev))
     {
         return GST_PAD_PROBE_OK;
     }
-    gst_query_parse_caps(query, &filter);
+    gst_event_parse_caps(ev, &caps);
+    if (!caps || gst_caps_is_empty(caps) || !gst_structure_has_name(gst_caps_get_structure(caps, 0), "audio/x-ac3"))
     {
-        g_autoptr(GstCaps) pref = gst_caps_from_string("audio/x-eac3; audio/x-ac3");
-        g_autoptr(GstCaps) res = filter ? gst_caps_intersect_full(pref, filter, GST_CAPS_INTERSECT_FIRST)
-                                        : gst_caps_ref(pref);
-        gst_query_set_caps_result(query, res);
+        return GST_PAD_PROBE_OK;
     }
-    return GST_PAD_PROBE_HANDLED;
+    sinkPad = gst_element_get_static_pad(GST_ELEMENT(data), "sink");
+    inCaps = sinkPad ? gst_pad_get_current_caps(sinkPad) : NULL;
+    if (!inCaps || gst_caps_is_empty(inCaps) ||
+        !gst_structure_has_name(gst_caps_get_structure(inCaps, 0), "audio/x-eac3"))
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    out = gst_caps_copy(caps);
+    gst_structure_set_name(gst_caps_get_structure(out, 0), "audio/x-eac3");
+    GST_PAD_PROBE_INFO_DATA(info) = gst_event_new_caps(out);
+    gst_caps_unref(out);
+    gst_event_unref(ev);
+    return GST_PAD_PROBE_OK;
 }
 
 /* deep-element-added of playbin3 and of the DASH pipeline (parsebin) */
@@ -2537,7 +2583,7 @@ static void Ac3ParseHook(GstBin *bin, GstBin *subBin, GstElement *element, gpoin
         g_autoptr(GstPad) src = gst_element_get_static_pad(element, "src");
         if (src)
         {
-            gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM, Ac3ParseCapsProbe, NULL, NULL);
+            gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, Ac3ParseCapsProbe, element, NULL);
         }
     }
 }
@@ -2547,6 +2593,10 @@ static void Pb3ElementAdded(GstBin *bin, GstBin *subBin, GstElement *element, gp
     (void)bin;
     (void)subBin;
     (void)data;
+    if (g_str_has_prefix(GST_OBJECT_NAME(element), "dashdemux"))
+    {
+        dashFixRate(element);
+    }
     if (g_dash.maxWidth > 0 && g_dash.maxHeight > 0 &&
         g_object_class_find_property(G_OBJECT_GET_CLASS(element), "max-video-width") &&
         g_object_class_find_property(G_OBJECT_GET_CLASS(element), "max-video-height"))
@@ -2671,6 +2721,21 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
     GstPlayFlags flags = g_playbin_flags;
     gboolean live_datagram = g_str_has_prefix(filename, "udp://") || g_str_has_prefix(filename, "rtp://");
 
+    {
+        /* keys in the MPD / HLS playlists; HLS CENC then plays through the
+         * playlist proxy. A restart passes the proxy URI: kept, not freed */
+        static gchar *s_prepared = NULL;
+        gchar *prepared = DrmPrepare(filename);
+        if (prepared)
+        {
+            gchar *old = s_prepared;
+            s_prepared = prepared;
+            filename = prepared;
+            g_filename = filename;
+            g_free(old);
+        }
+    }
+
     choosePipeline(filename);
 
     /* playbin auto-plug stalls the HW video sink on MPEG-DASH/fMP4
@@ -2708,6 +2773,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
             /* playbin3 has no *-changed signals: stream collections instead */
             TracksConnectPlaybin(g_gst_playbin);
             g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(tsEosHook), NULL);
+            g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(Ac3ParseHook), NULL);
         }
         if( strstr(filename, "://") )
         {

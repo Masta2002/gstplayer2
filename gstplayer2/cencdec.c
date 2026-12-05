@@ -454,9 +454,16 @@ static void gst2_cenc_dec_init(Gst2CencDec *self)
 /* after gst_init, only with keys: decodebin then plugs it for CENC */
 gboolean CencRegister(void)
 {
+    g_autoptr(GstElementFactory) known = NULL;
     if (0 == g_nkeys)
     {
         return FALSE;
+    }
+    /* also later, for keys a playlist brings: once */
+    known = gst_element_factory_find("gst2cencdec");
+    if (known)
+    {
+        return TRUE;
     }
     return gst_element_register(NULL, "gst2cencdec", GST_RANK_PRIMARY + 100, gst2_cenc_dec_get_type());
 }
