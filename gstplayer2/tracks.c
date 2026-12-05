@@ -4,6 +4,7 @@
  */
 #include "backend-internal.h"
 #include "cea608.h"
+#include "mkvflags.h"
 
 #include <gst/tag/tag.h>
 
@@ -470,12 +471,35 @@ static gchar *VideoExtra(const GstStructure *s, GstTagList *tags)
                            parN, parD, hdr, epr, bd, TagBitrate(tags), g_atomic_int_get(&g_bitstream_dv), primaries, transfer);
 }
 
-/* ",\"f\":0,\"t\":..": GStreamer has no forced flag of its own */
-static gchar *SubtitleExtra(GstTagList *tags)
+/* the forced flags of the subtitle tracks of a local MKV (mkvflags.c) */
+#define SUB_FORCED_MAX 64
+static guint8 g_sub_forced[SUB_FORCED_MAX];
+static int g_sub_forced_num = 0;
+
+void TracksForcedFromFile(const char *path)
+{
+    int n = -1;
+    g_sub_forced_num = 0;
+    if (path)
+    {
+        g_autofree gchar *low = g_ascii_strdown(path, -1);
+        if (g_str_has_suffix(low, ".mkv") || g_str_has_suffix(low, ".mka") || g_str_has_suffix(low, ".mks") ||
+            g_str_has_suffix(low, ".webm"))
+        {
+            n = MkvSubtitleForcedFile(path, g_sub_forced, SUB_FORCED_MAX);
+        }
+    }
+    g_sub_forced_num = n > 0 ? n : 0;
+}
+
+/* ",\"f\":..,\"t\":..": GStreamer has no forced flag of its own - from the
+ * MKV file; idx: the subtitle track in stream order */
+static gchar *SubtitleExtra(GstTagList *tags, int idx)
 {
     g_autofree gchar *title = TagString(tags, GST_TAG_TITLE);
     g_autofree gchar *et = json_escape(title ? title : "");
-    return g_strdup_printf(",\"f\":0,\"t\":\"%s\"", et);
+    int forced = (idx >= 0 && idx < g_sub_forced_num) ? g_sub_forced[idx] : 0;
+    return g_strdup_printf(",\"f\":%d,\"t\":\"%s\"", forced, et);
 }
 
 /* the dvb video sink reported the gamma of the decoded picture */
@@ -852,6 +876,7 @@ void TracksReset(void)
     AudioInfoReset();
     g_audio_switch_deferred = -2;
     g_text_switch_deferred = -2;
+    g_sub_forced_num = 0;
     int i;
     for (i = 0; i < TRACK_LINE_NUM; ++i)
     {
@@ -1393,7 +1418,7 @@ static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks, int *unknown
         }
         else if (type == GST_STREAM_TYPE_TEXT)
         {
-            t->Extra = SubtitleExtra(tags);
+            t->Extra = SubtitleExtra(tags, i);
         }
         else if (str)
         {
@@ -2102,7 +2127,7 @@ static void FillSubtitlesTracks(void)
         {
             ++untagged;
         }
-        track->Extra = SubtitleExtra((tags && GST_IS_TAG_LIST(tags)) ? tags : NULL);
+        track->Extra = SubtitleExtra((tags && GST_IS_TAG_LIST(tags)) ? tags : NULL, i);
         if (tags && GST_IS_TAG_LIST(tags))
         {
             if (gst_tag_list_get_string(tags, GST_TAG_SUBTITLE_CODEC, &g_codec))

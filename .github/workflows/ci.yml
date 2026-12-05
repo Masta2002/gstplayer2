@@ -63,6 +63,13 @@ jobs:
             $(pkg-config --cflags --libs glib-2.0) -o "$RUNNER_TEMP/test_position"
           "$RUNNER_TEMP/test_position"
 
+      - name: unit test of the Matroska forced flags (no GStreamer)
+        run: |
+          gcc -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -I gstplayer2 \
+            gstplayer2/mkvflags.c .github/ci/test_mkvflags.c \
+            $(pkg-config --cflags --libs glib-2.0) -o "$RUNNER_TEMP/test_mkvflags"
+          "$RUNNER_TEMP/test_mkvflags"
+
       - name: build gst-ifdsrc (autotools, like the gst-ifdsrc recipe)
         working-directory: gst-ifdsrc
         run: |

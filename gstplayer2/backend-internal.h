@@ -81,6 +81,8 @@ extern int g_video_idx;
 extern int g_subtitle_idx;
 
 void TracksReset(void);
+/* a local file: the forced flags of its MKV subtitle tracks (none: NULL) */
+void TracksForcedFromFile(const char *path);
 void TracksRefresh(void);
 void TracksPoll(void);
 void TracksStartRetries(void);

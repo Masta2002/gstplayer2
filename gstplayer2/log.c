@@ -26,6 +26,7 @@
  */
 #define _GNU_SOURCE /* fopencookie */
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -115,7 +116,8 @@ void LogRingAdd(const char *fmt, ...)
 }
 
 /* async-signal-safe: open / write / close only, no lock (crash handler) */
-void LogRingWrite(const char *head)
+/* the ring into the file; bt: the call stack after it (crash signal) */
+static void LogRingWriteBt(const char *head, gboolean bt)
 {
     unsigned int count = g_ring_count;
     unsigned int i = count > LOG_RING_LINES ? count - LOG_RING_LINES : 0;
@@ -132,8 +134,23 @@ void LogRingWrite(const char *head)
         unused = write(fd, line, strlen(line));
         unused = write(fd, "\n", 1);
     }
+    if (bt)
+    {
+        /* module(+offset): addr2line -e <module> <offset> on a build with
+         * symbols; backtrace() was called once in LogInit, so libgcc is
+         * loaded and nothing is allocated here */
+        void *frames[48];
+        int n = backtrace(frames, (int)(sizeof(frames) / sizeof(frames[0])));
+        unused = write(fd, "backtrace:\n", 11);
+        backtrace_symbols_fd(frames, n, fd);
+    }
     close(fd);
     (void)unused;
+}
+
+void LogRingWrite(const char *head)
+{
+    LogRingWriteBt(head, FALSE);
 }
 
 static void LogRingAtExit(void)
@@ -148,7 +165,7 @@ static void LogRingAtExit(void)
 
 static void LogCrash(int sig)
 {
-    LogRingWrite("gstplayer2: the last lines, ended by a crash signal (see the kernel log)\n");
+    LogRingWriteBt("gstplayer2: the last lines, ended by a crash signal (see the kernel log)\n", TRUE);
     (void)sig;
     /* SA_RESETHAND: the default action ends the process when the fault
      * comes again */
@@ -249,6 +266,12 @@ void LogInit(void)
         sigaction(signals[i], &sa, NULL);
     }
     atexit(LogRingAtExit);
+    {
+        /* loads libgcc's unwinder now: in the crash handler it must not
+         * allocate */
+        void *frame[1];
+        (void)backtrace(frame, 1);
+    }
 }
 
 /* "-L KEY:VALUE" as exteplayer3; TRUE when it was one */

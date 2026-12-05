@@ -2582,6 +2582,12 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         {
             g_object_set(g_gst_playbin, "buffer-size", (gint)0, NULL);
             g_is_local_file = TRUE;
+            {
+                /* the forced flags of MKV subtitle tracks (no GStreamer tag) */
+                g_autofree gchar *path = g_str_has_prefix(filename, "file://") ? g_filename_from_uri(filename, NULL, NULL)
+                                                                                : g_strdup(filename);
+                TracksForcedFromFile(path);
+            }
         }
 
         {
