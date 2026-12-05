@@ -613,8 +613,15 @@ def test_hls_cenc(tmp, base):
         check('%s: fragments read from the server' % name, paths.count('/enc.mp4') >= 3, repr(paths[:12]))
         if key_file:
             check('%s: the key file fetched' % name, '/hlscenc/cenc.key' in paths, repr(paths[:12]))
+        noinfo = any('without encryption info' in w.get('msg', '') for w in run.events('GST_WARNING'))
+        if noinfo:
+            # qtdemux before 1.28: no CENC sample info, the play stops at the
+            # first fragment (as test_cenc); the receiver checks the rest
+            print('  [note] qtdemux of this GStreamer gives no CENC sample info: playback not checked here')
+            continue
         lengths = [e.get('length', 0) for e in run.events('PLAYBACK_LENGTH')]
-        check('%s: duration reported' % name, any(3.0 < length < 5.0 for length in lengths), repr(lengths))
+        check('%s: duration reported' % name, any(3.0 < length < 5.0 for length in lengths),
+              repr(lengths) + '\n' + run.dump())
 
 
 def test_mpd_in_query(tmp, base):
