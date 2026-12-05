@@ -243,6 +243,13 @@ static gboolean HlsIsCenc(const gchar *text)
     return key;
 }
 
+/* the playlist needs the proxy: CENC fMP4, or an AES-128 key given as
+ * "key://<hex>" (hlsdemux cannot fetch that) */
+static gboolean HlsNeedsProxy(const gchar *text)
+{
+    return HlsIsCenc(text) || strstr(text, "URI=\"key://") != NULL;
+}
+
 /* ---- the playlist proxy ---- */
 
 static gchar *ProxyUrl(const gchar *origin)
@@ -264,6 +271,26 @@ static gchar *ProxyUrl(const gchar *origin)
     return g_strdup_printf("http://127.0.0.1:%u/p/%u.m3u8", g_px_port, i);
 }
 
+/* "key://<32 hex>" of an AES-128 KEY line: the 16 bytes */
+static gboolean HexKey(const gchar *hex, gsize len, guint8 out[16])
+{
+    if (32 != len)
+    {
+        return FALSE;
+    }
+    for (int i = 0; i < 16; ++i)
+    {
+        int hi = g_ascii_xdigit_value(hex[2 * i]);
+        int lo = g_ascii_xdigit_value(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0)
+        {
+            return FALSE;
+        }
+        out[i] = (guint8)(hi << 4 | lo);
+    }
+    return TRUE;
+}
+
 /* URI="..." of a tag made absolute (or a proxy URL for a playlist) */
 static void TagUri(GString *out, const gchar *line, const gchar *base, gboolean playlist)
 {
@@ -278,6 +305,18 @@ static void TagUri(GString *out, const gchar *line, const gchar *base, gboolean 
     }
     a += 5;
     uri = g_strndup(a, (gsize)(e - a));
+    if (g_str_has_prefix(line, "#EXT-X-KEY:") && g_str_has_prefix(uri, "key://"))
+    {
+        /* exteplayer3's key in the playlist: hlsdemux fetches it from the proxy */
+        guint8 key[16];
+        if (HexKey(uri + 6, strlen(uri + 6), key))
+        {
+            g_string_append_len(out, line, a - line);
+            g_string_append_printf(out, "http://127.0.0.1:%u/k/%s", g_px_port, uri + 6);
+            g_string_append(out, e);
+            return;
+        }
+    }
     if (!strstr(uri, "://") || g_str_has_prefix(uri, "http"))
     {
         abs = gst_uri_join_strings(base, uri);
@@ -362,15 +401,15 @@ static gchar *HlsRewrite(const gchar *text, const gchar *base, gboolean takeKeys
     return g_string_free(out, FALSE);
 }
 
-static void ProxyReply(GOutputStream *os, const gchar *status, const gchar *body)
+static void ProxyReply(GOutputStream *os, const gchar *status, const gchar *type, const void *body, gsize len)
 {
-    g_autofree gchar *head = g_strdup_printf("HTTP/1.1 %s\r\nContent-Type: application/vnd.apple.mpegurl\r\n"
+    g_autofree gchar *head = g_strdup_printf("HTTP/1.1 %s\r\nContent-Type: %s\r\n"
                                              "Content-Length: %" G_GSIZE_FORMAT "\r\nCache-Control: no-cache\r\n"
-                                             "Connection: close\r\n\r\n", status, body ? strlen(body) : 0);
+                                             "Connection: close\r\n\r\n", status, type, body ? len : 0);
     g_output_stream_write_all(os, head, strlen(head), NULL, NULL, NULL);
-    if (body)
+    if (body && len)
     {
-        g_output_stream_write_all(os, body, strlen(body), NULL, NULL, NULL);
+        g_output_stream_write_all(os, body, len, NULL, NULL, NULL);
     }
 }
 
@@ -394,7 +433,21 @@ static gpointer ProxyClient(gpointer data)
             break;
         }
     }
-    if (req && 1 == sscanf(req, "GET /p/%u.m3u8", &idx))
+    if (req && g_str_has_prefix(req, "GET /k/"))
+    {
+        /* the key of an AES-128 "key://<hex>" line (HlsRewrite) */
+        guint8 key[16];
+        const gchar *hex = req + 7;
+        if (HexKey(hex, strspn(hex, "0123456789abcdefABCDEF"), key))
+        {
+            ProxyReply(os, "200 OK", "application/octet-stream", key, sizeof(key));
+        }
+        else
+        {
+            ProxyReply(os, "404 Not Found", "text/plain", NULL, 0);
+        }
+    }
+    else if (req && 1 == sscanf(req, "GET /p/%u.m3u8", &idx))
     {
         g_mutex_lock(&g_px_lock);
         if (idx < g_px_origin->len)
@@ -403,15 +456,19 @@ static gpointer ProxyClient(gpointer data)
         }
         g_mutex_unlock(&g_px_lock);
     }
-    if (!origin)
+    if (req && g_str_has_prefix(req, "GET /k/"))
     {
-        ProxyReply(os, "404 Not Found", NULL);
+        /* answered above */
+    }
+    else if (!origin)
+    {
+        ProxyReply(os, "404 Not Found", "text/plain", NULL, 0);
     }
     else
     {
         g_autofree gchar *text = Fetch(origin, NULL);
         g_autofree gchar *body = text ? HlsRewrite(text, origin, TRUE) : NULL;
-        ProxyReply(os, body ? "200 OK" : "502 Bad Gateway", body);
+        ProxyReply(os, body ? "200 OK" : "502 Bad Gateway", "application/vnd.apple.mpegurl", body, body ? strlen(body) : 0);
     }
     g_object_unref(din);
     g_io_stream_close(G_IO_STREAM(conn), NULL, NULL);
@@ -559,12 +616,12 @@ gchar *DrmPrepare(const gchar *uri)
             {
                 const gchar *m = g_ptr_array_index(media, i);
                 g_autofree gchar *text = m ? Fetch(m, NULL) : NULL;
-                cenc = text && HlsIsCenc(text);
+                cenc = text && HlsNeedsProxy(text);
             }
         }
         else if (top)
         {
-            cenc = HlsIsCenc(top);
+            cenc = HlsNeedsProxy(top);
         }
         if (cenc && ProxyStart())
         {
@@ -577,7 +634,7 @@ gchar *DrmPrepare(const gchar *uri)
                 g_autofree gchar *rm = text ? HlsRewrite(text, m, TRUE) : NULL;
             }
             play = ProxyUrl(uri);
-            LogDiag("drm: HLS CENC through the playlist proxy %s", play);
+            LogDiag("drm: HLS keys through the playlist proxy %s", play);
         }
     }
     if (KeysNew() != before)
