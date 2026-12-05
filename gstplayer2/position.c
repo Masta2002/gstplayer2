@@ -101,7 +101,10 @@ gint64 computePosition(const PosInputs *in, PosState *st)
                      * 1064 ms - far ahead of the time played in the first
                      * 3 s, while this stream had no seek: 0 */
                     gint64 played_ms = st->first_play_at_ms ? now_ms - st->first_play_at_ms : 0;
-                    gboolean early = st->seek_target_ms < 0 && played_ms < 3000;
+                    /* before PLAYING only while no position came yet: a
+                     * PLAYING that never comes must not hold it at 0 */
+                    gboolean early = st->seek_target_ms < 0 && played_ms < 3000 &&
+                                     (st->first_play_at_ms || st->last_pos_ms <= 0);
                     /* also before PLAYING (no first_play_at yet): ZDF live
                      * gave 10792952 ms 2.8 s after PLAYBACK_PLAY, then 96.
                      * A file from the start without a seek: a time more

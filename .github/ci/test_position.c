@@ -119,6 +119,9 @@ int main(void)
         expect("live raw PTS before PLAYING: 0", computePosition(&in, &st), 0);
         in.decoder_ns = MS(1064);
         expect("live 1064 ms: taken", computePosition(&in, &st), 1064);
+        in.live = FALSE;
+        in.decoder_ns = MS(9000);
+        expect("no PLAYING after a position came: taken", computePosition(&in, &st), 9000);
     }
     {
         /* a dvb sink before its first frame: far ahead of the pipeline */
