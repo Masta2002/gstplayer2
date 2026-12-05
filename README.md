@@ -181,7 +181,7 @@ gstplayer2 <url or file> [options]
 | `-v <sink>`, `-a <sink>` | GStreamer video / audio sink instead of the image's |
 | `--start <s>` | start position in seconds (not for live streams); an invalid value stops with "Invalid --start value" |
 | `--playbin3` / `--playbin` | playbin3 / playbin (default); also `GSTPLAYER2_PLAYBIN3=1` / `=0` in the environment |
-| `--log <file>` | log file: every JSON line with the time and GStreamer's debug output (level 2 = warnings unless `-L` / `GST_DEBUG`); also `GSTPLAYER2_LOG=<file>`; stderr stays as it is |
+| `--log <file>` | log file (an absolute path of letters, digits, `/ . _ - +`): every JSON line with the time and GStreamer's debug output (level 2 = warnings unless `-L` / `GST_DEBUG`); also `GSTPLAYER2_LOG=<file>`; stderr stays as it is |
 | `-L <level>` | GStreamer debug level 0..9 as exteplayer3's `-L` (into the log file, without one on stderr) |
 | `-L LOG_TIME:1` / `:2` | as exteplayer3: the printed debug lines start with the local time (`HH:MM:SS.mmm`) / the seconds since the start of the system like the kernel log (`[ 1234.567890]`, to lay player and `dmesg` side by side; also the times of the log file); prints the start summary and the status line every 5 s on stdout. Other `-L KEY:VALUE` of exteplayer3 are taken and left |
 | `--key <kid>:<key>` | CENC content key, 32 hex digits each (repeatable; only `<key>` = for every KID), as exteplayer3; an invalid value stops with "Invalid --key value" |
@@ -196,7 +196,7 @@ option stops gstplayer2 with its usage text.
 | `GSTPLAYER2_LOG=<file>` | as `--log <file>` |
 | `GSTPLAYER2_POS_DEBUG=1` | a `GST_WARNING` "position debug" line for every position query: state, decoder time, pipeline time, last position (for a position that stands or jumps) |
 | `GSTPLAYER2_CENC_DEBUG=1` | the encryption info of every CENC sample as `GST_WARNING` |
-| `GSTPLAYER2_LAST_LOG=<file>` | the file of the last lines instead of `/var/run/gstplayer2_last.log` |
+| `GSTPLAYER2_LAST_LOG=<file>` | the file of the last lines instead of `/var/run/gstplayer2_last.log` (an absolute path as for `--log`) |
 | `GSTPLAYER2_PB3_DASH=1` | DASH with playbin3's dashdemux2 under `--playbin3` (by default DASH plays with the own DASH pipeline in both modes) |
 
 Logs for bug reports, as exteplayer3, without any option:

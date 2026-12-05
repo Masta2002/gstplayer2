@@ -278,18 +278,21 @@ static gboolean PosDebug(void)
 
 gchar *json_escape(const gchar *str)
 {
-    const guchar *p = NULL;
     GString *out = NULL;
+    size_t len;
+    size_t i;
 
     if (NULL == str)
     {
         return g_strdup("");
     }
 
-    out = g_string_sized_new(strlen(str) + 8);
-    for (p = (const guchar *) str; *p; ++p)
+    len = strlen(str);
+    out = g_string_sized_new(len + 8);
+    for (i = 0; i < len; ++i)
     {
-        switch (*p)
+        const guchar c = (guchar)str[i];
+        switch (c)
         {
             case '"':  g_string_append(out, "\\\""); break;
             case '\\': g_string_append(out, "\\\\"); break;
@@ -297,13 +300,13 @@ gchar *json_escape(const gchar *str)
             case '\r': g_string_append(out, "\\r"); break;
             case '\t': g_string_append(out, "\\t"); break;
             default:
-                if (*p < 0x20)
+                if (c < 0x20)
                 {
-                    g_string_append_printf(out, "\\u%04x", *p);
+                    g_string_append_printf(out, "\\u%04x", c);
                 }
                 else
                 {
-                    g_string_append_c(out, *p);
+                    g_string_append_c(out, (gchar)c);
                 }
                 break;
         }

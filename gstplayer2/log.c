@@ -203,6 +203,29 @@ static ssize_t LogErrWrite(G_GNUC_UNUSED void *cookie, const char *buf, size_t s
     return (ssize_t)size;
 }
 
+/* a log path from the environment / the command line: absolute, no "..",
+ * only the characters of a plain file name - copied into out */
+static gboolean LogPathCopy(char *out, size_t size, const char *path)
+{
+    size_t i;
+    size_t n = path ? strlen(path) : 0;
+    if (n < 2 || n >= size || '/' != path[0] || strstr(path, "/../") || g_str_has_suffix(path, "/.."))
+    {
+        return FALSE;
+    }
+    for (i = 0; i < n; ++i)
+    {
+        char c = path[i];
+        if (!g_ascii_isalnum(c) && '/' != c && '.' != c && '_' != c && '-' != c && '+' != c)
+        {
+            return FALSE;
+        }
+        out[i] = c;
+    }
+    out[n] = '\0';
+    return TRUE;
+}
+
 void LogInit(void)
 {
     static const int signals[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL };
@@ -214,7 +237,11 @@ void LogInit(void)
 
     if (path && *path)
     {
-        snprintf(g_ring_path, sizeof(g_ring_path), "%s", path);
+        char checked[sizeof(g_ring_path)];
+        if (LogPathCopy(checked, sizeof(checked), path))
+        {
+            memcpy(g_ring_path, checked, sizeof(g_ring_path));
+        }
     }
     if (err)
     {
@@ -448,7 +475,9 @@ static gpointer LogCopy(G_GNUC_UNUSED gpointer data)
             }
             else
             {
-                g_string_append_c(line, buf[i]);
+                /* no control characters in the file (a CR would start a
+                 * line of its own in a viewer) */
+                g_string_append_c(line, ((unsigned char)buf[i] < 0x20 && '\t' != buf[i]) ? ' ' : buf[i]);
             }
         }
     }
@@ -487,11 +516,17 @@ void LogStart(const char *path, int level)
     {
         g_log_level = level;
     }
+    char checked[1024];
     if (!path || !*path || g_log_file)
     {
         return;
     }
-    g_log_file = fopen(path, "a");
+    if (!LogPathCopy(checked, sizeof(checked), path))
+    {
+        fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"log file: an absolute path of letters, digits, / . _ - + only\"}}\n");
+        return;
+    }
+    g_log_file = fopen(checked, "a");
     if (!g_log_file)
     {
         return;

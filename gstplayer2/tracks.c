@@ -684,7 +684,7 @@ int SubtitleCcPayload(const GstStructure *s)
  * override blocks {...} removed, \N a new line, \n / \h a space */
 static gchar *AssText(const gchar *in)
 {
-    const gchar *p = in;
+    const gchar *p = in ? in : "";
     int fields = 8;
     GString *out = g_string_new(NULL);
     if (g_str_has_prefix(p, "Dialogue:"))

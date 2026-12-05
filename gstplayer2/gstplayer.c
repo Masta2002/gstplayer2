@@ -77,7 +77,14 @@ static void LogReadFirstLine(const char *path, char *buf, size_t size)
         buf[0] = '\0';
     }
     fclose(f);
-    buf[strcspn(buf, "\r\n")] = '\0';
+    for (char *c = buf; *c; ++c)
+    {
+        if ('\r' == *c || '\n' == *c)
+        {
+            *c = '\0';
+            break;
+        }
+    }
 }
 
 /* the name and version of the plugin of an element, "-" when it is missing */
