@@ -1966,6 +1966,8 @@ static void FillVideoTracks(void)
             g_video_tracks[0].height = g_dash.videoHeight;
             g_video_tracks[0].frame_rate = g_dash.videoFrameRate;
             g_video_tracks[0].progressive = -1;
+            /* HDR / Dolby Vision / profile as with playbin */
+            g_video_tracks[0].Extra = g_dash.videoCaps ? VideoExtra(g_dash.videoCaps, NULL) : NULL;
             g_video_num = 1;
         }
         g_mutex_unlock(&g_dash_lock);

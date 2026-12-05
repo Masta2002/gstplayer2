@@ -51,6 +51,7 @@ typedef struct
     gint        videoWidth;
     gint        videoHeight;
     guint       videoFrameRate; /* fps * 1000 like the playbin tracks */
+    GstStructure *videoCaps;    /* the last caps of the video stream (v_c details) */
     gint        maxWidth;       /* -M, 0 = no limit */
     gint        maxHeight;
 } DashState_t;

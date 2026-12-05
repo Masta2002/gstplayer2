@@ -1829,6 +1829,7 @@ static void dashReset(void)
     g_clear_pointer(&g_dash.audioPads, g_ptr_array_unref);
     g_clear_pointer(&g_dash.videoEncoding, g_free);
     g_clear_pointer(&g_dash.audioEncoding, g_free);
+    g_clear_pointer(&g_dash.videoCaps, gst_structure_free);
     g_dash.demux = NULL;
     g_dash.vsink = NULL;
     g_dash.asink = NULL;
@@ -1914,6 +1915,11 @@ static void dashPlayWaitTick(void)
 static void dashStoreVideoCaps(const GstStructure *s)
 {
     guint frameRate = TracksFrameRate(s);
+    if (g_dash.videoCaps)
+    {
+        gst_structure_free(g_dash.videoCaps);
+    }
+    g_dash.videoCaps = gst_structure_copy(s);
     gst_structure_get_int(s, "width", &g_dash.videoWidth);
     gst_structure_get_int(s, "height", &g_dash.videoHeight);
     if (frameRate > 0)
