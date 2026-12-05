@@ -106,6 +106,9 @@ int main(void)
         expect("file, stale decoder below the pipeline: 0", computePosition(&in, &st), 0);
         in.decoder_ns = MS(1200);
         expect("file, 1.2 s after 0.2 s played: taken", computePosition(&in, &st), 1200);
+        st.first_play_at_ms = NOW_MS - 2800;
+        in.decoder_ns = MS(4798);
+        expect("file ahead after 1 s (ts_wrap): taken", computePosition(&in, &st), 4798);
         st.first_play_at_ms = NOW_MS - 4000;
         in.decoder_ns = MS(9000);
         expect("file after 3 s: taken", computePosition(&in, &st), 9000);

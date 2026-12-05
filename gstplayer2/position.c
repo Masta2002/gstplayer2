@@ -111,8 +111,11 @@ gint64 computePosition(const PosInputs *in, PosState *st)
                      * than 1.5 s ahead of the time played is the decoder
                      * PTS of the run before, below the pipeline time that
                      * shows how far the data got (timing_mp4_local: 2702,
-                     * 6058, then 86 ms) */
-                    if (early && (pos_ms > played_ms + 10000 || (!in->live && pos_ms > played_ms + 1500)))
+                     * 6058, then 86 ms, all in the first 0.3 s). Only in
+                     * the first second: a TS with a PTS wrap is ahead from
+                     * the start (ts_wrap 4798 ms 2.9 s after PLAY) */
+                    if (early && (pos_ms > played_ms + 10000 ||
+                                  (!in->live && played_ms < 1000 && pos_ms > played_ms + 1500)))
                     {
                         pos_ms = 0;
                     }
