@@ -2562,8 +2562,15 @@ static GstPadProbeReturn Ac3ParseCapsProbe(G_GNUC_UNUSED GstPad *pad, GstPadProb
     {
         return GST_PAD_PROBE_OK;
     }
+    /* in pull mode (a local raw file behind typefind) the sink pad gets no
+     * caps event: then the caps of the pad it pulls from */
     sinkPad = gst_element_get_static_pad(GST_ELEMENT(data), "sink");
     inCaps = sinkPad ? gst_pad_get_current_caps(sinkPad) : NULL;
+    if (!inCaps && sinkPad)
+    {
+        g_autoptr(GstPad) peer = gst_pad_get_peer(sinkPad);
+        inCaps = peer ? gst_pad_get_current_caps(peer) : NULL;
+    }
     if (!inCaps || gst_caps_is_empty(inCaps) ||
         !gst_structure_has_name(gst_caps_get_structure(inCaps, 0), "audio/x-eac3"))
     {
@@ -2577,7 +2584,7 @@ static GstPadProbeReturn Ac3ParseCapsProbe(G_GNUC_UNUSED GstPad *pad, GstPadProb
     return GST_PAD_PROBE_OK;
 }
 
-/* deep-element-added of playbin3 and of the DASH pipeline (parsebin) */
+/* deep-element-added of playbin / playbin3 and of the DASH pipeline (parsebin) */
 static void Ac3ParseHook(GstBin *bin, GstBin *subBin, GstElement *element, gpointer data)
 {
     GstElementFactory *factory = gst_element_get_factory(element);
@@ -2591,6 +2598,7 @@ static void Ac3ParseHook(GstBin *bin, GstBin *subBin, GstElement *element, gpoin
         {
             gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, Ac3ParseCapsProbe, element, NULL);
         }
+
     }
 }
 
