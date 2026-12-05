@@ -321,9 +321,11 @@ static void LogHttpNote(const char *category, const char *text)
     static char last[512];
     static gint64 last_ms = 0;
     char note[512];
+    char clean[512];
     gint64 now_ms;
     gboolean http = FALSE;
     const char *p;
+    char *cut;
 
     if (!text || !category)
     {
@@ -334,6 +336,19 @@ static void LogHttpNote(const char *category, const char *text)
     {
         return;
     }
+    /* without the debug part " (/usr/src/debug/...gstbasesrc.c(3187): ...
+     * GstSoupHTTPSrc:...)" - its element name made every "Internal data
+     * stream error" an HTTP note - and without ", Redirect to: (NULL)" */
+    snprintf(clean, sizeof(clean), "%s", text);
+    if (NULL != (cut = strstr(clean, " (/")))
+    {
+        *cut = '\0';
+    }
+    if (NULL != (cut = strstr(clean, ", Redirect to: (NULL)")))
+    {
+        memmove(cut, cut + strlen(", Redirect to: (NULL)"), strlen(cut + strlen(", Redirect to: (NULL)")) + 1);
+    }
+    text = clean;
     /* a status in brackets "(404)" / "status 404" / "HTTP" */
     for (p = strchr(text, '('); p && !http; p = strchr(p + 1, '('))
     {
