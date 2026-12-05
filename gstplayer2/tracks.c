@@ -540,7 +540,8 @@ static gboolean IsVttCaps(const GstStructure *s)
 {
     const gchar *name = gst_structure_get_name(s);
     return (!strcmp(name, "text/vtt") || !strcmp(name, "text/x-webvtt") ||
-            !strcmp(name, "application/x-subtitle-vtt") || IsMatroskaWebVtt(s)) ? TRUE : FALSE;
+            !strcmp(name, "application/x-subtitle-vtt") || IsMatroskaWebVtt(s) ||
+            gst_structure_has_field(s, "gst2-webvtt")) ? TRUE : FALSE;
 }
 
 /*

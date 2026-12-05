@@ -2588,6 +2588,70 @@ static void Ac3ParseHook(GstBin *bin, GstBin *subBin, GstElement *element, gpoin
     }
 }
 
+/* playbin3: WebVTT of Matroska (application/x-subtitle-unknown) found no
+ * "decoder" in parsebin and decodebin3 left the stream out (exteplayer3
+ * lists it). As text/x-raw, marked so tracks.c still names it WebVTT and
+ * takes the tags off, it goes to subsink. NULL: other caps */
+static GstCaps *MkvVttCaps(const GstCaps *caps)
+{
+    const GstStructure *s;
+    const gchar *id;
+    if (!caps || gst_caps_is_empty(caps))
+    {
+        return NULL;
+    }
+    s = gst_caps_get_structure(caps, 0);
+    id = gst_structure_get_string(s, "codec-id");
+    if (!gst_structure_has_name(s, "application/x-subtitle-unknown") ||
+        (id && strcmp(id, "D_WEBVTT/SUBTITLES") && strcmp(id, "S_TEXT/WEBVTT")))
+    {
+        return NULL;
+    }
+    return gst_caps_new_simple("text/x-raw", "format", G_TYPE_STRING, "utf8", "gst2-webvtt", G_TYPE_BOOLEAN, TRUE, NULL);
+}
+
+static GstPadProbeReturn MkvVttProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, G_GNUC_UNUSED gpointer data)
+{
+    GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
+    GstCaps *caps = NULL;
+    GstCaps *out;
+    if (!ev || GST_EVENT_CAPS != GST_EVENT_TYPE(ev))
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    gst_event_parse_caps(ev, &caps);
+    out = MkvVttCaps(caps);
+    if (out)
+    {
+        GST_PAD_PROBE_INFO_DATA(info) = gst_event_new_caps(out);
+        gst_caps_unref(out);
+        gst_event_unref(ev);
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+/* before parsebin's own pad-added handler (connected when the demuxer was
+ * added): parsebin decides on the caps stored on the pad */
+static void MkvVttPadAdded(G_GNUC_UNUSED GstElement *demux, GstPad *pad, G_GNUC_UNUSED gpointer data)
+{
+    g_autoptr(GstCaps) caps = NULL;
+    GstCaps *out;
+    if (!g_str_has_prefix(GST_PAD_NAME(pad), "subtitle"))
+    {
+        return;
+    }
+    caps = gst_pad_get_current_caps(pad);
+    out = MkvVttCaps(caps);
+    if (out)
+    {
+        GstEvent *ev = gst_event_new_caps(out);
+        gst_pad_store_sticky_event(pad, ev);
+        gst_event_unref(ev);
+        gst_caps_unref(out);
+    }
+    gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, MkvVttProbe, NULL, NULL);
+}
+
 static void Pb3ElementAdded(GstBin *bin, GstBin *subBin, GstElement *element, gpointer data)
 {
     (void)bin;
@@ -2596,6 +2660,13 @@ static void Pb3ElementAdded(GstBin *bin, GstBin *subBin, GstElement *element, gp
     if (g_str_has_prefix(GST_OBJECT_NAME(element), "dashdemux"))
     {
         dashFixRate(element);
+    }
+    {
+        GstElementFactory *factory = gst_element_get_factory(element);
+        if (factory && !strcmp(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)), "matroskademux"))
+        {
+            g_signal_connect(element, "pad-added", G_CALLBACK(MkvVttPadAdded), NULL);
+        }
     }
     if (g_dash.maxWidth > 0 && g_dash.maxHeight > 0 &&
         g_object_class_find_property(G_OBJECT_GET_CLASS(element), "max-video-width") &&
