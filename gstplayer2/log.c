@@ -340,6 +340,38 @@ static void LogHttpNote(const char *category, const char *text)
      * GstSoupHTTPSrc:...)" - its element name made every "Internal data
      * stream error" an HTTP note - and without ", Redirect to: (NULL)" */
     snprintf(clean, sizeof(clean), "%s", text);
+    if (NULL != (cut = strstr(clean, ": /usr/src/")))
+    {
+        /* "Failed to download key to decrypt data: Service Unavailable:
+         * /usr/src/...: /GstSoupHTTPSrc:souphttpsrc1:Service Unavailable
+         * (503), URL: ..." - the text before the path and the message after
+         * the element (/GstType:name:) */
+        char *el = NULL;
+        char *s;
+        for (s = strstr(cut, "/Gst"); s; s = strstr(s + 1, "/Gst"))
+        {
+            el = s;
+        }
+        s = el ? strchr(el, ':') : NULL;
+        s = s ? strchr(s + 1, ':') : NULL;
+        if (s && s[1])
+        {
+            char *colon;
+            *cut = '\0';
+            /* "...decrypt data: Service Unavailable" - its last part is the
+             * message again */
+            if (NULL != (colon = strrchr(clean, ':')))
+            {
+                *colon = '\0';
+            }
+            memmove(clean + strlen(clean) + 2, s + 1, strlen(s + 1) + 1);
+            memcpy(clean + strlen(clean), ": ", 2);
+        }
+        else
+        {
+            *cut = '\0';
+        }
+    }
     if (NULL != (cut = strstr(clean, " (/")))
     {
         *cut = '\0';
