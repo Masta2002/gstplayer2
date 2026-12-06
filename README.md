@@ -231,7 +231,7 @@ One command per line:
 | `q` | stop and end | `PLAYBACK_STOP` |
 | `p` / `c` | pause / continue | `PLAYBACK_PAUSE` / `PLAYBACK_CONTINUE` |
 | `f<n>` | fast forward `<n>` times (1 = normal again) | `PLAYBACK_FASTFORWARD` |
-| `b<n>` | rewind `<n>` times | `PLAYBACK_FASTBACKWARD` |
+| `b<n>` | rewind `<n>` times | `PLAYBACK_FASTBACKWARD`; at the start / the end of `f` / `b`: `PLAYBACK_TRICK_END` |
 | `m<n>` | slow motion 1/`<n>` (the dvb sinks may refuse it) | `PLAYBACK_SLOWMOTION` |
 | `gf<s>` | go to second `<s>` (a fraction is allowed: `gf123.456`) | `PLAYBACK_LENGTH`, `PLAYBACK_SEEK_ABS` |
 | `gc<s>` | as `gf`, but at most 10 s before the end | as `gf` |
@@ -262,6 +262,7 @@ and skips the others.
 | `PLAYBACK_LENGTH` | length in seconds |
 | `J` | position in ms |
 | `PLAYBACK_SEEK_ABS` / `PLAYBACK_SEEK` | answer of `g` / `k` |
+| `PLAYBACK_TRICK_END` | as exteplayer3: fast forward / rewind reached the end (`dir` 1, 1 s before it) or the start (`dir` -1); normal play goes on from there |
 | `PLAYBACK_STOP` | the end: `sts`, and why when it was not `q`: `eof` (stdin closed), `eos_fix` (no progress for 10 s, `ms` = the position), `ctrl-c`, `stop_hang` (the stop hung, `sts` -1), `opening` (`q` / stdin closed before the stream opened, exit code 11), `abort` (an assertion in a GStreamer plugin ended the process, with a `GST_ERROR` before; e.g. tsdemux with Opus 7.1) |
 | `a_l` / `a_c` / `a_s` | audio tracks: `id`, `e` (codec), `n` (language, ISO 639-2/B as exteplayer3: "ger", "fre"), `c` (channels), `d` (description, e.g. "Dolby Digital +", "Dolby Digital + Atmos", "DTS-HD MA + DTS:X"), `t` (title), `sr` (sample rate), `br` (nominal bitrate), `cl` (layout), `bps`; `a_s` = answer of `a<n>` (`sts` 0: switching) |
 | `s_l` / `s_c` / `s_s` | subtitle tracks: `id`, `e`, `n`, `f` (forced), `t` (title) |
@@ -353,6 +354,7 @@ python .github/ipk/package.py armhf out dist --version 10033
 
 | Version | Changes |
 |---|---|
+| 10036 | `PLAYBACK_TRICK_END` (`dir` 1 / -1) as exteplayer3 when fast forward / rewind reaches the end / the start: the front end leaves its trick mode (ServiceApp: SOF / EOF) instead of showing the speed while the stream already plays normally |
 | 10035 | DASH with WebM video (VP9): one Representation, the best one `-M` allows, through the MPD proxy (dashdemux starts with the lowest and switched up after the first segment - the new init segment stopped matroskademux), the seek goes to dashdemux (matroskademux has no index in push mode); DASH pipeline: Dolby Vision profile and closed captions from the video buffers (the sink came after the state change that looked for it) |
 | 10034 | CENC MP4 without fragments (ffmpeg `-encryption_scheme`: `senc` / `saiz` / `saio` in the moov; qtdemux played its samples undecrypted), local and over http; HLS with playbin: a stream whose time stamps start later than 0 (Apple bipbop 9.9 s) counted from its start as exteplayer3 / playbin3 (the position started at 10 s and jumped back to 0); playbin3: a subtitle switch in a file (MP4 mov_text, CEA-608 of MOV) gets its cues - the flush seek as with playbin (the demuxer had given them out before the stream was selected) |
 | 10033 | keys of the stream itself (MPD `cenc_decryption_key(s)`, HLS `key://` / `keys://` / key file through a playlist proxy, AES-128 `key://`); the forced flag of Matroska subtitles; `ai<n>` / `si<n>` by list position; E-AC-3 with an AC-3 core (Matroska 7.1) as E-AC-3; playbin3: WebVTT in Matroska and CEA-608 of MOV as subtitles; DASH: Opus / Vorbis audio, WebM keeps its Representation (a switch broke matroskademux), HDR / Dolby Vision in `v_c`; crash: registers and maps in the last lines; `q` during the playlist check of the start is not held back by a hanging playlist |

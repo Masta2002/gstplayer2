@@ -3576,6 +3576,9 @@ static void windTick(void)
     g_wind_target_ms = target;
     if (last)
     {
+        /* as exteplayer3: the front end leaves its trick mode (ServiceApp:
+         * evSOF / evEOF), the stream plays on from there */
+        fprintf(stderr, "{\"PLAYBACK_TRICK_END\":{\"dir\":%d}}\n", g_ps.wind_speed > 0 ? 1 : -1);
         windStop(TRUE);
         return;
     }

@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10035
+VERSION = 10036
 FAILED = []
 
 
@@ -503,6 +503,13 @@ def test_controls(tmp, base):
     check('controls: rewind goes back (2 s or more below the highest position)',
           any(v <= peak - 2000 for v in after), repr(js) + '\n' + run.dump())
     check('controls: s-1 answered', {'id': -1, 'sts': 0} in run.events('s_s'), repr(run.events('s_s')))
+    # 10036: the start / the end of fast forward / rewind as exteplayer3
+    print('fast forward f8 to the end, rewind b8 to the start: PLAYBACK_TRICK_END')
+    for tag, cmds, want in (('trick-end', [(2, 'f8'), (3, 'j'), (0.5, 'q')], 1),
+                            ('trick-start', [(2, 'gf8'), (1, 'b8'), (3, 'j'), (0.5, 'q')], -1)):
+        run = Run([os.path.join(MEDIA, 'chapters.mkv')] + SYNC_SINKS, timeout=30, commands=cmds)
+        ends = run.events('PLAYBACK_TRICK_END')
+        check('%s: PLAYBACK_TRICK_END dir %d' % (tag, want), ends[:1] == [{'dir': want}], repr(ends) + '\n' + run.dump())
     print('seek before the preroll')
     run = Run([os.path.join(MEDIA, 'chapters.mkv')] + SYNC_SINKS, timeout=30,
               commands=[(0, 'gf6'), (2.5, 'j'), (0.2, 'q')])
