@@ -208,9 +208,15 @@ typedef struct
     gint64 br_reported_at;
     /* waiting for the decoder after an early EOS */
     EosWait_t eos_wait;
+    /* HLS whose time stamps start later than 0: see position.c */
+    gint hls; /* -1 not known yet, else an http(s) .m3u8 */
+    gint64 start_offset_ms;
+    gint64 offset_cand_ms;
+    gint64 offset_cand_at;
+    gboolean offset_done;
 } PlayState;
-#define PLAY_STATE_START ((PlayState){ .seek_target_ms = -1, .seek_pending_sec = -1.0, .length_sent = -1, .buffer_reported = -1 })
-static PlayState g_ps = { .seek_target_ms = -1, .seek_pending_sec = -1.0, .length_sent = -1, .buffer_reported = -1 };
+#define PLAY_STATE_START ((PlayState){ .seek_target_ms = -1, .seek_pending_sec = -1.0, .length_sent = -1, .buffer_reported = -1, .hls = -1 })
+static PlayState g_ps = { .seek_target_ms = -1, .seek_pending_sec = -1.0, .length_sent = -1, .buffer_reported = -1, .hls = -1 };
 
 /* DASH pipeline: see DashState_t */
 GMutex g_dash_lock;
@@ -255,6 +261,28 @@ static gboolean noLength(void)
         return TRUE;
     }
     return duration <= 0;
+}
+
+/* the stream is an http(s) .m3u8 (the uri of playbin, asked once per stream) */
+static gboolean isHlsUri(void)
+{
+    if (g_ps.hls < 0 && g_gst_playbin && g_object_class_find_property(G_OBJECT_GET_CLASS(g_gst_playbin), "current-uri"))
+    {
+        /* "uri" is the one of the next group: NULL once it plays (box) */
+        g_autofree gchar *uri = NULL;
+        g_object_get(g_gst_playbin, "current-uri", &uri, NULL);
+        if (!uri)
+        {
+            g_object_get(g_gst_playbin, "uri", &uri, NULL);
+        }
+        if (uri)
+        {
+            g_autofree gchar *lower = g_ascii_strdown(uri, -1);
+            g_ps.hls = (g_str_has_prefix(lower, "http://") || g_str_has_prefix(lower, "https://")) &&
+                       NULL != strstr(lower, ".m3u8");
+        }
+    }
+    return g_ps.hls > 0;
 }
 
 
@@ -2684,6 +2712,11 @@ static void SubDemuxHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin
     {
         g_signal_connect(element, "pad-added", G_CALLBACK(SubPadAdded), NULL);
     }
+    if (!strcmp(name, "qtdemux"))
+    {
+        /* CENC without fragments: the info from the moov */
+        CencMoovWatch(element);
+    }
 }
 
 static void Pb3ElementAdded(GstBin *bin, GstBin *subBin, GstElement *element, gpointer data)
@@ -3922,10 +3955,12 @@ int backend_query_position(int64_t *mseconds)
         if (PosDebug())
         {
             /* where a position comes from (or why none does) */
-            fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"position debug\",\"st\":%d,\"dec\":%lld,\"pb\":%lld,\"last\":%lld,\"synced\":%d,\"target\":%d}}\n",
+            fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"position debug\",\"st\":%d,\"dec\":%lld,\"pb\":%lld,\"last\":%lld,\"synced\":%d,\"target\":%d,\"hls\":%d,\"played\":%lld,\"cand\":%lld,\"off\":%lld,\"done\":%d}}\n",
                     (int)st, (long long)(GST_CLOCK_TIME_IS_VALID(decoder_time) ? GST_TIME_AS_MSECONDS(decoder_time) : -1),
                     (long long)(result ? GST_TIME_AS_MSECONDS(playbin_time) : -1), (long long)g_last_pos_ms,
-                    (int)g_ps.dec_synced, (int)g_ps.seek_target_pending);
+                    (int)g_ps.dec_synced, (int)g_ps.seek_target_pending, (int)g_ps.hls,
+                    (long long)(g_ps.first_play_at ? getTimestamp() - g_ps.first_play_at : -1),
+                    (long long)g_ps.offset_cand_ms, (long long)g_ps.start_offset_ms, (int)g_ps.offset_done);
         }
 
         prerolled = TRUE;
@@ -3946,10 +3981,15 @@ int backend_query_position(int64_t *mseconds)
             .dec_synced = g_ps.dec_synced,
             .dec_wait_since_us = g_ps.dec_wait_since,
             .first_play_at_ms = g_ps.first_play_at,
+            .start_offset_ms = g_ps.start_offset_ms,
+            .offset_cand_ms = g_ps.offset_cand_ms,
+            .offset_cand_at_ms = g_ps.offset_cand_at,
+            .offset_done = g_ps.offset_done,
         };
         in.prerolled = prerolled;
         in.dash_pipeline = isDashPipeline();
         in.playbin3 = isPlaybin3();
+        in.hls = !in.dash_pipeline && isHlsUri();
         in.seek_busy = g_ps.seek_busy;
         in.ready = g_playback_info.isReady ? TRUE : FALSE;
         in.live = in.ready && noLength();
@@ -3960,6 +4000,15 @@ int backend_query_position(int64_t *mseconds)
         g_ps.pb3_offset_ms = ps.pb3_offset_ms;
         g_ps.dec_synced = ps.dec_synced;
         g_ps.dec_wait_since = ps.dec_wait_since_us;
+        g_ps.start_offset_ms = ps.start_offset_ms;
+        g_ps.offset_cand_ms = ps.offset_cand_ms;
+        g_ps.offset_cand_at = ps.offset_cand_at_ms;
+        if (ps.offset_done && !g_ps.offset_done && ps.start_offset_ms)
+        {
+            LogDiag("position: the time stamps of the stream start at %lld ms, counted from there",
+                    (long long)ps.start_offset_ms);
+        }
+        g_ps.offset_done = ps.offset_done;
     }
     if (pos_ms < 0)
     {

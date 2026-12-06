@@ -8,7 +8,8 @@
  * runs on over the encrypted parts of a sample; 'cbcs' AES-128-CBC with a
  * crypt / skip block pattern, the IV starts again in every subsample, a
  * partial block at the end stays clear. The sample's IV, KID and subsample
- * map come with the buffer as GstProtectionMeta (qtdemux).
+ * map come with the buffer as GstProtectionMeta (qtdemux); for an MP4
+ * without fragments from its moov (cencmoov.c).
  */
 #include <stdio.h>
 #include <string.h>
@@ -51,6 +52,8 @@ typedef struct
     gboolean noKeyReported;
     gboolean noInfoReported;
     int debugLeft;            /* GSTPLAYER2_CENC_DEBUG: samples still to show */
+    guint trackId;            /* MP4 track (the stream-id ends in it), 0 none */
+    guint moovHint;           /* cencmoov.c: index after the last sample */
 } Gst2CencDec;
 
 typedef struct
@@ -243,6 +246,90 @@ static void CbcsRun(const Aes128_t *aes, const guint8 iv[16], guint crypt, guint
     }
 }
 
+/* one sample: SUBS (NSUB entries of 6 bytes: clear 16 bit, encrypted 32
+ * bit) or, without them, the whole sample encrypted */
+static void Decrypt(const Aes128_t *aes, gboolean cbcs, const guint8 iv[16], guint crypt, guint skip,
+                    const guint8 *subs, gsize subsLen, guint nsub, guint8 *data, gsize size)
+{
+    guint8 ctr[16], ks[16];
+    guint pos = 0;
+    memcpy(ctr, iv, 16);
+    if (subs && nsub)
+    {
+        guint n;
+        gsize off = 0;
+        for (n = 0; n < nsub && (gsize)(n + 1) * 6 <= subsLen; ++n)
+        {
+            const guint8 *e = subs + n * 6;
+            gsize clear = ((gsize)e[0] << 8) | e[1];
+            gsize enc = ((gsize)e[2] << 24) | ((gsize)e[3] << 16) | ((gsize)e[4] << 8) | e[5];
+            off += clear;
+            if (off > size || enc > size - off)
+            {
+                break;
+            }
+            if (cbcs)
+            {
+                CbcsRun(aes, iv, crypt, skip, data + off, enc);
+            }
+            else
+            {
+                CtrRun(aes, ctr, ks, &pos, data + off, enc);
+            }
+            off += enc;
+        }
+    }
+    else if (cbcs)
+    {
+        CbcsRun(aes, iv, crypt, skip, data, size);
+    }
+    else
+    {
+        CtrRun(aes, ctr, ks, &pos, data, size);
+    }
+}
+
+/*
+ * A sample without protection meta: of an MP4 without fragments, the info
+ * from its moov (cencmoov.c); else said once and played as it is (a clear
+ * sample, or the demuxer gave none)
+ */
+static GstFlowReturn MoovDecrypt(Gst2CencDec *self, GstBuffer *buf)
+{
+    CencMoovSample_t s;
+    const Aes128_t *aes;
+    GstMapInfo map;
+    if (!self->trackId || !CencMoovSample(self->trackId, GST_BUFFER_DTS_OR_PTS(buf), gst_buffer_get_size(buf),
+                                          &self->moovHint, &s))
+    {
+        if (!self->noInfoReported)
+        {
+            self->noInfoReported = TRUE;
+            fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"CENC: a sample without encryption info (%s), played as it is\"}}\n",
+                    GST_OBJECT_NAME(self));
+        }
+        return GST_FLOW_OK;
+    }
+    aes = FindKey(s.kid);
+    if (!aes)
+    {
+        g_free(s.subs);
+        if (!self->noKeyReported)
+        {
+            self->noKeyReported = TRUE;
+            GST_ELEMENT_ERROR(self, STREAM, DECRYPT_NOKEY, ("no key for the KID of the stream"), (NULL));
+        }
+        return GST_FLOW_ERROR;
+    }
+    if (gst_buffer_map(buf, &map, GST_MAP_READWRITE))
+    {
+        Decrypt(aes, s.cbcs, s.iv, s.crypt, s.skip, s.subs, (gsize)s.nsub * 6, s.nsub, map.data, map.size);
+        gst_buffer_unmap(buf, &map);
+    }
+    g_free(s.subs);
+    return GST_FLOW_OK;
+}
+
 /* a GstBuffer field of the protection info (no reference taken) */
 static GstBuffer *InfoBuffer(const GstStructure *info, const char *field)
 {
@@ -268,15 +355,8 @@ static GstFlowReturn gst2_cenc_dec_transform_ip(GstBaseTransform *base, GstBuffe
 
     if (!info)
     {
-        /* a clear sample - or the demuxer gave no CENC info for it (qtdemux
-         * has it only from moof / senc): said once, it goes on as it is */
-        if (!self->noInfoReported)
-        {
-            self->noInfoReported = TRUE;
-            fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"CENC: a sample without encryption info (%s), played as it is\"}}\n",
-                    GST_OBJECT_NAME(self));
-        }
-        return GST_FLOW_OK;
+        /* qtdemux has the CENC info only from moof / senc */
+        return MoovDecrypt(self, buf);
     }
     gst_structure_get_boolean(info, "encrypted", &encrypted);
     if (!encrypted)
@@ -330,42 +410,12 @@ static GstFlowReturn gst2_cenc_dec_transform_ip(GstBaseTransform *base, GstBuffe
     }
     if (subsample_count && (subBuf = InfoBuffer(info, "subsamples")) && gst_buffer_map(subBuf, &sub, GST_MAP_READ))
     {
-        guint8 ctr[16], ks[16];
-        guint pos = 0, n;
-        gsize off = 0;
-        memcpy(ctr, iv, 16);
-        for (n = 0; n < subsample_count && (gsize)(n + 1) * 6 <= sub.size; ++n)
-        {
-            const guint8 *e = sub.data + n * 6;
-            gsize clear = ((gsize)e[0] << 8) | e[1];
-            gsize enc = ((gsize)e[2] << 24) | ((gsize)e[3] << 16) | ((gsize)e[4] << 8) | e[5];
-            off += clear;
-            if (off > map.size || enc > map.size - off)
-            {
-                break;
-            }
-            if (cbcs)
-            {
-                CbcsRun(aes, iv, crypt, skip, map.data + off, enc);
-            }
-            else
-            {
-                CtrRun(aes, ctr, ks, &pos, map.data + off, enc);
-            }
-            off += enc;
-        }
+        Decrypt(aes, cbcs, iv, crypt, skip, sub.data, sub.size, subsample_count, map.data, map.size);
         gst_buffer_unmap(subBuf, &sub);
-    }
-    else if (cbcs)
-    {
-        CbcsRun(aes, iv, crypt, skip, map.data, map.size);
     }
     else
     {
-        guint8 ctr[16], ks[16];
-        guint pos = 0;
-        memcpy(ctr, iv, 16);
-        CtrRun(aes, ctr, ks, &pos, map.data, map.size);
+        Decrypt(aes, cbcs, iv, crypt, skip, NULL, 0, 0, map.data, map.size);
     }
     gst_buffer_unmap(buf, &map);
     gst_buffer_remove_meta(buf, (GstMeta *)meta);
@@ -425,6 +475,21 @@ static gboolean gst2_cenc_dec_sink_event(GstBaseTransform *base, GstEvent *event
         gst_event_unref(event);
         return TRUE;
     }
+    if (GST_EVENT_STREAM_START == GST_EVENT_TYPE(event))
+    {
+        /* qtdemux: "<upstream id>/<track id, 3 digits>" */
+        Gst2CencDec *self = (Gst2CencDec *)base;
+        const gchar *id = NULL, *slash;
+        gst_event_parse_stream_start(event, &id);
+        slash = id ? strrchr(id, '/') : NULL;
+        self->trackId = 0;
+        self->moovHint = 0;
+        if (slash && g_ascii_isdigit(slash[1]))
+        {
+            guint64 v = g_ascii_strtoull(slash + 1, NULL, 10);
+            self->trackId = v <= G_MAXUINT ? (guint)v : 0;
+        }
+    }
     return GST_BASE_TRANSFORM_CLASS(gst2_cenc_dec_parent_class)->sink_event(base, event);
 }
 
@@ -449,6 +514,11 @@ static void gst2_cenc_dec_init(Gst2CencDec *self)
     self->noKeyReported = FALSE;
     self->noInfoReported = FALSE;
     self->debugLeft = (g_getenv("GSTPLAYER2_CENC_DEBUG") && *g_getenv("GSTPLAYER2_CENC_DEBUG")) ? 6 : 0;
+}
+
+gboolean CencHaveKeys(void)
+{
+    return g_nkeys > 0;
 }
 
 /* after gst_init, only with keys: decodebin then plugs it for CENC */

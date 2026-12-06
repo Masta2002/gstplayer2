@@ -25,6 +25,7 @@ typedef struct
     gboolean seek_busy;      /* a flush seek has not settled yet */
     gboolean ready;          /* the stream prerolled once */
     gboolean live;           /* no length (live HLS / DASH) */
+    gboolean hls;            /* an http(s) .m3u8 */
     gint64 now_us;           /* g_get_monotonic_time() */
 } PosInputs;
 
@@ -38,6 +39,12 @@ typedef struct
     gboolean dec_synced;         /* the decoder time came close to the pipeline's */
     gint64 dec_wait_since_us;    /* first PLAYING query while not synced, 0 none */
     gint64 first_play_at_ms;     /* first PLAYING of the stream, 0 none */
+    /* HLS VOD (playbin): the time stamps of the stream start later than 0
+     * (Apple bipbop at 10 s); the start offset, learnt in the first seconds */
+    gint64 start_offset_ms;      /* subtracted from the decoder time */
+    gint64 offset_cand_ms;       /* candidate (decoder - time played) */
+    gint64 offset_cand_at_ms;    /* now_us / 1000 of the candidate, 0 none */
+    gboolean offset_done;        /* decided (an offset or none) */
 } PosState;
 
 /* the position in ms, -1 for none; updates the state */
