@@ -112,6 +112,8 @@ int  backend_query_duration(double *length);
 TrackDescription_t* backend_get_tracks_list(const char type, int *num);
 TrackDescription_t* backend_get_current_track(const char type);
 int backend_set_track(const char type, const int id);
+/* the id of the n-th listed audio / subtitle track, -2 none */
+int backend_track_id_at(const char type, const int pos);
 const PlaybackInfo_t* backend_get_playback_info(void);
 void backend_gst_poll(void);
 int backend_set_download_timeout(const uint64_t mseconds);

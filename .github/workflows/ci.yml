@@ -63,6 +63,13 @@ jobs:
             $(pkg-config --cflags --libs glib-2.0) -o "$RUNNER_TEMP/test_position"
           "$RUNNER_TEMP/test_position"
 
+      - name: unit test of the Matroska forced flags (no GStreamer)
+        run: |
+          gcc -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -I gstplayer2 \
+            gstplayer2/mkvflags.c .github/ci/test_mkvflags.c \
+            $(pkg-config --cflags --libs glib-2.0) -o "$RUNNER_TEMP/test_mkvflags"
+          "$RUNNER_TEMP/test_mkvflags"
+
       - name: build gst-ifdsrc (autotools, like the gst-ifdsrc recipe)
         working-directory: gst-ifdsrc
         run: |
@@ -124,6 +131,8 @@ jobs:
             -movflags +frag_keyframe+empty_moov+default_base_moof $m/enc-nopssh.mp4
           # with a pssh as real streams have (qtdemux 1.24 passes a stream without one on as clear)
           python3 .github/ci/add_pssh.py $m/enc-nopssh.mp4 $m/enc.mp4 ffeeddccbbaa99887766554433221100
+          # HLS fMP4 playlists over its fragments behind SAMPLE-AES key URIs
+          python3 .github/ci/make_hls_cenc.py $m ffeeddccbbaa99887766554433221100 a0b1c2d3e4f5061728394a5b6c7d8e9f
           ls -R $m
 
       - name: tests (gstplayer2)

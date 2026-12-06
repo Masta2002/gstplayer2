@@ -1,0 +1,694 @@
+/*
+ * Keys a protected stream carries itself (the exteplayer3 extensions):
+ *  - MPD: cenc_decryption_key="<key>" / cenc_decryption_keys="<kid>=<key>:..."
+ *    attributes (any element)
+ *  - HLS fMP4 (CMAF) behind #EXT-X-KEY:METHOD=SAMPLE-AES: URI="key://<key>",
+ *    URI="keys://<kid>=<key>:..." or a 16-byte key file.
+ * hlsdemux2 cannot play CENC fMP4 behind such a KEY line (it decrypts
+ * SAMPLE-AES itself and crashes in libcrypto with these URIs): its playlists
+ * then come from a small proxy on 127.0.0.1 that drops those KEY lines. The
+ * segments stay at the origin, gst2cencdec decrypts them with the keys.
+ * Keys are never written to the log.
+ */
+#include <poll.h>
+#include <stdio.h>
+#include <string.h>
+#include <gio/gio.h>
+#include "backend-internal.h"
+
+#define FETCH_MAX       (8 * 1024 * 1024)
+#define FETCH_WAIT_S    20
+#define HARVEST_MAX     16
+
+static GMutex g_key_lock;
+static GHashTable *g_key_seen;        /* key arguments already given to CencAddKey */
+static guint g_key_new;               /* keys added by this file */
+
+static gboolean g_mpd_webm;           /* the last MPD has WebM video */
+
+static GMutex g_px_lock;
+static GPtrArray *g_px_origin;        /* playlist URLs, index = proxy path */
+static guint16 g_px_port;
+
+static GThread *g_prep_thread;        /* DrmPrepare runs (before the command loop) */
+static gboolean g_prep_cancel;
+
+/* a command (q) or EOF on stdin while DrmPrepare still fetches: nobody reads
+ * stdin before backend_play() returns, a hanging playlist would hold the quit
+ * back for FETCH_WAIT_S. Nothing has read stdin yet, poll() on the fd is
+ * enough; the proxy thread (playback) is never cancelled. */
+static gboolean PrepCancelled(void)
+{
+    if (g_prep_thread != g_thread_self())
+    {
+        return FALSE;
+    }
+    if (!g_prep_cancel)
+    {
+        struct pollfd p = { .fd = 0, .events = POLLIN, .revents = 0 };
+        g_prep_cancel = poll(&p, 1, 0) > 0 && 0 != p.revents;
+    }
+    return g_prep_cancel;
+}
+
+/* ---- fetch with GStreamer's own source (souphttpsrc), -H applied ---- */
+
+static GstPadProbeReturn FetchProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    GByteArray *out = data;
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    GstMapInfo map;
+    if (buf && out->len < FETCH_MAX && gst_buffer_map(buf, &map, GST_MAP_READ))
+    {
+        g_byte_array_append(out, map.data, (guint)MIN(map.size, (gsize)(FETCH_MAX - out->len)));
+        gst_buffer_unmap(buf, &map);
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+/* the whole resource, NUL-terminated; NULL on an error */
+static gchar *Fetch(const gchar *uri, gsize *len)
+{
+    GstElement *pipe;
+    GstElement *src;
+    GstElement *sink;
+    GstPad *pad;
+    GstBus *bus;
+    GstMessage *msg;
+    GByteArray *out;
+    gboolean ok;
+
+    if (PrepCancelled())
+    {
+        return NULL;
+    }
+    src = gst_element_make_from_uri(GST_URI_SRC, uri, NULL, NULL);
+    sink = gst_element_factory_make("fakesink", NULL);
+    if (!src || !sink)
+    {
+        if (src)
+        {
+            gst_object_unref(gst_object_ref_sink(src));
+        }
+        if (sink)
+        {
+            gst_object_unref(gst_object_ref_sink(sink));
+        }
+        return NULL;
+    }
+    gstApplyHttpHeaders(src);
+    if (g_object_class_find_property(G_OBJECT_GET_CLASS(src), "timeout"))
+    {
+        g_object_set(src, "timeout", (guint)15, NULL);
+    }
+    g_object_set(sink, "sync", FALSE, NULL);
+    pipe = gst_pipeline_new(NULL);
+    gst_bin_add_many(GST_BIN(pipe), src, sink, NULL);
+    out = g_byte_array_new();
+    if (!gst_element_link(src, sink))
+    {
+        gst_object_unref(pipe);
+        g_byte_array_unref(out);
+        return NULL;
+    }
+    pad = gst_element_get_static_pad(src, "src");
+    if (pad)
+    {
+        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, FetchProbe, out, NULL);
+        gst_object_unref(pad);
+    }
+    bus = gst_element_get_bus(pipe);
+    gst_element_set_state(pipe, GST_STATE_PLAYING);
+    msg = NULL;
+    for (guint step = 0; step < FETCH_WAIT_S * 10 && !msg && !PrepCancelled(); ++step)
+    {
+        msg = gst_bus_timed_pop_filtered(bus, GST_SECOND / 10, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
+    }
+    ok = msg && GST_MESSAGE_EOS == GST_MESSAGE_TYPE(msg);
+    if (msg)
+    {
+        gst_message_unref(msg);
+    }
+    gst_element_set_state(pipe, GST_STATE_NULL);
+    gst_object_unref(bus);
+    gst_object_unref(pipe);
+    if (!ok)
+    {
+        g_byte_array_unref(out);
+        return NULL;
+    }
+    if (len)
+    {
+        *len = out->len;
+    }
+    g_byte_array_append(out, (const guint8 *)"", 1);
+    return (gchar *)g_byte_array_free(out, FALSE);
+}
+
+/* ---- keys ---- */
+
+static void KeyAdd(const gchar *arg)
+{
+    g_mutex_lock(&g_key_lock);
+    if (!g_key_seen)
+    {
+        g_key_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    if (!g_hash_table_contains(g_key_seen, arg) && CencAddKey(arg))
+    {
+        g_hash_table_add(g_key_seen, g_strdup(arg));
+        ++g_key_new;
+    }
+    g_mutex_unlock(&g_key_lock);
+}
+
+/* "<key>" or "<kid>=<key>[:<kid>=<key>...]" */
+static void KeyList(const gchar *list)
+{
+    g_auto(GStrv) parts = g_strsplit(list, ":", -1);
+    for (gchar **p = parts; *p; ++p)
+    {
+        gchar *eq = strchr(*p, '=');
+        g_strstrip(*p);
+        if (!**p)
+        {
+            continue;
+        }
+        if (eq)
+        {
+            *eq = ':';
+        }
+        KeyAdd(*p);
+    }
+}
+
+static guint KeysNew(void)
+{
+    guint n;
+    g_mutex_lock(&g_key_lock);
+    n = g_key_new;
+    g_mutex_unlock(&g_key_lock);
+    return n;
+}
+
+/* the value of NAME="..." in a tag line, NULL without one */
+static gchar *TagAttr(const gchar *line, const gchar *name)
+{
+    g_autofree gchar *pat = g_strdup_printf("%s=", name);
+    const gchar *p = line;
+    while ((p = strstr(p, pat)))
+    {
+        /* a whole attribute name: after ':' or ',' */
+        if (p > line && (',' == p[-1] || ':' == p[-1]))
+        {
+            const gchar *v = p + strlen(pat);
+            if ('"' == *v)
+            {
+                const gchar *e = strchr(v + 1, '"');
+                return e ? g_strndup(v + 1, (gsize)(e - v - 1)) : NULL;
+            }
+            return g_strndup(v, strcspn(v, ","));
+        }
+        p += strlen(pat);
+    }
+    return NULL;
+}
+
+static void KeyFromHlsUri(const gchar *uri, const gchar *base)
+{
+    if (g_str_has_prefix(uri, "key://"))
+    {
+        KeyList(uri + 6);
+    }
+    else if (g_str_has_prefix(uri, "keys://"))
+    {
+        KeyList(uri + 7);
+    }
+    else
+    {
+        g_autofree gchar *abs = gst_uri_join_strings(base, uri);
+        gsize len = 0;
+        g_autofree gchar *raw = abs ? Fetch(abs, &len) : NULL;
+        if (raw && 16 == len)
+        {
+            gchar hex[33];
+            for (int i = 0; i < 16; ++i)
+            {
+                g_snprintf(hex + 2 * i, 3, "%02x", (guint8)raw[i]);
+            }
+            KeyAdd(hex);
+        }
+        else
+        {
+            LogDiag("drm: HLS key file not usable (%" G_GSIZE_FORMAT " bytes)", raw ? len : 0);
+        }
+    }
+}
+
+/* a KEY line for CENC fMP4 whose key we can take: dropped from the playlist */
+static gboolean HlsCencKey(const gchar *line)
+{
+    g_autofree gchar *method = TagAttr(line, "METHOD");
+    g_autofree gchar *format = TagAttr(line, "KEYFORMAT");
+    if (!method || (strcmp(method, "SAMPLE-AES") && strcmp(method, "SAMPLE-AES-CTR") && strcmp(method, "ISO-23001-7")))
+    {
+        return FALSE;
+    }
+    return !format || !strcmp(format, "identity");
+}
+
+static gboolean HlsIsCenc(const gchar *text)
+{
+    gboolean key = FALSE;
+    g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
+    if (!strstr(text, "#EXT-X-MAP"))
+    {
+        /* SAMPLE-AES in MPEG-TS is Apple's own scheme, not CENC */
+        return FALSE;
+    }
+    for (gchar **l = lines; *l && !key; ++l)
+    {
+        key = g_str_has_prefix(*l, "#EXT-X-KEY:") && HlsCencKey(*l);
+    }
+    return key;
+}
+
+/* the playlist needs the proxy: CENC fMP4, or an AES-128 key given as
+ * "key://<hex>" (hlsdemux cannot fetch that) */
+static gboolean HlsNeedsProxy(const gchar *text)
+{
+    return HlsIsCenc(text) || strstr(text, "URI=\"key://") != NULL;
+}
+
+/* ---- the playlist proxy ---- */
+
+static gchar *ProxyUrl(const gchar *origin)
+{
+    guint i;
+    g_mutex_lock(&g_px_lock);
+    for (i = 0; i < g_px_origin->len; ++i)
+    {
+        if (!strcmp(g_ptr_array_index(g_px_origin, i), origin))
+        {
+            break;
+        }
+    }
+    if (i == g_px_origin->len)
+    {
+        g_ptr_array_add(g_px_origin, g_strdup(origin));
+    }
+    g_mutex_unlock(&g_px_lock);
+    return g_strdup_printf("http://127.0.0.1:%u/p/%u.m3u8", g_px_port, i);
+}
+
+/* "key://<32 hex>" of an AES-128 KEY line: the 16 bytes */
+static gboolean HexKey(const gchar *hex, gsize len, guint8 out[16])
+{
+    if (32 != len)
+    {
+        return FALSE;
+    }
+    for (int i = 0; i < 16; ++i)
+    {
+        int hi = g_ascii_xdigit_value(hex[2 * i]);
+        int lo = g_ascii_xdigit_value(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0)
+        {
+            return FALSE;
+        }
+        out[i] = (guint8)(hi << 4 | lo);
+    }
+    return TRUE;
+}
+
+/* URI="..." of a tag made absolute (or a proxy URL for a playlist) */
+static void TagUri(GString *out, const gchar *line, const gchar *base, gboolean playlist)
+{
+    const gchar *a = strstr(line, "URI=\"");
+    const gchar *e = a ? strchr(a + 5, '"') : NULL;
+    g_autofree gchar *uri = NULL;
+    g_autofree gchar *abs = NULL;
+    if (!e)
+    {
+        g_string_append(out, line);
+        return;
+    }
+    a += 5;
+    uri = g_strndup(a, (gsize)(e - a));
+    if (g_str_has_prefix(line, "#EXT-X-KEY:") && g_str_has_prefix(uri, "key://"))
+    {
+        /* exteplayer3's key in the playlist: hlsdemux fetches it from the proxy */
+        guint8 key[16];
+        if (HexKey(uri + 6, strlen(uri + 6), key))
+        {
+            g_string_append_len(out, line, a - line);
+            g_string_append_printf(out, "http://127.0.0.1:%u/k/%s", g_px_port, uri + 6);
+            g_string_append(out, e);
+            return;
+        }
+    }
+    if (!strstr(uri, "://") || g_str_has_prefix(uri, "http"))
+    {
+        abs = gst_uri_join_strings(base, uri);
+    }
+    g_string_append_len(out, line, a - line);
+    if (abs && playlist)
+    {
+        g_autofree gchar *px = ProxyUrl(abs);
+        g_string_append(out, px);
+    }
+    else
+    {
+        g_string_append(out, abs ? abs : uri);
+    }
+    g_string_append(out, e);
+}
+
+/*
+ * The playlist as hlsdemux2 gets it: every URI absolute, playlists through
+ * the proxy, the CENC KEY lines taken out (their keys go to gst2cencdec).
+ */
+static gchar *HlsRewrite(const gchar *text, const gchar *base, gboolean takeKeys)
+{
+    GString *out = g_string_new(NULL);
+    g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
+    gboolean cenc = HlsIsCenc(text);
+    gboolean variant = FALSE;
+    for (gchar **lp = lines; *lp; ++lp)
+    {
+        gchar *l = *lp;
+        gsize n = strlen(l);
+        if (n && '\r' == l[n - 1])
+        {
+            l[n - 1] = '\0';
+        }
+        if (!*l)
+        {
+            if (lp[1])
+            {
+                g_string_append_c(out, '\n');
+            }
+            continue;
+        }
+        if (g_str_has_prefix(l, "#EXT-X-KEY:") && cenc && HlsCencKey(l))
+        {
+            g_autofree gchar *uri = TagAttr(l, "URI");
+            if (uri && takeKeys)
+            {
+                KeyFromHlsUri(uri, base);
+            }
+            continue;
+        }
+        if (g_str_has_prefix(l, "#EXT-X-STREAM-INF"))
+        {
+            variant = TRUE;
+            g_string_append(out, l);
+        }
+        else if (g_str_has_prefix(l, "#EXT-X-MEDIA:") || g_str_has_prefix(l, "#EXT-X-I-FRAME-STREAM-INF:"))
+        {
+            TagUri(out, l, base, TRUE);
+        }
+        else if ('#' == l[0])
+        {
+            TagUri(out, l, base, FALSE);
+        }
+        else
+        {
+            g_autofree gchar *abs = gst_uri_join_strings(base, l);
+            if (variant && abs)
+            {
+                g_autofree gchar *px = ProxyUrl(abs);
+                g_string_append(out, px);
+            }
+            else
+            {
+                g_string_append(out, abs ? abs : l);
+            }
+            variant = FALSE;
+        }
+        g_string_append_c(out, '\n');
+    }
+    return g_string_free(out, FALSE);
+}
+
+static void ProxyReply(GOutputStream *os, const gchar *status, const gchar *type, const void *body, gsize len)
+{
+    g_autofree gchar *head = g_strdup_printf("HTTP/1.1 %s\r\nContent-Type: %s\r\n"
+                                             "Content-Length: %" G_GSIZE_FORMAT "\r\nCache-Control: no-cache\r\n"
+                                             "Connection: close\r\n\r\n", status, type, body ? len : 0);
+    g_output_stream_write_all(os, head, strlen(head), NULL, NULL, NULL);
+    if (body && len)
+    {
+        g_output_stream_write_all(os, body, len, NULL, NULL, NULL);
+    }
+}
+
+static gpointer ProxyClient(gpointer data)
+{
+    GSocketConnection *conn = data;
+    GDataInputStream *din = g_data_input_stream_new(g_io_stream_get_input_stream(G_IO_STREAM(conn)));
+    GOutputStream *os = g_io_stream_get_output_stream(G_IO_STREAM(conn));
+    g_autofree gchar *req = g_data_input_stream_read_line(din, NULL, NULL, NULL);
+    g_autofree gchar *origin = NULL;
+    guint idx = G_MAXUINT;
+    gchar *h;
+    g_filter_input_stream_set_close_base_stream(G_FILTER_INPUT_STREAM(din), FALSE);
+    /* the request headers up to the empty line */
+    while ((h = g_data_input_stream_read_line(din, NULL, NULL, NULL)))
+    {
+        gboolean end = !*h || !strcmp(h, "\r");
+        g_free(h);
+        if (end)
+        {
+            break;
+        }
+    }
+    if (req && g_str_has_prefix(req, "GET /k/"))
+    {
+        /* the key of an AES-128 "key://<hex>" line (HlsRewrite) */
+        guint8 key[16];
+        const gchar *hex = req + 7;
+        if (HexKey(hex, strspn(hex, "0123456789abcdefABCDEF"), key))
+        {
+            ProxyReply(os, "200 OK", "application/octet-stream", key, sizeof(key));
+        }
+        else
+        {
+            ProxyReply(os, "404 Not Found", "text/plain", NULL, 0);
+        }
+    }
+    else if (req && 1 == sscanf(req, "GET /p/%u.m3u8", &idx))
+    {
+        g_mutex_lock(&g_px_lock);
+        if (idx < g_px_origin->len)
+        {
+            origin = g_strdup(g_ptr_array_index(g_px_origin, idx));
+        }
+        g_mutex_unlock(&g_px_lock);
+    }
+    if (req && g_str_has_prefix(req, "GET /k/"))
+    {
+        /* answered above */
+    }
+    else if (!origin)
+    {
+        ProxyReply(os, "404 Not Found", "text/plain", NULL, 0);
+    }
+    else
+    {
+        g_autofree gchar *text = Fetch(origin, NULL);
+        g_autofree gchar *body = text ? HlsRewrite(text, origin, TRUE) : NULL;
+        ProxyReply(os, body ? "200 OK" : "502 Bad Gateway", "application/vnd.apple.mpegurl", body, body ? strlen(body) : 0);
+    }
+    g_object_unref(din);
+    g_io_stream_close(G_IO_STREAM(conn), NULL, NULL);
+    g_object_unref(conn);
+    return NULL;
+}
+
+static gpointer ProxyAccept(gpointer data)
+{
+    GSocketListener *listener = data;
+    for (;;)
+    {
+        GSocketConnection *conn = g_socket_listener_accept(listener, NULL, NULL, NULL);
+        if (conn)
+        {
+            g_thread_unref(g_thread_new("gst2-hlsproxy", ProxyClient, conn));
+        }
+        else
+        {
+            g_usleep(100000);
+        }
+    }
+    return NULL;
+}
+
+static gboolean ProxyStart(void)
+{
+    GSocketListener *listener;
+    g_autoptr(GInetAddress) lo = NULL;
+    g_autoptr(GSocketAddress) sa = NULL;
+    g_autoptr(GSocketAddress) eff = NULL;
+    if (g_px_port)
+    {
+        return TRUE;
+    }
+    listener = g_socket_listener_new();
+    lo = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+    sa = g_inet_socket_address_new(lo, 0);
+    if (!g_socket_listener_add_address(listener, sa, G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_TCP, NULL, &eff, NULL))
+    {
+        g_object_unref(listener);
+        return FALSE;
+    }
+    g_px_origin = g_ptr_array_new_with_free_func(g_free);
+    g_px_port = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(eff));
+    /* lives as long as the process */
+    g_thread_unref(g_thread_new("gst2-hlsproxy", ProxyAccept, listener));
+    return TRUE;
+}
+
+/* ---- entry points ---- */
+
+static gboolean HttpPathEndsWith(const gchar *uri, const gchar *suffix)
+{
+    g_autofree gchar *path = g_strndup(uri, strcspn(uri, "?#"));
+    return (g_str_has_prefix(path, "http://") || g_str_has_prefix(path, "https://")) && g_str_has_suffix(path, suffix);
+}
+
+static void KeysFromMpd(const gchar *text)
+{
+    static const gchar *const names[] = { "cenc_decryption_key=\"", "cenc_decryption_keys=\"" };
+    for (guint n = 0; n < G_N_ELEMENTS(names); ++n)
+    {
+        const gchar *p = text;
+        while ((p = strstr(p, names[n])))
+        {
+            const gchar *v = p + strlen(names[n]);
+            const gchar *e = strchr(v, '"');
+            g_autofree gchar *list = NULL;
+            if (!e)
+            {
+                break;
+            }
+            list = g_strndup(v, (gsize)(e - v));
+            KeyList(list);
+            p = e;
+        }
+    }
+}
+
+/*
+ * Before a play: keys in the MPD / HLS playlists. Returns the URI to play
+ * instead (the HLS proxy), or NULL to play the given one.
+ */
+gchar *DrmPrepare(const gchar *uri)
+{
+    guint before = KeysNew();
+    gchar *play = NULL;
+    if (g_px_port)
+    {
+        g_autofree gchar *own = g_strdup_printf("http://127.0.0.1:%u/", g_px_port);
+        if (g_str_has_prefix(uri, own))
+        {
+            return NULL;
+        }
+    }
+    g_mpd_webm = FALSE;
+    g_prep_cancel = FALSE;
+    g_prep_thread = g_thread_self();
+    if (HttpPathEndsWith(uri, ".mpd"))
+    {
+        g_autofree gchar *mpd = Fetch(uri, NULL);
+        g_mpd_webm = mpd && strstr(mpd, "video/webm");
+        if (mpd && strstr(mpd, "cenc_decryption_key"))
+        {
+            KeysFromMpd(mpd);
+        }
+    }
+    else if (HttpPathEndsWith(uri, ".m3u8"))
+    {
+        g_autofree gchar *top = Fetch(uri, NULL);
+        g_autoptr(GPtrArray) media = g_ptr_array_new_with_free_func(g_free);
+        gboolean cenc = FALSE;
+        if (top && strstr(top, "#EXT-X-STREAM-INF"))
+        {
+            /* a master playlist: the first variant and the renditions */
+            g_auto(GStrv) lines = g_strsplit(top, "\n", -1);
+            gboolean variant = FALSE;
+            gboolean first = TRUE;
+            for (gchar **l = lines; *l && media->len < HARVEST_MAX; ++l)
+            {
+                g_strchomp(*l);
+                if (g_str_has_prefix(*l, "#EXT-X-STREAM-INF"))
+                {
+                    variant = TRUE;
+                }
+                else if (g_str_has_prefix(*l, "#EXT-X-MEDIA:"))
+                {
+                    g_autofree gchar *u = TagAttr(*l, "URI");
+                    if (u)
+                    {
+                        g_ptr_array_add(media, gst_uri_join_strings(uri, u));
+                    }
+                }
+                else if (**l && '#' != **l)
+                {
+                    if (variant && first)
+                    {
+                        g_ptr_array_add(media, gst_uri_join_strings(uri, *l));
+                        first = FALSE;
+                    }
+                    variant = FALSE;
+                }
+            }
+            /* the variant decides: a CENC one is the reason for the proxy */
+            for (guint i = 0; i < media->len && !cenc; ++i)
+            {
+                const gchar *m = g_ptr_array_index(media, i);
+                g_autofree gchar *text = m ? Fetch(m, NULL) : NULL;
+                cenc = text && HlsNeedsProxy(text);
+            }
+        }
+        else if (top)
+        {
+            cenc = HlsNeedsProxy(top);
+        }
+        if (cenc && !g_prep_cancel && ProxyStart())
+        {
+            /* the keys now, before any segment: rewrite every known playlist once */
+            g_autofree gchar *r = HlsRewrite(top, uri, TRUE);
+            for (guint i = 0; i < media->len; ++i)
+            {
+                const gchar *m = g_ptr_array_index(media, i);
+                g_autofree gchar *text = m ? Fetch(m, NULL) : NULL;
+                g_autofree gchar *rm = text ? HlsRewrite(text, m, TRUE) : NULL;
+            }
+            play = ProxyUrl(uri);
+            LogDiag("drm: HLS keys through the playlist proxy %s", play);
+        }
+    }
+    g_prep_thread = NULL;
+    if (g_prep_cancel)
+    {
+        LogDiag("drm: playlist check stopped (input on stdin)");
+    }
+    if (KeysNew() != before)
+    {
+        LogDiag("drm: %u key(s) from the playlist", KeysNew() - before);
+        CencRegister();
+    }
+    return play;
+}
+
+/*
+ * WebM video in the last MPD: a switch to another Representation brings a
+ * new init segment (Tracks) into the running matroskademux - "Unexpected new
+ * TrackNumber", the stream stops. The demuxer then gets a fixed connection
+ * speed: it keeps the Representation it starts with (-M still limits it).
+ */
+gboolean DrmMpdWebm(void)
+{
+    return g_mpd_webm;
+}

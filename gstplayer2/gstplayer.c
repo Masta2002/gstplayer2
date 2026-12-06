@@ -306,7 +306,19 @@ static int HandleTracks(const char *argvBuff)
                 /* the answer names the type by a constant, never by the input */
                 const char type = ('a' == argvBuff[0]) ? 'a' : 's';
                 int id = -2;
-                sscanf(argvBuff+1, "%d", &id);
+                int pos = -1;
+                if ('i' == argvBuff[1])
+                {
+                    /* "ai<n>" / "si<n>": the n-th entry of the list (exteplayer3) */
+                    if (1 == sscanf(argvBuff + 2, "%d", &pos))
+                    {
+                        id = backend_track_id_at(type, pos);
+                    }
+                }
+                else
+                {
+                    sscanf(argvBuff+1, "%d", &id);
+                }
                 /* s-1: subtitles off (also the closed captions), as exteplayer3 */
                 if(id >= 0 || ('s' == type && -1 == id))
                 {
@@ -647,7 +659,7 @@ int main(int argc,char* argv[])
     signal(SIGINT, SigHandler);
     signal(SIGABRT, AbortHandler);
     /* inform client that we can handle additional commands */
-    int ver = 10032;
+    int ver = 10033;
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
      * ga<seconds> (keyframe at or after); playbin3 = --playbin3; drmkey =
