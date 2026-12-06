@@ -10,6 +10,7 @@
  * segments stay at the origin, gst2cencdec decrypts them with the keys.
  * Keys are never written to the log.
  */
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <gio/gio.h>
@@ -28,6 +29,27 @@ static gboolean g_mpd_webm;           /* the last MPD has WebM video */
 static GMutex g_px_lock;
 static GPtrArray *g_px_origin;        /* playlist URLs, index = proxy path */
 static guint16 g_px_port;
+
+static GThread *g_prep_thread;        /* DrmPrepare runs (before the command loop) */
+static gboolean g_prep_cancel;
+
+/* a command (q) or EOF on stdin while DrmPrepare still fetches: nobody reads
+ * stdin before backend_play() returns, a hanging playlist would hold the quit
+ * back for FETCH_WAIT_S. Nothing has read stdin yet, poll() on the fd is
+ * enough; the proxy thread (playback) is never cancelled. */
+static gboolean PrepCancelled(void)
+{
+    if (g_prep_thread != g_thread_self())
+    {
+        return FALSE;
+    }
+    if (!g_prep_cancel)
+    {
+        struct pollfd p = { .fd = 0, .events = POLLIN, .revents = 0 };
+        g_prep_cancel = poll(&p, 1, 0) > 0 && 0 != p.revents;
+    }
+    return g_prep_cancel;
+}
 
 /* ---- fetch with GStreamer's own source (souphttpsrc), -H applied ---- */
 
@@ -56,6 +78,10 @@ static gchar *Fetch(const gchar *uri, gsize *len)
     GByteArray *out;
     gboolean ok;
 
+    if (PrepCancelled())
+    {
+        return NULL;
+    }
     src = gst_element_make_from_uri(GST_URI_SRC, uri, NULL, NULL);
     sink = gst_element_factory_make("fakesink", NULL);
     if (!src || !sink)
@@ -93,7 +119,11 @@ static gchar *Fetch(const gchar *uri, gsize *len)
     }
     bus = gst_element_get_bus(pipe);
     gst_element_set_state(pipe, GST_STATE_PLAYING);
-    msg = gst_bus_timed_pop_filtered(bus, FETCH_WAIT_S * GST_SECOND, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
+    msg = NULL;
+    for (guint step = 0; step < FETCH_WAIT_S * 10 && !msg && !PrepCancelled(); ++step)
+    {
+        msg = gst_bus_timed_pop_filtered(bus, GST_SECOND / 10, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
+    }
     ok = msg && GST_MESSAGE_EOS == GST_MESSAGE_TYPE(msg);
     if (msg)
     {
@@ -566,6 +596,8 @@ gchar *DrmPrepare(const gchar *uri)
         }
     }
     g_mpd_webm = FALSE;
+    g_prep_cancel = FALSE;
+    g_prep_thread = g_thread_self();
     if (HttpPathEndsWith(uri, ".mpd"))
     {
         g_autofree gchar *mpd = Fetch(uri, NULL);
@@ -623,7 +655,7 @@ gchar *DrmPrepare(const gchar *uri)
         {
             cenc = HlsNeedsProxy(top);
         }
-        if (cenc && ProxyStart())
+        if (cenc && !g_prep_cancel && ProxyStart())
         {
             /* the keys now, before any segment: rewrite every known playlist once */
             g_autofree gchar *r = HlsRewrite(top, uri, TRUE);
@@ -636,6 +668,11 @@ gchar *DrmPrepare(const gchar *uri)
             play = ProxyUrl(uri);
             LogDiag("drm: HLS keys through the playlist proxy %s", play);
         }
+    }
+    g_prep_thread = NULL;
+    if (g_prep_cancel)
+    {
+        LogDiag("drm: playlist check stopped (input on stdin)");
     }
     if (KeysNew() != before)
     {
