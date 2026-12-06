@@ -4,6 +4,7 @@
  */
 #include "backend-internal.h"
 #include "cea608.h"
+#include "mkvflags.h"
 
 #include <gst/tag/tag.h>
 
@@ -203,6 +204,14 @@ guint TracksFrameRate(const GstStructure *str)
 }
 
 /* --- the track details exteplayer3 v188 reports, from caps and tags --- */
+
+/* E-AC-3 with an AC-3 core: ac3parse tags it "AC-3 (ATSC A/52)" (its first
+ * frame), the caps (gst-backend.c Ac3ParseCapsProbe) say E-AC-3 */
+static gboolean Eac3TaggedAc3(const GstStructure *s, const gchar *codec)
+{
+    return (s && codec && gst_structure_has_name(s, "audio/x-eac3") && strstr(codec, "AC-3") &&
+            !strstr(codec, "E-AC-3")) ? TRUE : FALSE;
+}
 
 static gchar *TagString(GstTagList *tags, const gchar *tag)
 {
@@ -470,12 +479,35 @@ static gchar *VideoExtra(const GstStructure *s, GstTagList *tags)
                            parN, parD, hdr, epr, bd, TagBitrate(tags), g_atomic_int_get(&g_bitstream_dv), primaries, transfer);
 }
 
-/* ",\"f\":0,\"t\":..": GStreamer has no forced flag of its own */
-static gchar *SubtitleExtra(GstTagList *tags)
+/* the forced flags of the subtitle tracks of a local MKV (mkvflags.c) */
+#define SUB_FORCED_MAX 64
+static guint8 g_sub_forced[SUB_FORCED_MAX];
+static int g_sub_forced_num = 0;
+
+void TracksForcedFromFile(const char *path)
+{
+    int n = -1;
+    g_sub_forced_num = 0;
+    if (path)
+    {
+        g_autofree gchar *low = g_ascii_strdown(path, -1);
+        if (g_str_has_suffix(low, ".mkv") || g_str_has_suffix(low, ".mka") || g_str_has_suffix(low, ".mks") ||
+            g_str_has_suffix(low, ".webm"))
+        {
+            n = MkvSubtitleForcedFile(path, g_sub_forced, SUB_FORCED_MAX);
+        }
+    }
+    g_sub_forced_num = n > 0 ? n : 0;
+}
+
+/* ",\"f\":..,\"t\":..": GStreamer has no forced flag of its own - from the
+ * MKV file; idx: the subtitle track in stream order */
+static gchar *SubtitleExtra(GstTagList *tags, int idx)
 {
     g_autofree gchar *title = TagString(tags, GST_TAG_TITLE);
     g_autofree gchar *et = json_escape(title ? title : "");
-    return g_strdup_printf(",\"f\":0,\"t\":\"%s\"", et);
+    int forced = (idx >= 0 && idx < g_sub_forced_num) ? g_sub_forced[idx] : 0;
+    return g_strdup_printf(",\"f\":%d,\"t\":\"%s\"", forced, et);
 }
 
 /* the dvb video sink reported the gamma of the decoded picture */
@@ -516,7 +548,8 @@ static gboolean IsVttCaps(const GstStructure *s)
 {
     const gchar *name = gst_structure_get_name(s);
     return (!strcmp(name, "text/vtt") || !strcmp(name, "text/x-webvtt") ||
-            !strcmp(name, "application/x-subtitle-vtt") || IsMatroskaWebVtt(s)) ? TRUE : FALSE;
+            !strcmp(name, "application/x-subtitle-vtt") || IsMatroskaWebVtt(s) ||
+            gst_structure_has_field(s, "gst2-webvtt")) ? TRUE : FALSE;
 }
 
 /*
@@ -529,7 +562,7 @@ static gboolean IsVttCaps(const GstStructure *s)
 static const gchar *SubtitleEncoding(const GstStructure *s, const gchar *demux, const gchar *codec)
 {
     const gchar *name = s ? gst_structure_get_name(s) : "";
-    if (!strcmp(name, "closedcaption/x-cea-608")) return "S_TEXT/EIA608";
+    if (!strcmp(name, "closedcaption/x-cea-608") || (s && gst_structure_has_field(s, "gst2-cea608"))) return "S_TEXT/EIA608";
     if (IsAssCaps(name)) return "S_TEXT/ASS";
     if (s && IsVttCaps(s)) return "S_TEXT/WEBVTT";
     if (!strcmp(name, "subpicture/x-pgs")) return "S_GRAPHIC/PGS";
@@ -671,6 +704,12 @@ static GstCaps *SubtitleSourceCaps(GstPad *textPad, gchar **demux)
 int SubtitleCcPayload(const GstStructure *s)
 {
     const gchar *format = NULL;
+    if (s && gst_structure_has_field(s, "gst2-cea608"))
+    {
+        /* as text/x-raw (SubPadCaps in gst-backend.c) */
+        format = gst_structure_get_string(s, "gst2-cea608");
+        return (format && !strcmp(format, "raw")) ? CEA608_PAYLOAD_608_RAW : CEA608_PAYLOAD_608_S334_1A;
+    }
     if (!s || !gst_structure_has_name(s, "closedcaption/x-cea-608"))
     {
         return -1;
@@ -852,6 +891,7 @@ void TracksReset(void)
     AudioInfoReset();
     g_audio_switch_deferred = -2;
     g_text_switch_deferred = -2;
+    g_sub_forced_num = 0;
     int i;
     for (i = 0; i < TRACK_LINE_NUM; ++i)
     {
@@ -1372,6 +1412,11 @@ static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks, int *unknown
              * ("MPEG-4 AAC" for audio/mpeg mpegversion 4, like the parser tag) */
             codec = gst_pb_utils_get_codec_description(caps);
         }
+        if (codec && type == GST_STREAM_TYPE_AUDIO && Eac3TaggedAc3(str, codec))
+        {
+            g_free(codec);
+            codec = gst_pb_utils_get_codec_description(caps);
+        }
         SetStr(&(t->Name), lang ? lang : "und");
         SetStr(&(t->Encoding), (type == GST_STREAM_TYPE_VIDEO || !codec) ? (str ? gst_structure_get_name(str) : "unknown") : codec);
         if (type == GST_STREAM_TYPE_TEXT && (str || codec))
@@ -1393,7 +1438,7 @@ static int Pb3Fill(GstStreamType type, TrackDescription_t **tracks, int *unknown
         }
         else if (type == GST_STREAM_TYPE_TEXT)
         {
-            t->Extra = SubtitleExtra(tags);
+            t->Extra = SubtitleExtra(tags, i);
         }
         else if (str)
         {
@@ -1853,7 +1898,10 @@ static void FillAudioTracks(void)
         {
             if (gst_tag_list_get_string(tags, GST_TAG_AUDIO_CODEC, &g_codec))
             {
-                SetStr(&(track->Encoding), (char *)g_codec);
+                if (!Eac3TaggedAc3(caps ? gst_caps_get_structure(caps, 0) : NULL, g_codec))
+                {
+                    SetStr(&(track->Encoding), (char *)g_codec);
+                }
                 g_free(g_codec);
             }
             if (gst_tag_list_get_string(tags, GST_TAG_LANGUAGE_CODE, &g_lang))
@@ -1940,6 +1988,8 @@ static void FillVideoTracks(void)
             g_video_tracks[0].height = g_dash.videoHeight;
             g_video_tracks[0].frame_rate = g_dash.videoFrameRate;
             g_video_tracks[0].progressive = -1;
+            /* HDR / Dolby Vision / profile as with playbin */
+            g_video_tracks[0].Extra = g_dash.videoCaps ? VideoExtra(g_dash.videoCaps, NULL) : NULL;
             g_video_num = 1;
         }
         g_mutex_unlock(&g_dash_lock);
@@ -2102,7 +2152,7 @@ static void FillSubtitlesTracks(void)
         {
             ++untagged;
         }
-        track->Extra = SubtitleExtra((tags && GST_IS_TAG_LIST(tags)) ? tags : NULL);
+        track->Extra = SubtitleExtra((tags && GST_IS_TAG_LIST(tags)) ? tags : NULL, i);
         if (tags && GST_IS_TAG_LIST(tags))
         {
             if (gst_tag_list_get_string(tags, GST_TAG_SUBTITLE_CODEC, &g_codec))
@@ -2513,6 +2563,28 @@ static gboolean IsCcStreamTrack(const int id)
         }
     }
     return FALSE;
+}
+
+/* the id of the track at position pos of the a_l / s_l list ("ai1" /
+ * "si1" of exteplayer3), -2 if there is none */
+int backend_track_id_at(const char type, const int pos)
+{
+    TrackDescription_t *tracks = ('a' == type) ? g_audio_tracks : g_subtitle_tracks;
+    int num = ('a' == type) ? g_audio_num : g_subtitle_num;
+    if (num <= 0)
+    {
+        if ('a' == type)
+        {
+            FillAudioTracks();
+        }
+        else
+        {
+            FillSubtitlesTracks();
+        }
+        tracks = ('a' == type) ? g_audio_tracks : g_subtitle_tracks;
+        num = ('a' == type) ? g_audio_num : g_subtitle_num;
+    }
+    return (tracks && pos >= 0 && pos < num) ? tracks[pos].Id : -2;
 }
 
 int backend_set_track(const char type, const int id)
