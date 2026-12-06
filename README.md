@@ -302,6 +302,36 @@ autoreconf --force --install && ./configure && make
 On a desktop (Debian / Ubuntu: `libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`) the same commands build it,
 and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiver's sinks.
 
+### Prebuilt packages (ipk)
+
+The images build both from the recipes. For an image whose feed has an older gstplayer2, every release
+`v<version>` has prebuilt packages that replace it (same package names as in the images):
+
+| File | Receivers |
+|---|---|
+| `gstplayer2_<version>_armv7ahf.ipk` | ARM, 32-bit images (`uname -m`: `armv7l`) |
+| `gstplayer2_<version>_mips32el.ipk` | MIPS (`uname -m`: `mips`), not tested on a receiver |
+| `gstplayer2_<version>_aarch64.ipk` | 64-bit ARM images (`uname -m`: `aarch64`) |
+| `gst-ifdsrc_<version>_<arch>.ipk` | the `ifd://` source for the same receivers |
+
+```sh
+opkg install --force-reinstall /tmp/gstplayer2_<version>_<arch>.ipk
+```
+
+They take the GStreamer of the image (1.16 or newer: the dvb sinks of the image are built against it) and need
+glibc 2.17 or newer. The [ipk workflow](.github/workflows/ipk.yml) builds them with zig against the headers of
+GStreamer 1.16.3 / GLib 2.64 and link stubs with exactly the symbols of those libraries
+([`sysroot.py`](.github/ipk/sysroot.py)), so a binary that needs a newer function does not link; GLib API after
+2.44 is a compile error. [`package.py`](.github/ipk/package.py) checks every file (machine, interpreter, glibc,
+needed libraries), [`smoke.sh`](.github/ipk/smoke.sh) plays files with the ARM binaries in Ubuntu 20.04
+containers (GStreamer 1.16.3, qemu-user). Locally:
+
+```sh
+python .github/ipk/sysroot.py armhf /tmp/sr --zig zig
+python .github/ipk/build.py armhf /tmp/sr out --zig zig
+python .github/ipk/package.py armhf out dist --version 10033
+```
+
 ---
 
 ## 🧪 Tests and checks
@@ -310,10 +340,11 @@ and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiv
 |---|---|
 | [Build and test](.github/workflows/ci.yml) | builds gstplayer2 with the recipe's call (no warning allowed) and with ASan / UBSan, builds gst-ifdsrc, then [`test_gstplayer2.py`](.github/ci/test_gstplayer2.py) plays generated files and an HTTP server's MP4 / HLS / DASH streams on x86_64 and aarch64: headers on every request, the DASH variants, track lists, the DASH audio switch, chapters, the radio title, a closed stdin, growing `ifd://` files, ... |
 | [Static analysis](.github/workflows/static-analysis.yml) | cppcheck and clang-tidy over gstplayer2 and gst-ifdsrc (advisory, findings in the job summary) |
-| [Ruff](.github/workflows/ruff.yml) | lint of the Python test script |
+| [Ruff](.github/workflows/ruff.yml) | lint of the Python scripts (tests, ipk build) |
 | [Hygiene](.github/workflows/hygiene.yml) / [Normalize](.github/workflows/normalize.yml) | LF line ends, file modes, whitespace of the changed lines; Normalize fixes them on `master` by itself |
 | [SonarCloud](.github/workflows/sonarcloud.yml) | code quality (Automatic Analysis, the workflow takes over once the project is switched to CI-based analysis) |
-| [Create Tag and Release](.github/workflows/tag_release.yml) | a new gstplayer2 version on `master` gets the tag `v<version>` and a release with the commits since the last one |
+| [Create Tag and Release](.github/workflows/tag_release.yml) | a new gstplayer2 version on `master` gets the tag `v<version>` and a release with the commits since the last one; the ipk workflow attaches the packages |
+| [ipk](.github/workflows/ipk.yml) | the prebuilt packages for armv7ahf / mips32el / aarch64: build against GStreamer 1.16 stubs, ELF checks, smoke test on GStreamer 1.16 (see [Prebuilt packages](#prebuilt-packages-ipk)) |
 | [Create Tag and Release (gst-ifdsrc)](.github/workflows/tag_release_ifdsrc.yml) | a new gst-ifdsrc version (`AC_INIT` in [`configure.ac`](gst-ifdsrc/configure.ac)) on `master` gets the tag `gst-ifdsrc-v<version>` and a release with the commits since the last one |
 
 ---

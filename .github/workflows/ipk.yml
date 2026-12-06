@@ -1,0 +1,202 @@
+name: ipk
+
+# Prebuilt packages of gstplayer2 and gst-ifdsrc for the receiver images:
+#   gstplayer2_<version>_armv7ahf.ipk   ARM (32-bit images, Architecture: all)
+#   gstplayer2_<version>_mips32el.ipk   MIPS
+#   gstplayer2_<version>_aarch64.ipk    64-bit ARM images
+# and gst-ifdsrc_<version>_<same>.ipk. GStreamer is not part of them: the
+# dvb sinks of the image are built against its GStreamer, the player uses
+# that one (1.16 or newer).
+#
+# Build (.github/ipk/): zig cc for glibc 2.17 against the headers of
+# GStreamer 1.16.3 / GLib 2.64 (Ubuntu 20.04) and link stubs that export
+# exactly the symbols of those libraries (sysroot.py): a binary that needs a
+# newer function does not link; GLib API after 2.44 is a compile error
+# (build.py). package.py checks every file (machine, interpreter, glibc,
+# needed libraries) and writes the ipks. smoke.sh plays three files with
+# the armv7ahf and aarch64 binaries in an Ubuntu 20.04 container of that
+# architecture (GStreamer 1.16.3, qemu-user); MIPS has no such container,
+# it gets the build checks only.
+#
+# When it runs:
+#   - a push or pull request that changes the player, gst-ifdsrc or these
+#     files: builds and tests, the ipks are kept with the run;
+#   - from "Create Tag and Release on Version Change" (workflow_call) after
+#     it made the release of a new version: attaches the ipks and
+#     SHA256SUMS to that release;
+#   - by hand with "tag" (e.g. v10033): builds that tag and attaches the
+#     ipks to its release (replaces files of the same name).
+
+on:
+  push:
+    paths:
+      - 'gstplayer2/**'
+      - 'gst-ifdsrc/**'
+      - '.github/ipk/**'
+      - '.github/workflows/ipk.yml'
+      - '.github/workflows/requirements-ipk.txt'
+  pull_request:
+    paths:
+      - 'gstplayer2/**'
+      - 'gst-ifdsrc/**'
+      - '.github/ipk/**'
+      - '.github/workflows/ipk.yml'
+      - '.github/workflows/requirements-ipk.txt'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach the ipks to (e.g. v10033); empty: only build'
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipk-${{ inputs.tag || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !inputs.tag }}
+
+jobs:
+  build:
+    name: build ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [armhf, mipsel, arm64]
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.tag || '' }}
+
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.13'
+
+    # zig from its wheel, checked against the hash
+    - name: Install zig
+      run: |
+        python -m pip install --only-binary :all: --require-hashes -r .github/workflows/requirements-ipk.txt
+        echo "ZIG=$(python -c 'import os, ziglang; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" >> "$GITHUB_ENV"
+
+    - name: Version
+      id: v
+      run: |
+        VERSION=$(sed -n 's/^ *int ver = \([0-9]*\);.*/\1/p' gstplayer2/gstplayer.c | head -n 1)
+        [ -n "$VERSION" ] || { echo "::error::no version in gstplayer2/gstplayer.c"; exit 1; }
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+    - name: GStreamer 1.16 headers and link stubs
+      run: python .github/ipk/sysroot.py ${{ matrix.arch }} "$RUNNER_TEMP/sysroot" --zig "$ZIG" --keyring /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+    - name: Compile
+      run: python .github/ipk/build.py ${{ matrix.arch }} "$RUNNER_TEMP/sysroot" out --zig "$ZIG"
+
+    - name: Check and package
+      run: |
+        python .github/ipk/package.py ${{ matrix.arch }} out dist --version ${{ steps.v.outputs.version }} \
+            --sysroot "$RUNNER_TEMP/sysroot" --source "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+        {
+          echo '### ${{ matrix.arch }}'
+          echo '```'
+          cat dist/*.manifest.txt
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ipk-${{ matrix.arch }}
+        path: dist
+        retention-days: 30
+
+    # the bare files for the smoke test
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: bin-${{ matrix.arch }}
+        path: |
+          out/gstplayer2
+          out/libgstifdsrc.so
+        retention-days: 7
+
+  smoke:
+    name: smoke ${{ matrix.arch }} (GStreamer 1.16)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: armhf
+            platform: linux/arm/v7
+          - arch: arm64
+            platform: linux/arm64
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.tag || '' }}
+
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: bin-${{ matrix.arch }}
+        path: bin
+
+    - name: qemu-user and test media
+      run: |
+        set -eux
+        sudo apt-get update -q
+        sudo apt-get install -y -q qemu-user-static ffmpeg
+        mkdir media
+        ffmpeg -v error -f lavfi -i testsrc2=size=320x180:rate=25 -f lavfi -i sine=frequency=440:sample_rate=48000 \
+            -t 6 -c:v libx264 -preset veryfast -g 25 -pix_fmt yuv420p -c:a aac -b:a 64k media/sample.mp4
+        ffmpeg -v error -i media/sample.mp4 -c copy media/sample.mkv
+        ffmpeg -v error -i media/sample.mp4 -c copy -f mpegts media/sample.ts
+        chmod +x bin/gstplayer2
+
+    - name: Play in Ubuntu 20.04 (${{ matrix.platform }})
+      run: |
+        docker run --rm --platform ${{ matrix.platform }} -v "$PWD/bin:/b:ro" -v "$PWD/media:/m:ro" \
+            -v "$PWD/.github/ipk:/s:ro" -e DEBIAN_FRONTEND=noninteractive ubuntu:20.04 sh -c '
+          apt-get update -q > /dev/null &&
+          apt-get install -y -q --no-install-recommends gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+              gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-tools > /dev/null &&
+          sh /s/smoke.sh /b /m ${{ needs.build.outputs.version }}'
+
+  release:
+    name: attach to the release
+    needs: [build, smoke]
+    if: ${{ inputs.tag != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: ipk-*
+        path: dist
+        merge-multiple: true
+
+    - name: Attach the ipks
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        set -eu
+        cd dist
+        ls -la
+        sha256sum -- *.ipk > SHA256SUMS
+        cat SHA256SUMS
+        gh release upload "$TAG" ./*.ipk SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+        {
+          echo "Attached to $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG:"
+          for f in *.ipk SHA256SUMS; do echo "- $f"; done
+        } >> "$GITHUB_STEP_SUMMARY"

@@ -4,7 +4,8 @@ name: Create Tag and Release on Version Change
 # of its GSTPLAYER_EXTENDED line, "int ver = <n>;" in
 # gstplayer2/gstplayer.c) changes on master, the tag
 # v<version> and a GitHub release with the commits since the previous tag are
-# created. Nothing happens when the tag exists already.
+# created, then the ipk workflow attaches the prebuilt packages to it.
+# Nothing happens when the tag exists already.
 # By hand: Actions tab -> "Create Tag and Release on Version Change".
 
 on:
@@ -25,6 +26,9 @@ concurrency:
 jobs:
   tag_and_release:
     runs-on: ubuntu-24.04
+    outputs:
+      created: ${{ steps.check_tag.outputs.skip != 'true' }}
+      version: ${{ steps.get_version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -88,6 +92,37 @@ jobs:
             ## Changes in this release
             ${{ steps.changelog.outputs.changelog }}
 
-            gstplayer2 and gst-ifdsrc are built by the image (OE recipes
-            `gstplayer2` and `gst-ifdsrc`, source revision of this
-            repository), the release has no packages of its own.
+            ## Packages
+
+            The images build gstplayer2 and gst-ifdsrc themselves (OE recipes
+            `gstplayer2` and `gst-ifdsrc`). For images whose feed has an older
+            gstplayer2, the ipks below replace it (they use the GStreamer of the
+            image, 1.16 or newer, and need glibc 2.17 or newer):
+
+            | File | Receivers |
+            |---|---|
+            | `gstplayer2_<version>_armv7ahf.ipk` | ARM, 32-bit images (`uname -m`: `armv7l`; e.g. Vu+ 4K, Zgemma H7, Octagon SF8008) |
+            | `gstplayer2_<version>_mips32el.ipk` | MIPS (`uname -m`: `mips`; e.g. Vu+ Solo2, Duo2) - not tested on a receiver |
+            | `gstplayer2_<version>_aarch64.ipk` | 64-bit ARM images (`uname -m`: `aarch64`) |
+
+            `gst-ifdsrc_*.ipk`: the GStreamer source for `ifd://` (E2iPlayer plays a
+            file while it downloads). The packages are attached by the `ipk`
+            workflow a few minutes after the release is created; `SHA256SUMS`
+            has their checksums. Install:
+
+            ```
+            opkg install --force-reinstall /tmp/gstplayer2_<version>_<arch>.ipk
+            ```
+
+            To go back to the player of the image: `opkg remove gstplayer2` and
+            install it again from the feed.
+
+  # the ipks of the new version, attached to the release
+  ipk:
+    needs: tag_and_release
+    if: needs.tag_and_release.outputs.created == 'true'
+    uses: ./.github/workflows/ipk.yml
+    with:
+      tag: v${{ needs.tag_and_release.outputs.version }}
+    permissions:
+      contents: write
