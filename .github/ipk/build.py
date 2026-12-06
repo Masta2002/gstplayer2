@@ -6,7 +6,9 @@ GStreamer 1.16 or newer has a newer one) and links against the stubs of
 sysroot.py (GStreamer 1.16 / GLib 2.64 exports); GLib API after 2.44 is an
 error (GLIB_VERSION_MAX_ALLOWED), as the version guard of the player says.
 
-usage: build.py <armhf|arm64|mipsel> <sysroot dir> <out dir> [--zig ZIG]
+usage: build.py <armhf|arm64|mipsel> <sysroot dir> <out dir> [--zig ZIG] [--src DIR]
+  --src  checkout of the sources to build (default: this repository; the
+         workflow builds a release tag with the scripts of master)
 out: <out>/gstplayer2, <out>/libgstifdsrc.so
 """
 import argparse
@@ -44,6 +46,7 @@ def main():
     ap.add_argument('sysroot')
     ap.add_argument('out')
     ap.add_argument('--zig', default='zig')
+    ap.add_argument('--src', default=ROOT)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.sysroot, 'cflags.txt')) as f:
@@ -55,7 +58,7 @@ def main():
 
     base = [a.zig, 'cc'] + TARGET[a.arch] + ['-std=gnu17', '-O2', '-g0', '-s', '-fno-omit-frame-pointer',
                                             '-funwind-tables'] + WARN + GLIB_LIMIT + inc
-    src = os.path.join(ROOT, 'gstplayer2')
+    src = os.path.join(a.src, 'gstplayer2')
     with open(os.path.join(src, 'Makefile')) as f:
         mk = f.read()
     srcs = mk.split('SRCS :=', 1)[1].split('\n', 1)[0].split()
@@ -65,7 +68,7 @@ def main():
         ['-o', os.path.join(a.out, 'gstplayer2')])
 
     # gst-ifdsrc: the GStreamer plugin for ifd:// (files still downloading)
-    isrc = os.path.join(ROOT, 'gst-ifdsrc')
+    isrc = os.path.join(a.src, 'gst-ifdsrc')
     with open(os.path.join(isrc, 'configure.ac')) as f:
         ac = f.read()
     ver = ac.split('AC_INIT(', 1)[1].split(')', 1)[0].split(',')[1].strip(' []\n')
