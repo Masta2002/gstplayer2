@@ -1,5 +1,5 @@
 /*
- * What gst-backend.c, tracks.c, closedcaptions.c, audioinfo.c and cencdec.c
+ * What gst-backend.c, tracks.c, closedcaptions.c, audioinfo.c, cencdec.c and cencmoov.c
  * share - nothing else of one file is visible to the others. Not for the
  * front end (gstplayer.c sees only gst-backend.h).
  */
@@ -140,6 +140,23 @@ guint AudioInfoAacChannels(const GstStructure *s);
 
 gboolean CencAddKey(const char *arg);
 gboolean CencRegister(void);
+gboolean CencHaveKeys(void);
+
+/* ---- cencmoov.c ---- */
+
+/* the encryption of one sample of an MP4 without fragments */
+typedef struct
+{
+    gboolean cbcs;
+    guint crypt, skip;
+    guint8 kid[16];
+    guint8 iv[16];
+    guint nsub;
+    guint8 *subs;   /* nsub * 6 bytes (clear 16 bit, encrypted 32 bit), g_free */
+} CencMoovSample_t;
+
+void CencMoovWatch(GstElement *qtdemux);
+gboolean CencMoovSample(guint trackId, GstClockTime dts, gsize size, guint *hint, CencMoovSample_t *out);
 
 /* ---- drmprep.c ---- */
 

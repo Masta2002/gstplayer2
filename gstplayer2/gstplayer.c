@@ -659,7 +659,7 @@ int main(int argc,char* argv[])
     signal(SIGINT, SigHandler);
     signal(SIGABRT, AbortHandler);
     /* inform client that we can handle additional commands */
-    int ver = 10033;
+    int ver = 10034;
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
      * ga<seconds> (keyframe at or after); playbin3 = --playbin3; drmkey =

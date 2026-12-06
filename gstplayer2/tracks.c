@@ -1017,6 +1017,9 @@ static void HlsAudioMetaGet(const gchar *contents, int idx, gchar **lang, gchar 
 static int SetStr(char **set, const char *val);
 static GstStreamCollection *g_pb3_collection = NULL;
 static GPtrArray *g_pb3_selected = NULL;   /* stream ids (gchar *) playbin3 plays */
+/* a text stream switched to (its id): the flush seek once it is selected */
+static gchar *g_pb3_text_flush = NULL;
+static void FlushAfterSwitch(void);
 /* stream id -> language: the manifest language (DASH lang, HLS EXT-X-MEDIA)
  * is in the first tags of a stream only, decodebin3 replaces them with the
  * parser tags once the stream plays */
@@ -1046,6 +1049,7 @@ void Pb3Reset(void)
     Pb3DropCollection();
     /* the only reference: unref frees it with its ids */
     g_clear_pointer(&g_pb3_selected, g_ptr_array_unref);
+    g_clear_pointer(&g_pb3_text_flush, g_free);
 }
 
 /* the n-th stream of a type in the collection, NULL if there is none */
@@ -1214,6 +1218,14 @@ void Pb3TakeSelected(GstMessage *msg)
         {
             g_ptr_array_add(g_pb3_selected, g_strdup(gst_stream_get_stream_id(s)));
             gst_object_unref(s);
+        }
+    }
+    for (i = 0; g_pb3_text_flush && i < g_pb3_selected->len; ++i)
+    {
+        if (!g_strcmp0(g_ptr_array_index(g_pb3_selected, i), g_pb3_text_flush))
+        {
+            g_clear_pointer(&g_pb3_text_flush, g_free);
+            FlushAfterSwitch();
         }
     }
     TracksMarkDirty();
@@ -1651,11 +1663,43 @@ static int SelectSubtitleTrack(unsigned int i)
     }
     if (isPlaybin3())
     {
-        /* no flush seek needed: playbin3 switches on its own */
+        GstStream *s = Pb3Stream(GST_STREAM_TYPE_TEXT, (int)i);
+        const gchar *id = s ? gst_stream_get_stream_id(s) : NULL;
+        g_autofree gchar *uri = NULL;
+        gboolean already = FALSE, file;
+        guint k;
+        for (k = 0; id && g_pb3_selected && k < g_pb3_selected->len; ++k)
+        {
+            already = already || !g_strcmp0(g_ptr_array_index(g_pb3_selected, k), id);
+        }
+        g_object_get(g_gst_playbin, "current-uri", &uri, NULL);
+        /* a file demuxer gives a text stream ahead of the time (MP4: the
+         * cues of 13 and 22 s at 10 s, while the stream was not selected -
+         * lost; CEA-608 MOV: all in the first second, before "s"): the
+         * flush seek as with playbin, once playbin3 selected it. HLS / DASH
+         * fetch a text stream only when it is selected */
+        file = id && uri && !strstr(uri, ".m3u8") && !strstr(uri, ".mpd");
+        g_clear_pointer(&g_pb3_text_flush, g_free);
+        if (already)
+        {
+            /* it plays already: no select-streams (sent with the flush seek
+             * right after it, playbin3 stood at 240 ms) */
+            g_subtitle_idx = (int)i;
+            TracksMarkDirty();
+            if (file)
+            {
+                FlushAfterSwitch();
+            }
+            return 0;
+        }
         ret = Pb3Select(GST_STREAM_TYPE_TEXT, (int)i);
         if (0 == ret)
         {
             g_subtitle_idx = (int)i;
+            if (file)
+            {
+                g_pb3_text_flush = g_strdup(id);
+            }
         }
         return ret;
     }

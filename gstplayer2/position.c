@@ -11,6 +11,60 @@ static gint64 AbsDiff(gint64 a, gint64 b)
     return a > b ? a - b : b - a;
 }
 
+/*
+ * HLS VOD with playbin: the dvb sink gives the time stamps of the stream,
+ * which may start later than 0 (Apple bipbop_adv_example_hevc: 9.9 s at the
+ * first picture, the segment starts at 0) - exteplayer3 and playbin3 count
+ * from the start of the stream. In the first seconds of a stream without a
+ * seek: a decoder time ahead of the time played by an amount that stays the
+ * same for 1 s is the start offset; it holds for the whole stream (a seek
+ * to 300 s lands at the time stamp 310 s). A time that is not ahead in the
+ * first second: no offset. The decoder time without the offset.
+ */
+static gint64 HlsStartOffset(const PosInputs *in, PosState *st, gint64 dec_ms, gint64 now_ms)
+{
+    if (!st->offset_done && in->playing && st->seek_target_ms < 0 && st->first_play_at_ms)
+    {
+        gint64 played_ms = now_ms - st->first_play_at_ms;
+        gint64 cand = dec_ms - played_ms;
+        /* also while the length is not known yet (a VOD looks live for the
+         * first moment: J 10036 slipped through then), but not the time of
+         * a live stream (hours) */
+        if (dec_ms > played_ms + 1500 && cand < 60000)
+        {
+            if (!st->offset_cand_at_ms || AbsDiff(cand, st->offset_cand_ms) > 1000)
+            {
+                st->offset_cand_ms = cand;
+                st->offset_cand_at_ms = now_ms;
+            }
+            else if (!in->live && now_ms - st->offset_cand_at_ms >= 1000)
+            {
+                st->start_offset_ms = st->offset_cand_ms;
+                st->offset_done = TRUE;
+            }
+        }
+        else if (played_ms >= 1000 && dec_ms <= played_ms + 1500)
+        {
+            st->offset_done = TRUE;
+        }
+        if (played_ms >= 8000)
+        {
+            /* a live stream keeps its time; a VOD decided by now */
+            st->offset_done = TRUE;
+            if (in->live)
+            {
+                st->start_offset_ms = 0;
+            }
+        }
+        if (!st->offset_done && st->offset_cand_at_ms)
+        {
+            /* while it is a candidate: from it, so the start is not 10 s */
+            return MAX(dec_ms - st->offset_cand_ms, 0);
+        }
+    }
+    return MAX(dec_ms - st->start_offset_ms, 0);
+}
+
 gint64 computePosition(const PosInputs *in, PosState *st)
 {
     gint64 pos_ms = -1;
@@ -93,6 +147,10 @@ gint64 computePosition(const PosInputs *in, PosState *st)
                      * that started again (small): a keyframe before the
                      * target is no restart */
                     st->pb3_offset_ms = st->seek_target_ms - dec_ms;
+                }
+                if (in->hls && !in->playbin3)
+                {
+                    dec_ms = HlsStartOffset(in, st, dec_ms, now_ms);
                 }
                 pos_ms = dec_ms + (in->playbin3 ? st->pb3_offset_ms : 0);
                 {

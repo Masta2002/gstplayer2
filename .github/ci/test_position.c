@@ -242,5 +242,55 @@ int main(void)
         st.seek_started_ms = NOW_MS - 3000;
         expect("live after a seek back: the new time", computePosition(&in, &st), 30000);
     }
+    {
+        /* HLS VOD whose time stamps start at 10 s (Apple
+         * bipbop_adv_example_hevc, playbin): the decoder gave 9940 ms at the
+         * first picture and 11616 ms 1.6 s later; exteplayer3 / playbin3
+         * count from 0. The length is not known for the first moment */
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        st.first_play_at_ms = NOW_MS - 50;
+        PosInputs in = playing(9990, 11000);
+        in.hls = TRUE;
+        in.live = TRUE;
+        expect("HLS 10 s stamps: the start is not 10 s", computePosition(&in, &st), 50);
+        in = playing(10540, 11000);
+        in.hls = TRUE;
+        in.now_us = NOW_US + 500000;
+        expect("HLS 10 s stamps: from the start", computePosition(&in, &st), 600);
+        in = playing(11640, 12000);
+        in.hls = TRUE;
+        in.now_us = NOW_US + 1600000;
+        expect("HLS 10 s stamps: offset learnt", computePosition(&in, &st), 1700);
+        expect("HLS 10 s stamps: the offset", st.start_offset_ms, 9990 - 50);
+        /* a seek to 300 s lands at the time stamp 310 s */
+        st.seek_target_ms = 300000;
+        st.seek_target_pending = FALSE;
+        in = playing(310940, 311000);
+        in.hls = TRUE;
+        in.now_us = NOW_US + 9000000;
+        expect("HLS 10 s stamps: after a seek", computePosition(&in, &st), 301000);
+    }
+    {
+        /* an HLS from 0 (ffmpeg TS starts at 1.4 s): no offset */
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        st.first_play_at_ms = NOW_MS - 1200;
+        PosInputs in = playing(2600, 3000);
+        in.hls = TRUE;
+        expect("HLS from 1.4 s: as it is", computePosition(&in, &st), 2600);
+        expect("HLS from 1.4 s: decided, no offset", st.offset_done && 0 == st.start_offset_ms, 1);
+    }
+    {
+        /* a live HLS: its time (hours) is no start offset */
+        PosState st = fresh();
+        st.dec_synced = TRUE;
+        st.first_play_at_ms = NOW_MS - 4000;
+        PosInputs in = playing(7192825, 7192900);
+        in.hls = TRUE;
+        in.live = TRUE;
+        computePosition(&in, &st);
+        expect("live HLS: no offset", st.start_offset_ms, 0);
+    }
     return g_failed;
 }
