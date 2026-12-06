@@ -1,5 +1,5 @@
 /*
- * What gst-backend.c, tracks.c, closedcaptions.c, audioinfo.c, cencdec.c and cencmoov.c
+ * What gst-backend.c, tracks.c, closedcaptions.c, audioinfo.c, cencdec.c, cencmoov.c and gsub.c
  * share - nothing else of one file is visible to the others. Not for the
  * front end (gstplayer.c sees only gst-backend.h).
  */
@@ -127,6 +127,21 @@ void CcEnable(const gboolean on);
 void CcStreamSelect(const gboolean on);
 /* subtitle sink streaming thread: a buffer of that stream, ms stream time */
 void CcStreamBuffer(const guint8 *data, gsize size, int payload, gint64 ms);
+
+/* ---- gsub.c ---- */
+
+/* -G given: picture subtitles as PNG files + s_a */
+gboolean GsubEnabled(void);
+/* subtitle sink streaming thread: a buffer of a PGS / DVB / DVD stream */
+void GsubBuffer(GstPad *pad, const GstStructure *caps, GstBuffer *buffer, int trackId);
+/* the "gsub" application message: its line to the front end */
+void GsubBusMessage(const GstStructure *s);
+/* the subtitle sink: s_f and a decoder reset on a flush */
+void GsubAttachSink(GstElement *sink);
+/* a subtitle pad of matroskademux: the DVD palette of its idx */
+void GsubWatchDemuxPad(GstPad *pad);
+void GsubSetVideoSize(int w, int h);
+void GsubStop(void);
 
 /* ---- audioinfo.c ---- */
 

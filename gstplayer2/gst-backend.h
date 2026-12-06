@@ -120,6 +120,9 @@ int backend_set_download_timeout(const uint64_t mseconds);
 int backend_set_is_live(const gboolean live);
 /* DASH: limit the video representation (0 = no limit) */
 int backend_set_dash_max_video(const int width, const int height);
+/* -G <dir> [-W <w>x<h>]: picture subtitles as PNG files (exteplayer3 -G);
+ * size NULL keeps 1280x720; -1 for a directory / size that is refused */
+int backend_set_graphic_subtitles(const char *dir, const char *size);
 /* returns a newly allocated copy of str escaped for a JSON string value (g_free it) */
 gchar *json_escape(const gchar *str);
 

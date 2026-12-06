@@ -137,6 +137,7 @@ In iptvplayer-bin-components the sources were in `gstplayer/common/` + `gstplaye
 - **HTTP headers** for every request (`-H key=value`: Referer, Cookie, User-Agent, ..., also proxies), on the media URL, the HLS / DASH manifest, the segments and the keys
 - **Tracks** reported on their own whenever they change (also when the caps come late), switching audio and subtitle tracks, with the details exteplayer3 v188 gives: codec description, channels, sample rate, language, title; video size, frame rate, scan type, aspect ratio, HDR type, profile, bit depth, colour primaries / transfer
 - **Embedded text subtitles** (`-e`) as JSON (start, duration, text): SubRip, ASS / SSA (the dialogue fields and override tags taken off), WebVTT (also in Matroska / WebM), 3GPP timed text; the tracks named as exteplayer3 names them (`S_TEXT/SUBRIP`, `S_TEXT/ASS`, `S_TEXT/WEBVTT`, `S_TEXT/MOV`, `S_TEXT/EIA608`, `S_GRAPHIC/PGS`, `S_GRAPHIC/DVB`, ...); picture subtitles of a stream are taken and dropped so they cannot stop it
+- **Picture subtitles** (`-G <dir>`) as exteplayer3 `-G`: Blu-ray PGS, DVB and DVD (VobSub, with the palette of the Matroska idx) decoded by gstplayer2 itself, scaled to the window (`-W`, 1280x720), each page as PNG files in the directory and `s_a` with their rectangles; `s_f` when a seek or a switch flushes them; the tracks `S_GRAPHIC/PGS`, `S_GRAPHIC/DVB`, `S_GRAPHIC/VOBSUB` are offered then (XSUB not)
 - **HLS audio names:** with the patched hlsdemux of some OE-A images (`/tmp/gsthlsaudiometa.info`, as servicemp3) the language and name of each EXT-X-MEDIA rendition
 - **Chapters** (`c_l`, MKV / MP4) and the **song of a radio stream** (`m_t`, ICY StreamTitle or the stream's tags)
 - **Start position** (`--start`), seeks to a second with a fraction, to the keyframe at or after a position, relative jumps that stop before the end
@@ -170,6 +171,8 @@ gstplayer2 <url or file> [options]
 |---|---|
 | `-i <n>` | audio track to start with (index of `a_l`) |
 | `-e` | embedded subtitles on (text subtitles as `PLAYBACK_SUBTITLE`) |
+| `-G <dir>` | picture subtitles (PGS, DVB, VobSub) as PNG files in `<dir>` and `s_a` (as exteplayer3 `-G`; an absolute path of letters, digits, `/ . _ - +`); implies `-e`. The directory is emptied at the start and at the end, the front end deletes a file once its page is over |
+| `-W <W>x<H>` | the window the picture subtitles are scaled to (default 1280x720; exteplayer3 has `-W` / `-H`, here `-H` is a header) |
 | `-H <key>=<value>` | HTTP header (repeatable); `proxy`, `proxy-id`, `proxy-pw` set the proxy |
 | `-s <KB>` | buffer size of a network stream |
 | `-d <s>` | buffer duration of a network stream |
@@ -270,6 +273,8 @@ and skips the others.
 | `c_l` | chapters: `[{"id", "s" (start ms), "e" (end ms), "t" (title)}, ...]` |
 | `m_t` | the song of a stream without video: `rt` ("Artist - Title"), `t`, `a` |
 | `PLAYBACK_SUBTITLE` | a text subtitle (`-e`): `start`, `duration` (ms), `text`; closed captions with `cc` 1, sent in pieces that follow each other without overlap |
+| `s_a` | a page of picture subtitles (`-G`), as exteplayer3: `id` (track), `s` (start ms), `e` (end ms, `null` = until the next page), `r` = `[{"x","y","w","h","f"}]` (rectangles in the `-W` window, `f` = file in the `-G` directory); `r` empty clears the screen. A page without a time stamp is dropped (`GST_WARNING`) |
+| `s_f` | the picture subtitles were flushed (seek, track switch): pages announced before are void |
 | `PLAYBACK_BUFFERING` | buffer fill of a network stream in 10 % steps (`percent`) |
 | `BITRATE` | the measured bitrate in kbit/s, `v` / `a` (-1 unknown), every 5 s when it changed by 5 % |
 | `PLAYBACK_REDIRECT` | a `redirect` message is followed: `uri` |
@@ -354,6 +359,7 @@ python .github/ipk/package.py armhf out dist --version 10033
 
 | Version | Changes |
 |---|---|
+| 10037 | picture subtitles as exteplayer3 `-G`: PGS, DVB and DVD sub-pictures (VobSub) decoded by gstplayer2 (`gsubdec.c`, no FFmpeg), scaled to the `-W` window, PNG files (zlib through GIO) and `s_a` / `s_f`; `GSTPLAYER_EXTENDED` `gsub`; `si<n>` counts the list positions as `s_l` shows them (hidden picture tracks counted before); `--log` is a long option only (`-G` is the picture subtitle directory) |
 | 10036 | `PLAYBACK_TRICK_END` (`dir` 1 / -1) as exteplayer3 when fast forward / rewind reaches the end / the start: the front end leaves its trick mode (ServiceApp: SOF / EOF) instead of showing the speed while the stream already plays normally |
 | 10035 | DASH with WebM video (VP9): one Representation, the best one `-M` allows, through the MPD proxy (dashdemux starts with the lowest and switched up after the first segment - the new init segment stopped matroskademux), the seek goes to dashdemux (matroskademux has no index in push mode); DASH pipeline: Dolby Vision profile and closed captions from the video buffers (the sink came after the state change that looked for it) |
 | 10034 | CENC MP4 without fragments (ffmpeg `-encryption_scheme`: `senc` / `saiz` / `saio` in the moov; qtdemux played its samples undecrypted), local and over http; HLS with playbin: a stream whose time stamps start later than 0 (Apple bipbop 9.9 s) counted from its start as exteplayer3 / playbin3 (the position started at 10 s and jumped back to 0); playbin3: a subtitle switch in a file (MP4 mov_text, CEA-608 of MOV) gets its cues - the flush seek as with playbin (the demuxer had given them out before the stream was selected) |

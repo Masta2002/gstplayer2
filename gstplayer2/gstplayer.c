@@ -367,7 +367,8 @@ static void PrintUsage(void)
     printf("Usage: gstplayer filePath [-i audio-track index] [-l is-live (0|1)] [-t download-timeout (ms)] "
            "[-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] "
            "[-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds] "
-           "[--playbin3|--playbin] [--key kid:key]... [-L level] [--log file]\n");
+           "[--playbin3|--playbin] [--key kid:key]... [-L level] [--log file] "
+           "[-G dir (picture subtitles as PNG files)] [-W window WxH (1280x720)]\n");
 }
 
 /* the commands of the front end until playback ends; the exit code */
@@ -659,12 +660,13 @@ int main(int argc,char* argv[])
     signal(SIGINT, SigHandler);
     signal(SIGABRT, AbortHandler);
     /* inform client that we can handle additional commands */
-    int ver = 10036;
+    int ver = 10037;
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
      * ga<seconds> (keyframe at or after); playbin3 = --playbin3; drmkey =
-     * --key kid:key (CENC, as exteplayer3) */
-    fprintf(stderr, "{\"GSTPLAYER_EXTENDED\":{\"version\":%d,\"gst_ver_major\":%d,\"start\":1,\"c_l\":1,\"seekms\":1,\"playbin3\":1,\"drmkey\":1}}\n", ver, GST_VERSION_MAJOR);
+     * --key kid:key (CENC, as exteplayer3); gsub = -G / -W (PGS, DVB, DVD
+     * subtitles as PNG files and s_a, as exteplayer3 -G) */
+    fprintf(stderr, "{\"GSTPLAYER_EXTENDED\":{\"version\":%d,\"gst_ver_major\":%d,\"start\":1,\"c_l\":1,\"seekms\":1,\"playbin3\":1,\"drmkey\":1,\"gsub\":1}}\n", ver, GST_VERSION_MAJOR);
 
     int c;
     opterr = 0;
@@ -682,9 +684,11 @@ int main(int argc,char* argv[])
         {"playbin3", no_argument, NULL, '3'},
         {"playbin", no_argument, NULL, '2'},
         {"key", required_argument, NULL, 'K'},
-        {"log", required_argument, NULL, 'G'},
+        {"log", required_argument, NULL, 'O'},
         {NULL, 0, NULL, 0}
     };
+    const char *graphicSubDir = NULL;
+    const char *graphicSubSize = NULL;
     double startSeconds = 0.0;
     /* playbin unless --playbin3 (--playbin = default, explicit);
      * GSTPLAYER2_PLAYBIN3=1 / =0 for front ends that cannot pass options */
@@ -696,7 +700,7 @@ int main(int argc,char* argv[])
             usePlaybin3 = env > 0 ? 1 : 0;
         }
     }
-    while ((c = getopt_long (argc-1, argv+1, "i:r:s:d:p:t:l:v:a:eH:M:L:", longOptions, NULL)) != -1)
+    while ((c = getopt_long (argc-1, argv+1, "i:r:s:d:p:t:l:v:a:eH:M:L:G:W:", longOptions, NULL)) != -1)
         switch (c)
         {
         case '3':
@@ -713,9 +717,18 @@ int main(int argc,char* argv[])
                 exit(GP2_EXIT_ERROR);
             }
             break;
-        case 'G':
+        case 'O':
             /* --log <file>: the JSON lines and GStreamer's debug output */
             LogStart(optarg, -1);
+            break;
+        case 'G':
+            /* -G <dir>: picture subtitles as PNG files (exteplayer3 -G) */
+            graphicSubDir = optarg;
+            break;
+        case 'W':
+            /* -W <w>x<h>: the window they are scaled to (exteplayer3: -W / -H,
+             * -H is an HTTP header here) */
+            graphicSubSize = optarg;
             break;
         case 'L':
         {
@@ -795,6 +808,16 @@ int main(int argc,char* argv[])
             PrintUsage();
             exit(GP2_EXIT_ERROR);
         }
+    if (graphicSubDir)
+    {
+        if (0 != backend_set_graphic_subtitles(graphicSubDir, graphicSubSize))
+        {
+            printf("Invalid -G / -W value '%s' '%s'\n", graphicSubDir, graphicSubSize ? graphicSubSize : "");
+            exit(GP2_EXIT_ERROR);
+        }
+        /* the subtitle sink takes their buffers */
+        subtitlesEnabled = TRUE;
+    }
 
     InitInOut();
     backend_init(&argc, &argv, g_pfd[1]);

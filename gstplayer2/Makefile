@@ -18,8 +18,8 @@ GST_LIBS   := $(shell $(PKG_CONFIG) --libs $(GST_PKGS))
 PROG       ?= gstplayer2
 CSTD       ?= -std=gnu17
 
-SRCS := gstplayer.c gst-backend.c position.c mkvflags.c tracks.c closedcaptions.c cea608.c audioinfo.c cencdec.c cencmoov.c drmprep.c aes128.c log.c
-HDRS := gst-backend.h backend-internal.h position.h cea608.h aes128.h log.h
+SRCS := gstplayer.c gst-backend.c position.c mkvflags.c tracks.c closedcaptions.c cea608.c audioinfo.c cencdec.c cencmoov.c drmprep.c aes128.c log.c gsub.c gsubdec.c
+HDRS := gst-backend.h backend-internal.h position.h cea608.h aes128.h log.h gsubdec.h
 
 all: $(PROG)
 

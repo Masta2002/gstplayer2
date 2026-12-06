@@ -16,7 +16,7 @@ import os
 import re
 import sys
 
-OWN = re.compile(r'gstplayer2/(gstplayer|gst-backend|tracks|closedcaptions|cea608|audioinfo|cencdec|cencmoov|drmprep|position|mkvflags|aes128|log)\.c:\d+')
+OWN = re.compile(r'gstplayer2/(gstplayer|gst-backend|tracks|closedcaptions|cea608|audioinfo|cencdec|cencmoov|drmprep|position|mkvflags|aes128|log|gsub|gsubdec)\.c:\d+')
 
 
 def leaks(text):

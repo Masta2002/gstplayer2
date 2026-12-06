@@ -431,6 +431,11 @@ static void gstCBsubtitleAvail(GstElement *subsink, GstBuffer *buffer, G_GNUC_UN
     }
     if (!text)
     {
+        /* -G: PGS / DVB / DVD as PNG files (else only taken and dropped) */
+        if (GsubEnabled() && g_subtitle_idx >= 0 && CC_TRACK_ID != g_subtitle_idx)
+        {
+            GsubBuffer(pad, cs, buffer, g_subtitle_idx);
+        }
         gst_buffer_unref(buffer);
         return;
     }
@@ -1773,6 +1778,11 @@ static gboolean gstBusCall(G_GNUC_UNUSED GstBus *bus, GstMessage *msg)
                 g_autofree gchar *escapedText = json_escape(text);
                 fprintf(stderr, "{\"PLAYBACK_SUBTITLE\":{\"start\":%lld, \"duration\":%lld, \"text\":\"%s\"}}\n", (long long)GST_TIME_AS_MSECONDS(start), (long long)GST_TIME_AS_MSECONDS(duration), escapedText);
             }
+            else if (!strcmp(messagename, "gsub"))
+            {
+                /* s_a / s_f of the picture subtitles (-G) */
+                GsubBusMessage(msgstruct);
+            }
         }
         break;
     }
@@ -2705,6 +2715,11 @@ static void SubPadAdded(G_GNUC_UNUSED GstElement *demux, GstPad *pad, G_GNUC_UNU
     gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, SubPadProbe, NULL, NULL);
 }
 
+static void GsubPadAdded(G_GNUC_UNUSED GstElement *demux, GstPad *pad, G_GNUC_UNUSED gpointer data)
+{
+    GsubWatchDemuxPad(pad);
+}
+
 /* deep-element-added of playbin / playbin3 */
 static void SubDemuxHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element,
                          G_GNUC_UNUSED gpointer data)
@@ -2719,6 +2734,11 @@ static void SubDemuxHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin
     {
         /* CENC without fragments: the info from the moov */
         CencMoovWatch(element);
+    }
+    if (GsubEnabled() && !strcmp(name, "matroskademux"))
+    {
+        /* VobSub: the palette of the idx comes as an event on its pad */
+        g_signal_connect(element, "pad-added", G_CALLBACK(GsubPadAdded), NULL);
     }
 }
 
@@ -3026,6 +3046,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
                      * live stream), and with it the switch to new pads */
                     g_object_set (G_OBJECT (g_subsink), "sync", FALSE, NULL);
                     g_signal_connect (g_subsink, "notify::sync", G_CALLBACK (gstCBsubsinkSync), NULL);
+                    GsubAttachSink(g_subsink);
                     g_object_set (G_OBJECT (g_gst_playbin), "text-sink", g_subsink, NULL);
                     if (!g_is_pb3)
                     {
@@ -4130,6 +4151,8 @@ void backend_deinit(void)
 {
     backend_stop();
     g_sfd = -1;
+    /* the PNG files of the picture subtitles */
+    GsubStop();
     /* only when the pipeline is gone: its video sink holds the device */
     if (NULL == g_gst_playbin)
     {

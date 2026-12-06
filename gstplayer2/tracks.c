@@ -125,6 +125,7 @@ void UpdateVideoTrackInf_1(G_GNUC_UNUSED const int aspect, const int width, cons
     TrackDescription_t *pVidTrack = GetVideoTrackForUpdate();
     g_video_sink_inf.width = width;
     g_video_sink_inf.height = height;
+    GsubSetVideoSize(width, height);
     if(pVidTrack)
     {
         pVidTrack->width = width;
@@ -568,6 +569,7 @@ static const gchar *SubtitleEncoding(const GstStructure *s, const gchar *demux, 
     if (!strcmp(name, "subpicture/x-pgs")) return "S_GRAPHIC/PGS";
     if (!strcmp(name, "subpicture/x-dvb")) return "S_GRAPHIC/DVB";
     if (!strcmp(name, "subpicture/x-xsub")) return "S_GRAPHIC/XSUB";
+    if (!strcmp(name, "subpicture/x-dvd") || !strcmp(name, "video/x-dvd-subpicture")) return "S_GRAPHIC/VOBSUB";
     if (codec && *codec)
     {
         if (strstr(codec, "WebVTT") || strstr(codec, "WEBVTT")) return "S_TEXT/WEBVTT";
@@ -2271,6 +2273,20 @@ static const char *LanguageCode(const char *code)
     return b ? b : code;
 }
 
+/* picture subtitles: without -G taken and dropped, not offered (as
+ * exteplayer3 without -G); with -G PGS, DVB and VobSub (no decoder for
+ * XSUB). The same for s_l and the list positions of si<n> */
+static gboolean TrackHidden(const char type, const TrackDescription_t *t)
+{
+    const gchar *e = t->Encoding;
+    if ('s' != type || !e || (!g_str_has_prefix(e, "S_GRAPHIC/") && !g_str_has_prefix(e, "subpicture/") &&
+                              strcmp(e, "video/x-dvd-subpicture")))
+    {
+        return FALSE;
+    }
+    return !GsubEnabled() || !strcmp(e, "S_GRAPHIC/XSUB") || !g_str_has_prefix(e, "S_GRAPHIC/");
+}
+
 static gchar* TracksListLine(const char type, const TrackDescription_t *pTracks, const int num)
 {
     GString *out = g_string_new(NULL);
@@ -2278,12 +2294,8 @@ static gchar* TracksListLine(const char type, const TrackDescription_t *pTracks,
     g_string_append_printf(out, "{\"%c_l\": [", type);
     for (i = 0; i < num; ++i)
     {
-        if ('s' == type && pTracks[i].Encoding && (g_str_has_prefix(pTracks[i].Encoding, "S_GRAPHIC/") ||
-                                                   g_str_has_prefix(pTracks[i].Encoding, "subpicture/") ||
-                                                   !strcmp(pTracks[i].Encoding, "video/x-dvd-subpicture")))
+        if (TrackHidden(type, &pTracks[i]))
         {
-            /* picture subtitles (PGS, DVB, VobSub) are taken and dropped:
-             * not offered, as exteplayer3 without -G */
             continue;
         }
         g_autofree gchar *e = json_escape(pTracks[i].Encoding);
@@ -2628,10 +2640,14 @@ int backend_track_id_at(const char type, const int pos)
         tracks = ('a' == type) ? g_audio_tracks : g_subtitle_tracks;
         num = ('a' == type) ? g_audio_num : g_subtitle_num;
     }
-    /* no index from the command: walk the list */
-    for (int i = 0; tracks && i < num; ++i)
+    /* no index from the command: walk the list as a_l / s_l show it */
+    for (int i = 0, listed = 0; tracks && i < num; ++i)
     {
-        if (i == pos)
+        if (TrackHidden(type, &tracks[i]))
+        {
+            continue;
+        }
+        if (listed++ == pos)
         {
             return tracks[i].Id;
         }
