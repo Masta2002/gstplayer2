@@ -2584,7 +2584,15 @@ int backend_track_id_at(const char type, const int pos)
         tracks = ('a' == type) ? g_audio_tracks : g_subtitle_tracks;
         num = ('a' == type) ? g_audio_num : g_subtitle_num;
     }
-    return (tracks && pos >= 0 && pos < num) ? tracks[pos].Id : -2;
+    /* no index from the command: walk the list */
+    for (int i = 0; tracks && i < num; ++i)
+    {
+        if (i == pos)
+        {
+            return tracks[i].Id;
+        }
+    }
+    return -2;
 }
 
 int backend_set_track(const char type, const int id)
