@@ -25,6 +25,7 @@ static GHashTable *g_key_seen;        /* key arguments already given to CencAddK
 static guint g_key_new;               /* keys added by this file */
 
 static gboolean g_mpd_webm;           /* the last MPD has WebM video */
+static guint g_max_w, g_max_h;        /* -M: the largest video, 0 none */
 
 static GMutex g_px_lock;
 static GPtrArray *g_px_origin;        /* playlist URLs, index = proxy path */
@@ -282,6 +283,13 @@ static gboolean HlsNeedsProxy(const gchar *text)
 
 /* ---- the playlist proxy ---- */
 
+static gboolean HttpPathEndsWith(const gchar *uri, const gchar *suffix);
+
+static gboolean MpdUri(const gchar *uri)
+{
+    return HttpPathEndsWith(uri, ".mpd");
+}
+
 static gchar *ProxyUrl(const gchar *origin)
 {
     guint i;
@@ -298,7 +306,189 @@ static gchar *ProxyUrl(const gchar *origin)
         g_ptr_array_add(g_px_origin, g_strdup(origin));
     }
     g_mutex_unlock(&g_px_lock);
-    return g_strdup_printf("http://127.0.0.1:%u/p/%u.m3u8", g_px_port, i);
+    /* the suffix tells the player which pipeline it is */
+    return g_strdup_printf("http://127.0.0.1:%u/p/%u.%s", g_px_port, i, MpdUri(origin) ? "mpd" : "m3u8");
+}
+
+/* the number in ATTR="..." of the tag that starts at TAG, 0 without one */
+static guint64 TagNumber(const gchar *tag, const gchar *tagEnd, const gchar *attr)
+{
+    g_autofree gchar *needle = g_strdup_printf(" %s=\"", attr);
+    g_autofree gchar *head = g_strndup(tag, (gsize)(tagEnd - tag));
+    const gchar *v = strstr(head, needle);
+    return v ? g_ascii_strtoull(v + strlen(needle), NULL, 10) : 0;
+}
+
+/* the end of the element that starts at P (<Name ... /> or <Name>...</Name>) */
+static const gchar *ElementEnd(const gchar *p, const gchar *name)
+{
+    const gchar *gt = strchr(p, '>');
+    g_autofree gchar *close = g_strdup_printf("</%s>", name);
+    const gchar *c;
+    if (!gt)
+    {
+        return NULL;
+    }
+    if (gt > p && '/' == gt[-1])
+    {
+        return gt + 1;
+    }
+    c = strstr(gt, close);
+    return c ? c + strlen(close) : NULL;
+}
+
+/* the next <Representation element (not <RepresentationIndex) */
+static const gchar *NextRep(const gchar *p)
+{
+    while ((p = strstr(p, "<Representation")))
+    {
+        gchar c = p[strlen("<Representation")];
+        if (g_ascii_isspace(c) || '>' == c || '/' == c)
+        {
+            return p;
+        }
+        ++p;
+    }
+    return NULL;
+}
+
+/*
+ * WebM video in a DASH MPD: dashdemux starts with the lowest Representation
+ * and switches up after the first segment; the new init segment (Tracks)
+ * stops the running matroskademux ("Unexpected new TrackNumber"). Each WebM
+ * video AdaptationSet keeps one Representation: the best one the -M size
+ * allows. The MPD comes from the proxy: a BaseURL of the original place.
+ * NULL when there is nothing to change.
+ */
+static gchar *MpdWebmRewrite(const gchar *text, const gchar *origin)
+{
+    GString *out = g_string_new(NULL);
+    const gchar *p = text, *set;
+    gboolean changed = FALSE;
+    while ((set = strstr(p, "<AdaptationSet")))
+    {
+        const gchar *setEnd = ElementEnd(set, "AdaptationSet");
+        g_autofree gchar *block = setEnd ? g_strndup(set, (gsize)(setEnd - set)) : NULL;
+        const gchar *r, *best = NULL, *fit = NULL, *low = NULL;
+        guint64 fitBw = 0, lowBw = 0;
+        guint n = 0;
+        if (!block)
+        {
+            break;
+        }
+        g_string_append_len(out, p, set - p);
+        if (!strstr(block, "video/webm"))
+        {
+            g_string_append(out, block);
+            p = setEnd;
+            continue;
+        }
+        /* the best fitting one, else the lowest (as dashdemux) */
+        for (r = NextRep(block); r; r = NextRep(r + 1))
+        {
+            const gchar *rEnd = ElementEnd(r, "Representation");
+            const gchar *tagEnd = strchr(r, '>');
+            guint64 bw, w, h;
+            gboolean fits;
+            if (!rEnd || !tagEnd)
+            {
+                break;
+            }
+            bw = TagNumber(r, tagEnd, "bandwidth");
+            w = TagNumber(r, tagEnd, "width");
+            h = TagNumber(r, tagEnd, "height");
+            fits = !g_max_w || !g_max_h || (w <= g_max_w && h <= g_max_h);
+            ++n;
+            if (fits && (!fit || bw > fitBw))
+            {
+                fit = r;
+                fitBw = bw;
+            }
+            if (!low || bw < lowBw)
+            {
+                low = r;
+                lowBw = bw;
+            }
+        }
+        best = fit ? fit : low;
+        if (n < 2 || !best)
+        {
+            g_string_append(out, block);
+            p = setEnd;
+            continue;
+        }
+        /* the block without the other Representations */
+        for (r = block; *r;)
+        {
+            const gchar *next = NextRep(r);
+            const gchar *nEnd = next ? ElementEnd(next, "Representation") : NULL;
+            if (!nEnd)
+            {
+                g_string_append(out, r);
+                break;
+            }
+            g_string_append_len(out, r, next - r);
+            if (next - block == best - block)
+            {
+                g_string_append_len(out, next, nEnd - next);
+            }
+            r = nEnd;
+        }
+        changed = TRUE;
+        p = setEnd;
+    }
+    g_string_append(out, p);
+    if (!changed)
+    {
+        g_string_free(out, TRUE);
+        return NULL;
+    }
+    {
+        /* segment URLs are relative to the MPD: an absolute BaseURL */
+        gchar *s = out->str;
+        const gchar *mpd = strstr(s, "<MPD");
+        const gchar *mpdGt = mpd ? strchr(mpd, '>') : NULL;
+        const gchar *period = strstr(s, "<Period");
+        const gchar *bu = strstr(s, "<BaseURL>");
+        g_autofree gchar *dir = NULL;
+        GString *fin;
+        if (!mpdGt)
+        {
+            g_string_free(out, TRUE);
+            return NULL;
+        }
+        fin = g_string_new(NULL);
+        if (bu && (!period || bu < period))
+        {
+            /* an MPD BaseURL: made absolute */
+            const gchar *v = bu + strlen("<BaseURL>");
+            const gchar *ve = strstr(v, "</BaseURL>");
+            g_autofree gchar *rel = ve ? g_strndup(v, (gsize)(ve - v)) : NULL;
+            g_autofree gchar *abs = rel ? gst_uri_join_strings(origin, g_strstrip(rel)) : NULL;
+            if (!abs)
+            {
+                g_string_free(fin, TRUE);
+                g_string_free(out, TRUE);
+                return NULL;
+            }
+            g_string_append_len(fin, s, v - s);
+            g_string_append(fin, abs);
+            g_string_append(fin, ve);
+        }
+        else
+        {
+            /* up to the last "/" of the path (gst_uri_join_strings with
+             * "." dropped one directory more: init-0.webm 404) */
+            gsize pathLen = strcspn(origin, "?#");
+            const gchar *slash = g_strrstr_len(origin, (gssize)pathLen, "/");
+            dir = slash ? g_strndup(origin, (gsize)(slash + 1 - origin)) : NULL;
+            g_string_append_len(fin, s, mpdGt + 1 - s);
+            g_string_append_printf(fin, "<BaseURL>%s</BaseURL>", dir ? dir : origin);
+            g_string_append(fin, mpdGt + 1);
+        }
+        g_string_free(out, TRUE);
+        return g_string_free(fin, FALSE);
+    }
 }
 
 /* "key://<32 hex>" of an AES-128 KEY line: the 16 bytes */
@@ -477,7 +667,7 @@ static gpointer ProxyClient(gpointer data)
             ProxyReply(os, "404 Not Found", "text/plain", NULL, 0);
         }
     }
-    else if (req && 1 == sscanf(req, "GET /p/%u.m3u8", &idx))
+    else if (req && 1 == sscanf(req, "GET /p/%u.", &idx))
     {
         g_mutex_lock(&g_px_lock);
         if (idx < g_px_origin->len)
@@ -497,8 +687,14 @@ static gpointer ProxyClient(gpointer data)
     else
     {
         g_autofree gchar *text = Fetch(origin, NULL);
-        g_autofree gchar *body = text ? HlsRewrite(text, origin, TRUE) : NULL;
-        ProxyReply(os, body ? "200 OK" : "502 Bad Gateway", "application/vnd.apple.mpegurl", body, body ? strlen(body) : 0);
+        gboolean mpd = MpdUri(origin);
+        g_autofree gchar *body = !text ? NULL : mpd ? MpdWebmRewrite(text, origin) : HlsRewrite(text, origin, TRUE);
+        if (mpd && text && !body)
+        {
+            body = g_strdup(text); /* nothing to change (any more) */
+        }
+        ProxyReply(os, body ? "200 OK" : "502 Bad Gateway", mpd ? "application/dash+xml" : "application/vnd.apple.mpegurl",
+                   body, body ? strlen(body) : 0);
     }
     g_object_unref(din);
     g_io_stream_close(G_IO_STREAM(conn), NULL, NULL);
@@ -606,6 +802,17 @@ gchar *DrmPrepare(const gchar *uri)
         {
             KeysFromMpd(mpd);
         }
+        if (g_mpd_webm && !g_prep_cancel)
+        {
+            /* WebM video with more than one Representation: one through
+             * the proxy (MpdWebmRewrite) */
+            g_autofree gchar *one = MpdWebmRewrite(mpd, uri);
+            if (one && ProxyStart())
+            {
+                play = ProxyUrl(uri);
+                LogDiag("dash: WebM video, one Representation through the MPD proxy %s", play);
+            }
+        }
     }
     else if (HttpPathEndsWith(uri, ".m3u8"))
     {
@@ -688,6 +895,12 @@ gchar *DrmPrepare(const gchar *uri)
  * TrackNumber", the stream stops. The demuxer then gets a fixed connection
  * speed: it keeps the Representation it starts with (-M still limits it).
  */
+void DrmSetMaxVideo(guint width, guint height)
+{
+    g_max_w = width;
+    g_max_h = height;
+}
+
 gboolean DrmMpdWebm(void)
 {
     return g_mpd_webm;

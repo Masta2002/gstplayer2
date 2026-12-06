@@ -2126,6 +2126,9 @@ static void dashParsedPadAdded(GstElement *parsebin, GstPad *pad, gpointer data)
             g_free(g_dash.videoEncoding);
             g_dash.videoEncoding = g_strdup(media);
             dashStoreVideoCaps(s);
+            /* closed captions and the Dolby Vision RPU ride on the video
+             * buffers; READY -> PAUSED found no sink yet (it comes here) */
+            CcAttach(sink);
         }
         else
         {
@@ -3381,9 +3384,23 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
     }
     else
     {
-        result = gst_element_seek(g_gst_playbin, 1.0, GST_FORMAT_TIME, flags,
-                                  GST_SEEK_TYPE_SET, time_nanoseconds,
-                                  GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE);
+        g_autoptr(GstElement) demux = (isDashPipeline() && DrmMpdWebm())
+                                          ? gst_bin_get_by_name(GST_BIN(g_gst_playbin), "d") : NULL;
+        if (demux)
+        {
+            /* WebM DASH: matroskademux in push mode has no index and does
+             * not pass the seek on ("no seek in push mode") - to dashdemux
+             * itself, it flushes the demuxers behind it */
+            result = gst_element_send_event(demux, gst_event_new_seek(1.0, GST_FORMAT_TIME, flags,
+                                                                      GST_SEEK_TYPE_SET, time_nanoseconds,
+                                                                      GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE));
+        }
+        else
+        {
+            result = gst_element_seek(g_gst_playbin, 1.0, GST_FORMAT_TIME, flags,
+                                      GST_SEEK_TYPE_SET, time_nanoseconds,
+                                      GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE);
+        }
     }
 
     memset(&g_eos_fix, 0, sizeof(g_eos_fix));
@@ -4131,6 +4148,7 @@ int backend_set_dash_max_video(const int width, const int height)
 {
     g_dash.maxWidth = width > 0 ? width : 0;
     g_dash.maxHeight = height > 0 ? height : 0;
+    DrmSetMaxVideo((guint)g_dash.maxWidth, (guint)g_dash.maxHeight);
     return 0;
 }
 
