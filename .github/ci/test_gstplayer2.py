@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10036
+VERSION = 10037
 FAILED = []
 
 
@@ -150,8 +150,9 @@ def common_checks(tag, run, expect_eos=True):
     check('%s: no invalid JSON lines' % tag, not run.bad_json, repr(run.bad_json[:3]))
     ext = run.events('GSTPLAYER_EXTENDED')
     check('%s: version %d' % (tag, VERSION), [e.get('version') for e in ext] == [VERSION], repr(ext))
-    check('%s: feature keys start, c_l, seekms, playbin3, drmkey' % tag,
-          bool(ext) and all(ext[0].get(k) == 1 for k in ('start', 'c_l', 'seekms', 'playbin3', 'drmkey')), repr(ext))
+    check('%s: feature keys start, c_l, seekms, playbin3, drmkey, gsub' % tag,
+          bool(ext) and all(ext[0].get(k) == 1 for k in ('start', 'c_l', 'seekms', 'playbin3', 'drmkey', 'gsub')),
+          repr(ext))
     glib = [line for line in run.lines if 'CRITICAL' in line or 'GLib-GObject-WARNING' in line]
     check('%s: no GLib CRITICAL lines' % tag, not glib, repr(glib[:2]))
     play = run.events('PLAYBACK_PLAY')
@@ -549,6 +550,20 @@ def test_log(tmp):
     check('log: the file has GStreamer lines', any(w in text for w in ('INFO', 'FIXME', 'WARN')), text[-800:])
     gst_on_stderr = [line for line in run.lines if ' INFO ' in line or ' FIXME ' in line]
     check('log: no GStreamer debug lines on stderr', not gst_on_stderr, repr(gst_on_stderr[:2]))
+    # 10037: -G <dir> (picture subtitles; the decoders have their own unit
+    # test, the CI has no subsink): the directory is made and emptied, a
+    # relative one is refused
+    gdir = os.path.join(tmp, 'gsub')
+    os.makedirs(gdir, exist_ok=True)
+    stale = os.path.join(gdir, '0_1000_0.png')
+    open(stale, 'wb').close()
+    print('-G <dir> -W 1920x1080: local MP4 file')
+    run = Run([os.path.join(MEDIA, 'a.mp4'), '-G', gdir, '-W', '1920x1080'] + SYNC_SINKS, timeout=60,
+              commands=[(2, 'q')])
+    common_checks('gsub', run, expect_eos=False)
+    check('gsub: a file of a player before is gone', not os.path.exists(stale), repr(os.listdir(gdir)))
+    run = Run([os.path.join(MEDIA, 'a.mp4'), '-G', 'relative/dir'] + SYNC_SINKS, timeout=20)
+    check('gsub: a relative -G is refused (exit code 1)', run.returncode == 1, 'rc=%r' % run.returncode)
 
 
 def test_last_lines(tmp):
