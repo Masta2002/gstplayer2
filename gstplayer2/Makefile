@@ -11,14 +11,14 @@ PKG_CONFIG ?= pkg-config
 prefix     ?= /usr
 bindir     ?= $(prefix)/bin
 
-GST_PKGS   := gstreamer-1.0 gstreamer-base-1.0 gstreamer-pbutils-1.0 gstreamer-tag-1.0 gstreamer-video-1.0
+GST_PKGS   := gstreamer-1.0 gstreamer-base-1.0 gstreamer-pbutils-1.0 gstreamer-tag-1.0 gstreamer-video-1.0 gio-2.0
 GST_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(GST_PKGS))
 GST_LIBS   := $(shell $(PKG_CONFIG) --libs $(GST_PKGS))
 
 PROG       ?= gstplayer2
 CSTD       ?= -std=gnu17
 
-SRCS := gstplayer.c gst-backend.c position.c tracks.c closedcaptions.c cea608.c audioinfo.c cencdec.c aes128.c log.c
+SRCS := gstplayer.c gst-backend.c position.c mkvflags.c tracks.c closedcaptions.c cea608.c audioinfo.c cencdec.c drmprep.c aes128.c log.c
 HDRS := gst-backend.h backend-internal.h position.h cea608.h aes128.h log.h
 
 all: $(PROG)
