@@ -164,5 +164,7 @@ gboolean CencMoovSample(guint trackId, GstClockTime dts, gsize size, guint *hint
 gchar *DrmPrepare(const gchar *uri);
 /* WebM video in the last MPD: no Representation switches */
 gboolean DrmMpdWebm(void);
+/* -M: the largest video a WebM MPD keeps (0: any) */
+void DrmSetMaxVideo(guint width, guint height);
 
 #endif
