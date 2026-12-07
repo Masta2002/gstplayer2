@@ -205,6 +205,10 @@ typedef struct
     double length_sent;
     gboolean user_paused; /* "p" without "c" yet */
     gint buffer_reported; /* last PLAYBACK_BUFFERING percent */
+    /* the buffer cannot pause this stream (live, no length, DASH) and it plays:
+     * the final 100 % was sent, the levels after it are not reported */
+    gboolean buffer_settled;
+    gboolean buffer_live; /* the last buffering message was GST_BUFFERING_LIVE */
     gint64 br_reported_at;
     /* waiting for the decoder after an early EOS */
     EosWait_t eos_wait;
@@ -261,6 +265,43 @@ static gboolean noLength(void)
         return TRUE;
     }
     return duration <= 0;
+}
+
+/* a network VOD: its buffer level pauses it (busOnBuffering) */
+static gboolean bufferCanPause(void)
+{
+    return !(g_ps.buffer_live || g_is_local_file || isDashPipeline() || noLength());
+}
+
+/*
+ * PLAYING: a front end that shows the buffer level until 100 % (ServiceApp:
+ * "Buffering n%" until evGstreamerPlayStarted) gets a final 100 % once the
+ * stream plays without waiting for the buffer. A live stream never fills it:
+ * the hardware sinks take the data as it comes (10 / 20 % on the box), or
+ * the source sends no buffering messages at all. A network VOD below 100 %
+ * reports its own 100 %, it pauses on an empty buffer.
+ */
+static void bufferingSettle(void)
+{
+    if (g_is_local_file)
+    {
+        return;
+    }
+    gboolean canPause = bufferCanPause();
+    if (100 == g_ps.buffer_reported)
+    {
+        /* the start waited for 100 %: the drain into the sinks after it
+         * (0 / 12 % on the box) is no longer reported either */
+        g_ps.buffer_settled = !canPause;
+        return;
+    }
+    if (g_ps.buffer_reported >= 0 && canPause)
+    {
+        return;
+    }
+    fprintf(stderr, "{\"PLAYBACK_BUFFERING\":{\"percent\":100}}\n");
+    g_ps.buffer_reported = 100;
+    g_ps.buffer_settled = !canPause;
 }
 
 /* the stream is an http(s) .m3u8 (the uri of playbin, asked once per stream) */
@@ -1256,6 +1297,7 @@ static void busOnStateChanged(GstMessage *msg)
                     }
                     backend_query_duration(NULL);
                     g_playback_info.isPaused = 0;
+                    bufferingSettle();
                     TracksApplyDeferred();
                     break;
                 }
@@ -1624,8 +1666,11 @@ static void busOnBuffering(GstMessage *msg)
     gst_message_parse_buffering (msg, &percent);
     gst_message_parse_buffering_stats (msg, &mode, NULL, NULL, NULL);
     g_playback_info.BufferingPercent = percent;
-    /* report in steps of 10 % and at 100 % (new key, older readers skip it) */
-    if (percent / 10 != g_ps.buffer_reported / 10 || (100 == percent && 100 != g_ps.buffer_reported))
+    g_ps.buffer_live = (GST_BUFFERING_LIVE == mode);
+    /* report in steps of 10 % and at 100 % (new key, older readers skip it);
+     * not after the final 100 % of a stream that does not wait (bufferingSettle) */
+    if (!g_ps.buffer_settled &&
+        (percent / 10 != g_ps.buffer_reported / 10 || (100 == percent && 100 != g_ps.buffer_reported)))
     {
         fprintf(stderr, "{\"PLAYBACK_BUFFERING\":{\"percent\":%d}}\n", percent);
         g_ps.buffer_reported = percent;
@@ -2952,8 +2997,12 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
                  * (progressive download might not work for all formats)
                  */
                 flags |= GST_PLAY_FLAG_BUFFERING;
-                /* -d / -s instead of playbin's default 2 s / 2 MB */
-                if(buffer_duration >= 0)
+                /* -d / -s instead of playbin's default 2 s / 2 MB. -d 0 (the
+                 * default of ServiceApp's setting) keeps the 2 s: 0 is no time
+                 * limit for queue2, only the size counts - a live stream or a
+                 * file without a length fills -s 8192 at its own bit rate and
+                 * the start waited about 40 s for 100 % */
+                if(buffer_duration > 0)
                 {
                     g_object_set(G_OBJECT(g_gst_playbin), "buffer-duration", buffer_duration * GST_SECOND, NULL);
                 }

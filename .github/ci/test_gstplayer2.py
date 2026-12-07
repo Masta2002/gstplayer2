@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10037
+VERSION = 10038
 FAILED = []
 
 
@@ -316,6 +316,10 @@ def test_http(tmp, base, name, path, prefix, segment_ext):
         del REQUESTS[:]
     run = Run(['%s/%s' % (base, path)] + SINKS + HEADER_ARGS, timeout=90)
     common_checks(name, run)
+    # a network stream that plays ends its buffer display with 100 % (also
+    # without buffering messages: no -s / -d here)
+    levels = [b.get('percent') for b in run.events('PLAYBACK_BUFFERING')]
+    check('%s: PLAYBACK_BUFFERING ends at 100' % name, levels[-1:] == [100], repr(levels))
     with REQUESTS_LOCK:
         requests = list(REQUESTS)
     header_checks(name, requests, lambda p: p == '/' + path, 'manifest/file')
