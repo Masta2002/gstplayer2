@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10038
+VERSION = 10039
 FAILED = []
 
 
@@ -325,6 +325,32 @@ def test_http(tmp, base, name, path, prefix, segment_ext):
     header_checks(name, requests, lambda p: p == '/' + path, 'manifest/file')
     if segment_ext:
         header_checks(name, requests, lambda p: p.startswith('/' + prefix) and p.endswith(segment_ext), 'segments')
+
+
+def test_separate_audio(tmp, base):
+    # 10039: the sound from a separate url (-x, or YouTube's &suburi= in the
+    # url as ServiceApp passes it) - the video-only file alone has no sound
+    for tag, args in (('xaudio-http', ['%s/vonly.mp4' % base, '-x', '%s/aonly.m4a' % base] + HEADER_ARGS),
+                      ('xaudio-suburi', ['%s/vonly.mp4&suburi=%s/aonly.m4a' % (base, base)] + HEADER_ARGS),
+                      ('xaudio-local', [os.path.join(MEDIA, 'vonly.mp4'), '-x', os.path.join(MEDIA, 'aonly.m4a')]),
+                      ('xaudio-pb3', ['%s/vonly.mp4' % base, '-x', '%s/aonly.m4a' % base, '--playbin3'])):
+        print('%s: video + separate audio' % tag)
+        with REQUESTS_LOCK:
+            del REQUESTS[:]
+        run = Run(args + SINKS, timeout=60)
+        common_checks(tag, run)
+        ext = run.events('GSTPLAYER_EXTENDED')
+        check('%s: feature key xaudio' % tag, bool(ext) and ext[0].get('xaudio') == 1, repr(ext))
+        lists = [tracks for tracks in run.events('a_l') if tracks]
+        check('%s: audio track from the separate url' % tag, bool(lists), repr(run.events('a_l')) + '\n' + run.dump())
+        videos = [v for v in run.events('v_c') if v.get('w') == 320 and v.get('h') == 240]
+        check('%s: video 320x240' % tag, bool(videos), repr(run.events('v_c')))
+        if tag in ('xaudio-http', 'xaudio-suburi'):
+            with REQUESTS_LOCK:
+                requests = list(REQUESTS)
+            check('%s: no request with &suburi= in the path' % tag,
+                  not any('suburi' in path for path, _ in requests), repr([p for p, _ in requests]))
+            header_checks(tag, requests, lambda p: p == '/aonly.m4a', 'audio file')
 
 
 def segments(requests, prefix):
@@ -684,6 +710,7 @@ def main():
     test_tracks_local(tmp)
     test_tracks_dash(tmp, base)
     test_tracks_ifd_live_mkv(tmp)
+    test_separate_audio(tmp, base)
     server.shutdown()
     print('\n%d failed check(s)' % len(FAILED))
     for name in FAILED:

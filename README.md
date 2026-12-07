@@ -141,7 +141,7 @@ In iptvplayer-bin-components the sources were in `gstplayer/common/` + `gstplaye
 - **HLS audio names:** with the patched hlsdemux of some OE-A images (`/tmp/gsthlsaudiometa.info`, as servicemp3) the language and name of each EXT-X-MEDIA rendition
 - **Chapters** (`c_l`, MKV / MP4) and the **song of a radio stream** (`m_t`, ICY StreamTitle or the stream's tags)
 - **Start position** (`--start`), seeks to a second with a fraction, to the keyframe at or after a position, relative jumps that stop before the end
-- **Network buffering:** the start waits for 100 %; then it pauses only on an empty buffer and plays on at 100 %, the drain into the hardware sinks right after the start does not count. A stream without a length (HLS live, TS over http) never pauses for the buffer - the decoder's buffer bridges a slow download (a pause on every refill stopped the picture)
+- **Network buffering:** the start waits for 100 %, a stream without a length (HLS live, TS over http) starts with the first picture as exteplayer3 does; then it pauses only on a buffer that stays empty for 0.5 s and plays on at 100 %, the drain into the hardware sinks right after the start does not count. HLS with separate audio renditions has a queue per stream, each reports its own level: only the queue that went empty ends the wait (the 100 % of another one counts after 5 s), a queue that fills again within the 0.5 s pauses nothing. A stream without a length never pauses for the buffer - the decoder's buffer bridges a slow download (a pause on every refill stopped the picture)
 - **http(s) without `-H`** too: expired / self-signed certificates play, the stream source waits 60 s and tries 20 times
 - **Position** from the decoder; without a decoder time (HiSilicon MP4, an audio decoder that stays at 0) from the pipeline; while paused or right after a seek the last position / the seek target
 - **Seeks** before the start are taken once it plays; seeks while the last one has not prerolled wait, only the newest is done
@@ -172,6 +172,7 @@ gstplayer2 <url or file> [options]
 | `-i <n>` | audio track to start with (index of `a_l`) |
 | `-e` | embedded subtitles on (text subtitles as `PLAYBACK_SUBTITLE`) |
 | `-G <dir>` | picture subtitles (PGS, DVB, VobSub) as PNG files in `<dir>` and `s_a` (as exteplayer3 `-G`; an absolute path of letters, digits, `/ . _ - +`); implies `-e`. The directory is emptied at the start and at the end, the front end deletes a file once its page is over |
+| `-x <uri>` | the sound from a separate stream (playbin's `suburi`, as exteplayer3 `-x`), e.g. YouTube's video-only and audio-only formats; a url, an absolute or a relative path. `<url>&suburi=<uri>` (as ServiceApp passes YouTube) is split the same way. Not with a DASH manifest |
 | `-W <W>x<H>` | the window the picture subtitles are scaled to (default 1280x720; exteplayer3 has `-W` / `-H`, here `-H` is a header) |
 | `-H <key>=<value>` | HTTP header (repeatable); `proxy`, `proxy-id`, `proxy-pw` set the proxy |
 | `-s <KB>` | buffer size of a network stream |
@@ -257,7 +258,7 @@ and skips the others.
 
 | Message | Content |
 |---|---|
-| `GSTPLAYER_EXTENDED` | at the start: `version` (10000 + n for GStreamer 1.x), `gst_ver_major`, and one key per feature: `start` (`--start`), `c_l` (chapters and `cl`), `seekms` (seconds with a fraction, `ga`), `playbin3` (`--playbin3` / `--playbin`), `drmkey` (`--key`) |
+| `GSTPLAYER_EXTENDED` | at the start: `version` (10000 + n for GStreamer 1.x), `gst_ver_major`, and one key per feature: `start` (`--start`), `c_l` (chapters and `cl`), `seekms` (seconds with a fraction, `ga`), `playbin3` (`--playbin3` / `--playbin`), `drmkey` (`--key`), `gsub` (`-G`), `xaudio` (`-x`) |
 | `PLAYBIN` | before the start: the pipeline that plays, `v` 3 = playbin3, 2 = playbin (or the DASH pipeline) |
 | `PLAYBACK_PLAY` | the start was accepted (`sts` 0) |
 | `PLAYBACK_OPEN` | as exteplayer3: `OutputName` ("gstreamer"), `file`, `sts` 0 when the stream prerolled the first time (before the track lists), `sts` < 0 when the open failed (exit code 10) |
@@ -359,6 +360,7 @@ python .github/ipk/package.py armhf out dist --version 10033
 
 | Version | Changes |
 |---|---|
+| 10039 | `-x <uri>`: the sound from a separate stream (as exteplayer3 `-x`), `<url>&suburi=<uri>` is split the same way (ServiceApp passed YouTube's url whole: 403, nothing played); `GSTPLAYER_EXTENDED` `xaudio`; a stream without a length starts with the first picture instead of waiting for 100 % of `-d` / `-s` (E2iPlayer's 18 s took up to half a minute where exteplayer3 played at once); an empty buffer pauses only after 0.5 s and only its own queue's level ends the wait: HLS with a separate audio rendition flipped between 0 and 100 % at every segment and paused the sound again and again |
 | 10038 | `-d 0` (ServiceApp's default) keeps the 2 s buffer duration: with only the size limit (`-s 8192`) a live TS or a file without a length waited about 40 s for 100 % before the start (ServiceApp: "Buffering 10 %", no picture); `PLAYBACK_BUFFERING` ends with 100 % once a network stream plays without waiting for the buffer (live TS / HLS live, DASH, no buffering messages at all): ServiceApp's "Buffering n%" stayed at 10 / 20 % or showed the drain into the sinks after the start; a stream that cannot pause for the buffer reports no levels after it; one `s_f` per seek (the text sink got its flush up to four times) |
 | 10037 | picture subtitles as exteplayer3 `-G`: PGS, DVB and DVD sub-pictures (VobSub) decoded by gstplayer2 (`gsubdec.c`, no FFmpeg), scaled to the `-W` window, PNG files (zlib through GIO) and `s_a` / `s_f`; `GSTPLAYER_EXTENDED` `gsub`; `si<n>` counts the list positions as `s_l` shows them (hidden picture tracks counted before); `--log` is a long option only (`-G` is the picture subtitle directory) |
 | 10036 | `PLAYBACK_TRICK_END` (`dir` 1 / -1) as exteplayer3 when fast forward / rewind reaches the end / the start: the front end leaves its trick mode (ServiceApp: SOF / EOF) instead of showing the speed while the stream already plays normally |
