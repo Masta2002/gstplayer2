@@ -250,6 +250,24 @@ def test_ifd_growing_file(tmp):
           'positions %r\n%s' % (positions, run.dump()))
 
 
+def test_ifd_throughput(tmp):
+    # gst-ifdsrc 1.1.2: a file read through ifd:// at disk speed. The old
+    # create() waited 10 ms before every 4 KB block (about 400 KB/s): E2iPlayer's
+    # buffered 4K YouTube played at a third of its speed
+    print('ifd:// throughput (big.ts, ~30 MB)')
+    if not IFDSRC_DIR:
+        check('ifd-throughput: plugin dir given', False)
+        return
+    src = os.path.join(MEDIA, 'big.ts')
+    size = os.path.getsize(src)
+    env = {'GST_PLUGIN_PATH': IFDSRC_DIR, 'GST_REGISTRY': os.path.join(tmp, 'reg-ifd-big.bin')}
+    # complete file, -t 2000: ifdsrc waits 2 s at the end, then EOS
+    run = Run([src, '-l', '0', '-t', '2000'] + SINKS, env=env, timeout=90)
+    common_checks('ifd-throughput', run)
+    check('ifd-throughput: %d MB in under 15 s' % (size // 1000000), run.secs < 15,
+          '%.1f s (%.0f KB/s)' % (run.secs, size / 1000.0 / max(run.secs, 0.1)))
+
+
 def track_checks(tag, run, width, height, languages=None):
     """tracks must be reported without asking ('al'/'vc'), once they are
     known, and not over and over again"""
@@ -692,6 +710,7 @@ def main():
     test_escaped_file_name(tmp)
     test_ifd_missing_error(tmp)
     test_ifd_growing_file(tmp)
+    test_ifd_throughput(tmp)
     test_http(tmp, base, 'progressive', 'a.mp4', '', None)
     test_http(tmp, base, 'hls', 'hls/index.m3u8', 'hls/', '.ts')
     test_http(tmp, base, 'dash', 'dash/manifest.mpd', 'dash/', '.m4s')
