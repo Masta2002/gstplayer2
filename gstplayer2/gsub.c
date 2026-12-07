@@ -37,6 +37,10 @@ static guint g_clut_version;
 static gint g_video_w, g_video_h; /* for DVD: the picture the coordinates refer to */
 static guint g_file_seq;          /* the last number of a file name: never the same name twice */
 static gboolean g_untimed_warned;
+/* the last s_f (SinkEventProbe) */
+static gboolean g_flush_posted;
+static guint32 g_flush_seqnum;
+static gboolean g_page_since_flush;
 
 typedef struct
 {
@@ -381,6 +385,7 @@ static void OnPage(const GsubPage *page, void *user)
         ++written;
     }
     g_string_append(line, "]}}");
+    g_page_since_flush = TRUE;
     if (g_gst_playbin)
     {
         /* printed by the main loop, in the order of the stream */
@@ -462,10 +467,19 @@ static GstPadProbeReturn SinkEventProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeIn
     GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
     if (ev && GST_EVENT_FLUSH_STOP == GST_EVENT_TYPE(ev))
     {
+        /* one seek reaches the text sink as up to four flushes of the same
+         * seqnum (one per input-selector pad): one s_f, unless a page came
+         * in between */
+        guint32 seqnum = gst_event_get_seqnum(ev);
+        gboolean again;
         g_mutex_lock(&g_lock);
         GsubDecReset(g_dec);
+        again = g_flush_posted && seqnum == g_flush_seqnum && !g_page_since_flush;
+        g_flush_posted = TRUE;
+        g_flush_seqnum = seqnum;
+        g_page_since_flush = FALSE;
         g_mutex_unlock(&g_lock);
-        if (g_gst_playbin)
+        if (g_gst_playbin && !again)
         {
             gst_element_post_message(g_gst_playbin, gst_message_new_application(GST_OBJECT(g_gst_playbin),
                 gst_structure_new("gsub", "line", G_TYPE_STRING, "{\"s_f\":{\"r\":0}}", NULL)));

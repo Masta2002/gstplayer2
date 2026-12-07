@@ -175,7 +175,7 @@ gstplayer2 <url or file> [options]
 | `-W <W>x<H>` | the window the picture subtitles are scaled to (default 1280x720; exteplayer3 has `-W` / `-H`, here `-H` is a header) |
 | `-H <key>=<value>` | HTTP header (repeatable); `proxy`, `proxy-id`, `proxy-pw` set the proxy |
 | `-s <KB>` | buffer size of a network stream |
-| `-d <s>` | buffer duration of a network stream |
+| `-d <s>` | buffer duration of a network stream (0: the default 2 s, not "no time limit") |
 | `-p <template>` | download buffer file (progressive download), with `-r` |
 | `-r <KB>` | maximum size of the download buffer file |
 | `-t <ms>` | read timeout of a growing local file (`ifd://`, needs gst-ifdsrc); 0 = plain file |
@@ -275,7 +275,7 @@ and skips the others.
 | `PLAYBACK_SUBTITLE` | a text subtitle (`-e`): `start`, `duration` (ms), `text`; closed captions with `cc` 1, sent in pieces that follow each other without overlap |
 | `s_a` | a page of picture subtitles (`-G`), as exteplayer3: `id` (track), `s` (start ms), `e` (end ms, `null` = until the next page), `r` = `[{"x","y","w","h","f"}]` (rectangles in the `-W` window, `f` = file in the `-G` directory); `r` empty clears the screen. A page without a time stamp is dropped (`GST_WARNING`) |
 | `s_f` | the picture subtitles were flushed (seek, track switch): pages announced before are void |
-| `PLAYBACK_BUFFERING` | buffer fill of a network stream in 10 % steps (`percent`) |
+| `PLAYBACK_BUFFERING` | buffer fill of a network stream in 10 % steps (`percent`); 100 once it plays without waiting for the buffer (live, DASH), no levels after that for such a stream |
 | `BITRATE` | the measured bitrate in kbit/s, `v` / `a` (-1 unknown), every 5 s when it changed by 5 % |
 | `PLAYBACK_REDIRECT` | a `redirect` message is followed: `uri` |
 | `GST_ERROR` | an error of GStreamer: `msg`, `code`, `domain` (`resource`, `stream`, `core`, `library`), `src` (element), `http` (HTTP status, 0 = none), `fatal` (0: playback goes on, e.g. the audio sink cannot play the codec while the picture runs) |
@@ -359,6 +359,7 @@ python .github/ipk/package.py armhf out dist --version 10033
 
 | Version | Changes |
 |---|---|
+| 10038 | `-d 0` (ServiceApp's default) keeps the 2 s buffer duration: with only the size limit (`-s 8192`) a live TS or a file without a length waited about 40 s for 100 % before the start (ServiceApp: "Buffering 10 %", no picture); `PLAYBACK_BUFFERING` ends with 100 % once a network stream plays without waiting for the buffer (live TS / HLS live, DASH, no buffering messages at all): ServiceApp's "Buffering n%" stayed at 10 / 20 % or showed the drain into the sinks after the start; a stream that cannot pause for the buffer reports no levels after it; one `s_f` per seek (the text sink got its flush up to four times) |
 | 10037 | picture subtitles as exteplayer3 `-G`: PGS, DVB and DVD sub-pictures (VobSub) decoded by gstplayer2 (`gsubdec.c`, no FFmpeg), scaled to the `-W` window, PNG files (zlib through GIO) and `s_a` / `s_f`; `GSTPLAYER_EXTENDED` `gsub`; `si<n>` counts the list positions as `s_l` shows them (hidden picture tracks counted before); `--log` is a long option only (`-G` is the picture subtitle directory) |
 | 10036 | `PLAYBACK_TRICK_END` (`dir` 1 / -1) as exteplayer3 when fast forward / rewind reaches the end / the start: the front end leaves its trick mode (ServiceApp: SOF / EOF) instead of showing the speed while the stream already plays normally |
 | 10035 | DASH with WebM video (VP9): one Representation, the best one `-M` allows, through the MPD proxy (dashdemux starts with the lowest and switched up after the first segment - the new init segment stopped matroskademux), the seek goes to dashdemux (matroskademux has no index in push mode); DASH pipeline: Dolby Vision profile and closed captions from the video buffers (the sink came after the state change that looked for it) |
