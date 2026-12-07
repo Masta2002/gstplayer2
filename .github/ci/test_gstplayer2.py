@@ -254,7 +254,7 @@ def test_ifd_throughput(tmp):
     # gst-ifdsrc 1.1.2: a file read through ifd:// at disk speed. The old
     # create() waited 10 ms before every 4 KB block (about 400 KB/s): E2iPlayer's
     # buffered 4K YouTube played at a third of its speed
-    print('ifd:// throughput (big.ts, ~30 MB)')
+    print('ifd:// throughput (big.ts, ~12 MB: the old ifdsrc needed about 30 s)')
     if not IFDSRC_DIR:
         check('ifd-throughput: plugin dir given', False)
         return
