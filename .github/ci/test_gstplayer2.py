@@ -337,7 +337,9 @@ def test_separate_audio(tmp, base):
         print('%s: video + separate audio' % tag)
         with REQUESTS_LOCK:
             del REQUESTS[:]
-        run = Run(args + SINKS, timeout=60)
+        # with the clock: fakesink ends a 4 s file before playbin3 has the
+        # suburi's stream collection
+        run = Run(args + SYNC_SINKS, timeout=60)
         common_checks(tag, run)
         ext = run.events('GSTPLAYER_EXTENDED')
         check('%s: feature key xaudio' % tag, bool(ext) and ext[0].get('xaudio') == 1, repr(ext))
