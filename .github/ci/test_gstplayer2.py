@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10039
+VERSION = 10040
 FAILED = []
 
 
@@ -49,6 +49,8 @@ REQUESTS = []
 REQUESTS_LOCK = threading.Lock()
 # seconds a media segment request waits (0: none), set by a test
 SLOW_SEGMENTS = [0]
+# /live/: requests so far, how many get the stream
+LIVE_SERVES = [0, 0]
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -62,10 +64,39 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # a server that accepts and never answers: the open hangs
             time.sleep(30)
             return None
+        if self.path.startswith('/live/'):
+            return self.live_ts()
         if SLOW_SEGMENTS[0] and self.path.rsplit('/', 1)[-1].startswith('chunk-'):
             # DASH in about real time: fakesink plays as fast as the data comes
             time.sleep(SLOW_SEGMENTS[0])
         return super().do_GET()
+
+    def live_ts(self):
+        # a live TS as an IPTV server sends it: no Content-Length, about 2 s
+        # of data, then the server closes the connection. The first
+        # LIVE_SERVES[1] requests get the stream, later ones a 404
+        with REQUESTS_LOCK:
+            LIVE_SERVES[0] += 1
+            serve = LIVE_SERVES[0]
+        if serve > LIVE_SERVES[1]:
+            self.send_error(404)
+            return None
+        with open(os.path.join(MEDIA, 'two_audio.ts'), 'rb') as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header('Content-Type', 'video/mp2t')
+        self.end_headers()
+        step = 188 * 64
+        pause = 2.0 / max(1, len(data) // step)
+        try:
+            for pos in range(0, len(data), step):
+                self.wfile.write(data[pos:pos + step])
+                self.wfile.flush()
+                time.sleep(pause)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.close_connection = True
+        return None
 
     def log_message(self, fmt, *args):
         pass
@@ -466,6 +497,25 @@ def test_two_audio_ts(tmp):
               repr(last))
 
 
+def test_live_reconnect(tmp, base):
+    # the server closes a live TS three times: the source opens it again in
+    # the same process, the 404 after it ends playback after 5 tries in a row
+    for pb3 in (False, True):
+        tag = 'live-reconnect%s' % (' pb3' if pb3 else '')
+        print('live TS closed by the server (%s)' % ('playbin3' if pb3 else 'playbin'))
+        LIVE_SERVES[0], LIVE_SERVES[1] = 0, 3
+        run = Run([base + '/live/stream.ts'] + SYNC_SINKS, timeout=60,
+                  env={'GSTPLAYER2_PLAYBIN3': '1'} if pb3 else None)
+        warnings = [w for w in run.events('GST_WARNING') if 'reconnect' in w]
+        check(tag + ': ended', not run.timed_out, run.dump())
+        check(tag + ': opened', any(o.get('sts') == 0 for o in run.events('PLAYBACK_OPEN')), run.dump())
+        check(tag + ': the source opened the stream again', len(warnings) >= 2, repr(warnings) + '\n' + run.dump())
+        check(tag + ': all served streams requested', LIVE_SERVES[0] >= 4, 'requests %d' % LIVE_SERVES[0])
+        check(tag + ': gave up after 5 in a row', LIVE_SERVES[0] <= 3 + 6 and len(warnings) <= 3 + 5,
+              'requests %d, warnings %d' % (LIVE_SERVES[0], len(warnings)))
+        check(tag + ': no restart of the pipeline', not run.events('PLAYBIN')[1:], repr(run.events('PLAYBIN')))
+
+
 def test_stdin_eof(tmp):
     # the front end dies: closed stdin must end the player like "q"
     print('stdin closed while playing')
@@ -719,6 +769,7 @@ def main():
     test_dash_switch(tmp, base)
     test_two_audio_ts(tmp)
     test_stdin_eof(tmp)
+    test_live_reconnect(tmp, base)
     test_chapters(tmp)
     test_radio_title(tmp)
     test_mpd_in_query(tmp, base)
