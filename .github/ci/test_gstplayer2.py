@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10038
+VERSION = 10039
 FAILED = []
 
 
@@ -250,6 +250,24 @@ def test_ifd_growing_file(tmp):
           'positions %r\n%s' % (positions, run.dump()))
 
 
+def test_ifd_throughput(tmp):
+    # gst-ifdsrc 1.1.2: a file read through ifd:// at disk speed. The old
+    # create() waited 10 ms before every 4 KB block (about 400 KB/s): E2iPlayer's
+    # buffered 4K YouTube played at a third of its speed
+    print('ifd:// throughput (big.ts, ~12 MB: the old ifdsrc needed about 30 s)')
+    if not IFDSRC_DIR:
+        check('ifd-throughput: plugin dir given', False)
+        return
+    src = os.path.join(MEDIA, 'big.ts')
+    size = os.path.getsize(src)
+    env = {'GST_PLUGIN_PATH': IFDSRC_DIR, 'GST_REGISTRY': os.path.join(tmp, 'reg-ifd-big.bin')}
+    # complete file, -t 2000: ifdsrc waits 2 s at the end, then EOS
+    run = Run([src, '-l', '0', '-t', '2000'] + SINKS, env=env, timeout=90)
+    common_checks('ifd-throughput', run)
+    check('ifd-throughput: %d MB in under 15 s' % (size // 1000000), run.secs < 15,
+          '%.1f s (%.0f KB/s)' % (run.secs, size / 1000.0 / max(run.secs, 0.1)))
+
+
 def track_checks(tag, run, width, height, languages=None):
     """tracks must be reported without asking ('al'/'vc'), once they are
     known, and not over and over again"""
@@ -325,6 +343,34 @@ def test_http(tmp, base, name, path, prefix, segment_ext):
     header_checks(name, requests, lambda p: p == '/' + path, 'manifest/file')
     if segment_ext:
         header_checks(name, requests, lambda p: p.startswith('/' + prefix) and p.endswith(segment_ext), 'segments')
+
+
+def test_separate_audio(tmp, base):
+    # 10039: the sound from a separate url (-x, or YouTube's &suburi= in the
+    # url as ServiceApp passes it) - the video-only file alone has no sound
+    for tag, args in (('xaudio-http', ['%s/vonly.mp4' % base, '-x', '%s/aonly.m4a' % base] + HEADER_ARGS),
+                      ('xaudio-suburi', ['%s/vonly.mp4&suburi=%s/aonly.m4a' % (base, base)] + HEADER_ARGS),
+                      ('xaudio-local', [os.path.join(MEDIA, 'vonly.mp4'), '-x', os.path.join(MEDIA, 'aonly.m4a')]),
+                      ('xaudio-pb3', ['%s/vonly.mp4' % base, '-x', '%s/aonly.m4a' % base, '--playbin3'])):
+        print('%s: video + separate audio' % tag)
+        with REQUESTS_LOCK:
+            del REQUESTS[:]
+        # with the clock: fakesink ends a 4 s file before playbin3 has the
+        # suburi's stream collection
+        run = Run(args + SYNC_SINKS, timeout=60)
+        common_checks(tag, run)
+        ext = run.events('GSTPLAYER_EXTENDED')
+        check('%s: feature key xaudio' % tag, bool(ext) and ext[0].get('xaudio') == 1, repr(ext))
+        lists = [tracks for tracks in run.events('a_l') if tracks]
+        check('%s: audio track from the separate url' % tag, bool(lists), repr(run.events('a_l')) + '\n' + run.dump())
+        videos = [v for v in run.events('v_c') if v.get('w') == 320 and v.get('h') == 240]
+        check('%s: video 320x240' % tag, bool(videos), repr(run.events('v_c')))
+        if tag in ('xaudio-http', 'xaudio-suburi'):
+            with REQUESTS_LOCK:
+                requests = list(REQUESTS)
+            check('%s: no request with &suburi= in the path' % tag,
+                  not any('suburi' in path for path, _ in requests), repr([p for p, _ in requests]))
+            header_checks(tag, requests, lambda p: p == '/aonly.m4a', 'audio file')
 
 
 def segments(requests, prefix):
@@ -664,6 +710,7 @@ def main():
     test_escaped_file_name(tmp)
     test_ifd_missing_error(tmp)
     test_ifd_growing_file(tmp)
+    test_ifd_throughput(tmp)
     test_http(tmp, base, 'progressive', 'a.mp4', '', None)
     test_http(tmp, base, 'hls', 'hls/index.m3u8', 'hls/', '.ts')
     test_http(tmp, base, 'dash', 'dash/manifest.mpd', 'dash/', '.m4s')
@@ -684,6 +731,7 @@ def main():
     test_tracks_local(tmp)
     test_tracks_dash(tmp, base)
     test_tracks_ifd_live_mkv(tmp)
+    test_separate_audio(tmp, base)
     server.shutdown()
     print('\n%d failed check(s)' % len(FAILED))
     for name in FAILED:

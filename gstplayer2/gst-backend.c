@@ -54,6 +54,8 @@ PlaybackInfo_t g_playback_info;
 static gboolean g_is_local_file = 0;
 gint64  g_duration = 0;
 static gchar  *g_filename = NULL;
+/* -x: the uri of the separate sound stream (suburi), NULL without */
+static gchar  *g_audio_uri = NULL;
 static gchar  *g_download_buffer_path = NULL;
 static StrPair_t **g_ptr_http_header_fields = NULL;
 static int  g_sfd = -1;     /* Used to wake up main loop when new message in the gst bus is available */
@@ -170,6 +172,11 @@ typedef struct
     gboolean buffering; /* below 100 % now */
     gboolean buffer_paused; /* paused by the buffering, not by "p" */
     gint buffer_ignore; /* messages after a resume that cannot pause */
+    /* the queue that reported an empty buffer (only compared, never used)
+     * and since when (getTimestamp(), 0 none): it pauses the stream only
+     * when it stays empty (bufferPauseTick), it alone ends the pause */
+    gconstpointer buffer_low_src;
+    gint64 buffer_low_since;
     /* a seek went to g_last_pos_ms and the decoder has not played from there
      * yet (while paused it keeps the old time) */
     gboolean seek_target_pending;
@@ -1534,9 +1541,13 @@ static void busOnAsyncDone(GstMessage *msg)
         TracksStartRetries();
         /* a radio title that came before the tracks were known */
         RadioTitleSend();
-        /* a network stream still filling its buffer starts at 100 %; a
-         * "p" before the open keeps it paused */
-        if (g_playback_info.isPaused && !g_ps.buffering && !g_ps.user_paused)
+        /* a network stream still filling its buffer starts at 100 %, a
+         * stream without a length (live) at once, as exteplayer3: waiting
+         * only puts it behind, and the buffer level never pauses it
+         * (busOnBuffering) - E2iPlayer's -d 18000 -s 10240 kept a 2.3 Mbit/s
+         * live HLS 28 s without a picture, ServiceApp's -s 8192 a live TS
+         * 3 s longer than exteplayer3. A "p" before the open keeps it paused */
+        if (g_playback_info.isPaused && (!g_ps.buffering || noLength()) && !g_ps.user_paused)
         {
             if (isDashPipeline() && !dashSinksReady())
             {
@@ -1658,6 +1669,26 @@ static void busOnElement(GstMessage *msg)
     }
 }
 
+/* an empty buffer pauses the stream when it stays empty this long */
+#define BUFFER_PAUSE_MS 500
+
+/* main loop: the pause for an empty buffer (busOnBuffering) */
+static void bufferPauseTick(void)
+{
+    GstState st = GST_STATE_NULL;
+    if (!g_ps.buffer_low_since || g_ps.buffer_paused || g_ps.user_paused || !g_playback_info.isReady ||
+        getTimestamp() - g_ps.buffer_low_since < BUFFER_PAUSE_MS)
+    {
+        return;
+    }
+    gst_element_get_state(g_gst_playbin, &st, NULL, 0);
+    if (GST_STATE_PLAYING == st && !noLength())
+    {
+        gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED);
+        g_ps.buffer_paused = TRUE;
+    }
+}
+
 /* the buffer level of a network stream */
 static void busOnBuffering(GstMessage *msg)
 {
@@ -1684,26 +1715,36 @@ static void busOnBuffering(GstMessage *msg)
     {
         --g_ps.buffer_ignore;
     }
+    /* Several queues report their own level: an HLS with a separate audio
+     * rendition (PlutoTV) has a multiqueue per stream besides decodebin's,
+     * one of them went to 0 % and back to 100 % within milliseconds at
+     * every segment - each 0 % paused the stream, 360 messages and 31
+     * audio drops a minute. An empty buffer pauses only when it stays
+     * empty (bufferPauseTick): the same queue filling again or any 100 %
+     * before that cancels the pause (a queue at its end reports 0 % and
+     * nothing more), a 100 % after it plays on. */
     if (percent < 100)
     {
         g_ps.buffering = TRUE;
         /* only an empty buffer pauses: the level always drops while
          * the hardware sinks take what they can */
-        if (0 == percent && 0 == g_ps.buffer_ignore && !g_ps.buffer_paused &&
-            g_playback_info.isReady && !g_ps.user_paused)
+        if (0 == percent && 0 == g_ps.buffer_ignore && !g_ps.buffer_low_src)
         {
-            GstState st = GST_STATE_NULL;
-            gst_element_get_state(g_gst_playbin, &st, NULL, 0);
-            if (GST_STATE_PLAYING == st && !noLength())
-            {
-                gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED);
-                g_ps.buffer_paused = TRUE;
-            }
+            g_ps.buffer_low_src = GST_MESSAGE_SRC(msg);
+            g_ps.buffer_low_since = getTimestamp();
+        }
+        else if (percent > 0 && GST_MESSAGE_SRC(msg) == g_ps.buffer_low_src && !g_ps.buffer_paused)
+        {
+            /* it fills again before the pause */
+            g_ps.buffer_low_src = NULL;
+            g_ps.buffer_low_since = 0;
         }
     }
     else if (g_ps.buffering)
     {
         g_ps.buffering = FALSE;
+        g_ps.buffer_low_src = NULL;
+        g_ps.buffer_low_since = 0;
         if (g_playback_info.isReady && !g_ps.user_paused &&
             (g_ps.buffer_paused || g_playback_info.isPaused))
         {
@@ -1870,6 +1911,7 @@ void backend_gst_poll(void)
     CcTick();
     brTick();
     recoverTick();
+    bufferPauseTick();
 }
 
 const PlaybackInfo_t* backend_get_playback_info(void)
@@ -2892,6 +2934,57 @@ static int playDash(const gchar *filename, const gchar *videosink, const gchar *
     return 0;
 }
 
+/* a uri for playbin: a uri as it is, a path made absolute */
+static gchar *pathToUri(const gchar *path)
+{
+    if (gst_uri_is_valid(path))
+    {
+        return g_strdup(path);
+    }
+    if (g_path_is_absolute(path))
+    {
+        return g_filename_to_uri(path, NULL, NULL);
+    }
+    {
+        g_autofree gchar *cwd = g_get_current_dir();
+        g_autofree gchar *tmp = g_build_filename(cwd, path, NULL);
+        return g_filename_to_uri(tmp, NULL, NULL);
+    }
+}
+
+/*
+ * playbin, -x: playbin asks its sinks only for the main stream's caps and
+ * decodes everything of the suburi - AAC came as PCM, AC-3 / E-AC-3 would
+ * lose the passthrough. The suburi stops at what the sinks take, as the main
+ * stream does (the stop caps of playbin3).
+ */
+static gboolean SubUriAutoplugContinue(GstElement *udb, G_GNUC_UNUSED GstPad *pad, GstCaps *caps, gpointer data)
+{
+    g_autofree gchar *uri = NULL;
+    g_autofree gchar *audioUri = NULL;
+    g_object_get(udb, "uri", &uri, NULL);
+    audioUri = g_audio_uri ? pathToUri(g_audio_uri) : NULL;
+    if (!uri || !audioUri || strcmp(uri, audioUri))
+    {
+        return TRUE;
+    }
+    return gst_caps_can_intersect(caps, (GstCaps *)data) ? FALSE : TRUE;
+}
+
+/* deep-element-added of playbin with -x */
+static void SubUriHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element,
+                       G_GNUC_UNUSED gpointer data)
+{
+    GstElementFactory *factory = gst_element_get_factory(element);
+    if (!factory || strcmp(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)), "uridecodebin") ||
+        GST_OBJECT_PARENT(element) != GST_OBJECT(g_gst_playbin))
+    {
+        return;
+    }
+    g_signal_connect_data(element, "autoplug-continue", G_CALLBACK(SubUriAutoplugContinue),
+                          Pb3StopCaps(g_play_args.vsink, g_play_args.asink), (GClosureNotify)(void (*)(void))gst_caps_unref, 0);
+}
+
 int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buffer_max_size, gint64 buffer_duration, gint buffer_size, StrPair_t **http_header_fields, gchar *videosink, gchar *audiosink, gboolean subtitles_enabled)
 {
     if (0 != backend_stop())
@@ -2942,6 +3035,11 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
      * playbin3 plays DASH itself. */
     if (!g_is_pb3 && isDashUri(filename))
     {
+        if (g_audio_uri)
+        {
+            /* the MPD has its own audio adaptation sets */
+            fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"-x is not used with a DASH manifest\"}}\n");
+        }
         return playDash(filename, videosink, audiosink);
     }
 
@@ -2968,6 +3066,10 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
     }
     if(g_gst_playbin)
     {
+        if (!g_is_pb3 && g_audio_uri)
+        {
+            g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(SubUriHook), NULL);
+        }
         if (!g_is_pb3)
         {
             /* playbin3 has no *-changed signals: stream collections instead */
@@ -3031,22 +3133,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         }
 
         {
-            g_autofree gchar *uri = NULL;
-
-            if(gst_uri_is_valid(filename))
-            {
-                uri = g_strdup(filename);
-            }
-            else if(g_path_is_absolute(filename))
-            {
-                uri = g_filename_to_uri(filename, NULL, NULL);
-            }
-            else
-            {
-                g_autofree gchar *cwd = g_get_current_dir();
-                g_autofree gchar *tmp = g_build_filename(cwd, filename, NULL);
-                uri = g_filename_to_uri(tmp, NULL, NULL);
-            }
+            g_autofree gchar *uri = pathToUri(filename);
 
             g_debug ("%s", uri);
             if(g_iptv_download_timeout > 0)
@@ -3062,6 +3149,15 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
             else
             {
                 g_object_set(G_OBJECT (g_gst_playbin), "uri", uri, NULL);
+            }
+            if (g_audio_uri)
+            {
+                /* -x: the sound of a stream whose video comes without it
+                 * (YouTube, HLS with a separate audio rendition); playbin
+                 * plays the streams of its suburi like the main ones, in
+                 * sync on one clock (servicemp3 does the same for YouTube) */
+                g_autofree gchar *audioUri = pathToUri(g_audio_uri);
+                g_object_set(G_OBJECT (g_gst_playbin), "suburi", audioUri, NULL);
             }
 
             if (subtitles_enabled)
@@ -3559,6 +3655,12 @@ int backend_set_start(const double seconds)
     return 0;
 }
 
+void backend_set_audio_uri(const char *uri)
+{
+    g_free(g_audio_uri);
+    g_audio_uri = (uri && *uri) ? g_strdup(uri) : NULL;
+}
+
 int backend_set_speed(const float speed)
 {
     if ((speed > 1.0f || speed < 0.0f) && g_playback_info.isReady)
@@ -3699,6 +3801,10 @@ int backend_poll_interval_ms(void)
     if (g_ps.eos_wait.active)
     {
         return 200; /* the end once the decoder stops */
+    }
+    if (g_ps.buffer_low_since && !g_ps.buffer_paused)
+    {
+        return 100; /* an empty buffer that may pause the stream */
     }
     /* closed captions: their pieces must reach the front end before the
      * picture does */
