@@ -1669,11 +1669,8 @@ static void busOnElement(GstMessage *msg)
     }
 }
 
-/* an empty buffer pauses the stream when it stays empty this long; a queue
- * that said 0 % and then nothing more (gone with its stream) holds up the
- * 100 % of the others at most BUFFER_LOW_MAX_MS */
+/* an empty buffer pauses the stream when it stays empty this long */
 #define BUFFER_PAUSE_MS 500
-#define BUFFER_LOW_MAX_MS 5000
 
 /* main loop: the pause for an empty buffer (busOnBuffering) */
 static void bufferPauseTick(void)
@@ -1722,9 +1719,10 @@ static void busOnBuffering(GstMessage *msg)
      * rendition (PlutoTV) has a multiqueue per stream besides decodebin's,
      * one of them went to 0 % and back to 100 % within milliseconds at
      * every segment - each 0 % paused the stream, 360 messages and 31
-     * audio drops a minute. Only the queue that reported the empty buffer
-     * counts for it: it pauses when it stays empty (bufferPauseTick), its
-     * own 100 % plays on. */
+     * audio drops a minute. An empty buffer pauses only when it stays
+     * empty (bufferPauseTick): the same queue filling again or any 100 %
+     * before that cancels the pause (a queue at its end reports 0 % and
+     * nothing more), a 100 % after it plays on. */
     if (percent < 100)
     {
         g_ps.buffering = TRUE;
@@ -1741,11 +1739,6 @@ static void busOnBuffering(GstMessage *msg)
             g_ps.buffer_low_src = NULL;
             g_ps.buffer_low_since = 0;
         }
-    }
-    else if (g_ps.buffer_low_src && GST_MESSAGE_SRC(msg) != g_ps.buffer_low_src &&
-             getTimestamp() - g_ps.buffer_low_since < BUFFER_LOW_MAX_MS)
-    {
-        /* another queue is full: the empty one still waits */
     }
     else if (g_ps.buffering)
     {
