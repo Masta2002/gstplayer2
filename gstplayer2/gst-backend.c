@@ -658,6 +658,189 @@ void gstApplyHttpHeaders(GstElement *element)
     }
 }
 
+/*
+ * A live stream over http (TS without a length) that the server closes:
+ * exteplayer3 opens it again inside ffmpeg (reconnect_streamed); here the EOS
+ * of playbin's source ended playback and the front end started the player
+ * again (ServiceApp "live stream ended, reconnect": 1.5-4.7 s without a
+ * picture, 105 times in 180 plays of a real-world run, exteplayer3 twice).
+ * The source's EOS is held back and the source alone opens the URL again
+ * (READY -> PLAYING: from byte 0, no Range a live server does not know); the
+ * demuxer and the decoders play on. At most LIVE_RECONNECT_MAX times in a row
+ * without LIVE_RECONNECT_DATA in between, then the EOS goes through.
+ */
+#define LIVE_RECONNECT_MAX 5
+#define LIVE_RECONNECT_DATA ((guint64)256 * 1024)
+#define LIVE_RECONNECT_MSG "gst2-live-reconnect"
+
+static GMutex g_live_lock;
+static gint g_live_armed;      /* the open stream has no length (busOnAsyncDone) */
+static guint64 g_live_bytes;   /* since the last (re)connect */
+static guint g_live_tries;     /* reconnects in a row without LIVE_RECONNECT_DATA */
+static GstElement *g_live_src; /* the watched source (source-setup), a reference */
+static void liveArm(void);
+
+static void liveReset(void)
+{
+    g_atomic_int_set(&g_live_armed, 0);
+    g_mutex_lock(&g_live_lock);
+    g_live_bytes = 0;
+    g_live_tries = 0;
+    g_clear_object(&g_live_src);
+    g_mutex_unlock(&g_live_lock);
+}
+
+/* streaming thread of playbin's http source */
+static GstPadProbeReturn liveSrcProbe(GstPad *pad, GstPadProbeInfo *info, G_GNUC_UNUSED gpointer data)
+{
+    GstEvent *event;
+    GstElement *src;
+    guint tries;
+    if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER)
+    {
+        GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+        g_mutex_lock(&g_live_lock);
+        g_live_bytes += buf ? gst_buffer_get_size(buf) : 0;
+        if (g_live_bytes >= LIVE_RECONNECT_DATA)
+        {
+            g_live_tries = 0;
+        }
+        g_mutex_unlock(&g_live_lock);
+        return GST_PAD_PROBE_OK;
+    }
+    event = GST_PAD_PROBE_INFO_EVENT(info);
+    if (!event || GST_EVENT_TYPE(event) != GST_EVENT_EOS || !g_atomic_int_get(&g_live_armed))
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    g_mutex_lock(&g_live_lock);
+    tries = g_live_tries;
+    if (tries < LIVE_RECONNECT_MAX)
+    {
+        g_live_tries = ++tries;
+        g_live_bytes = 0;
+    }
+    else
+    {
+        tries = 0;
+    }
+    g_mutex_unlock(&g_live_lock);
+    if (0 == tries)
+    {
+        LogDiag("live: the server closed the stream again without data, the end goes through");
+        return GST_PAD_PROBE_OK;
+    }
+    /* the main thread opens it again: a state change is no business of the
+     * streaming thread */
+    src = gst_pad_get_parent_element(pad);
+    if (!src)
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    gst_element_post_message(src, gst_message_new_application(GST_OBJECT(src),
+                             gst_structure_new(LIVE_RECONNECT_MSG, "try", G_TYPE_UINT, tries, NULL)));
+    gst_object_unref(src);
+    return GST_PAD_PROBE_DROP;
+}
+
+/* main thread: an error of the watched live source with reconnects left */
+static gboolean liveSrcError(GstMessage *msg)
+{
+    gboolean own;
+    if (!g_atomic_int_get(&g_live_armed))
+    {
+        return FALSE;
+    }
+    g_mutex_lock(&g_live_lock);
+    own = g_live_src && GST_MESSAGE_SRC(msg) == GST_OBJECT(g_live_src) && g_live_tries < LIVE_RECONNECT_MAX;
+    g_mutex_unlock(&g_live_lock);
+    return own;
+}
+
+/* main thread, every poll: a stream that plays before its preroll message
+ * (the live start with the first picture) is armed as well */
+static void liveArmTick(void)
+{
+    gboolean watched;
+    if (g_atomic_int_get(&g_live_armed) || !g_playback_info.isPlaying || g_playback_info.isPaused)
+    {
+        return;
+    }
+    g_mutex_lock(&g_live_lock);
+    watched = g_live_src && g_live_bytes > 0;
+    g_mutex_unlock(&g_live_lock);
+    if (watched)
+    {
+        liveArm();
+    }
+}
+
+/* main thread: the source of the message opens the stream again */
+static void liveSrcReconnect(GstMessage *msg)
+{
+    GstElement *src = GST_ELEMENT(GST_MESSAGE_SRC(msg));
+    guint tries = 0;
+    gst_structure_get_uint(gst_message_get_structure(msg), "try", &tries);
+    fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"live stream closed by the server, reconnect %u of %d\",\"reconnect\":%u}}\n",
+            tries, LIVE_RECONNECT_MAX, tries);
+    gst_element_set_state(src, GST_STATE_READY);
+    if (!gst_element_sync_state_with_parent(src))
+    {
+        LogDiag("live: the source did not start again");
+    }
+}
+
+/* main thread, the stream prerolled: a live stream - no length in time and
+ * none in bytes (a file the server gives a Content-Length ends for real, it
+ * would start again from the beginning) */
+static void liveArm(void)
+{
+    g_autoptr(GstElement) src = NULL;
+    gint64 bytes = -1;
+    gboolean live = FALSE;
+    g_mutex_lock(&g_live_lock);
+    src = g_live_src ? gst_object_ref(g_live_src) : NULL;
+    g_mutex_unlock(&g_live_lock);
+    if (src && g_gst_playbin && !g_is_local_file && !isDashPipeline() && noLength())
+    {
+        live = !(gst_element_query_duration(src, GST_FORMAT_BYTES, &bytes) && bytes > 0);
+    }
+    if (live != (gboolean)g_atomic_int_get(&g_live_armed))
+    {
+        LogDiag("live: %s", live ? "a closed stream is opened again" : "no reconnect (a length)");
+    }
+    g_atomic_int_set(&g_live_armed, live ? 1 : 0);
+}
+
+/* source-setup of playbin / playbin3 (playbin3 has no "source" property):
+ * playbin's own http source of a stream that is no playlist / manifest
+ * (their sources inside hlsdemux / dashdemux end on their own) */
+static void liveSrcSetup(G_GNUC_UNUSED GstElement *playbin, GstElement *element, G_GNUC_UNUSED gpointer data)
+{
+    g_autofree gchar *path = NULL;
+    g_autoptr(GstPad) pad = NULL;
+    if (!element || !g_filename || g_is_local_file || !isConfigurableHttpSrc(element))
+    {
+        return;
+    }
+    path = g_ascii_strdown(g_filename, (gssize)strcspn(g_filename, "?#"));
+    if (g_str_has_suffix(path, ".m3u8") || g_str_has_suffix(path, ".mpd"))
+    {
+        return;
+    }
+    pad = gst_element_get_static_pad(element, "src");
+    if (!pad)
+    {
+        return;
+    }
+    gst_pad_add_probe(pad, (GstPadProbeType)(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM),
+                      liveSrcProbe, NULL, NULL);
+    g_mutex_lock(&g_live_lock);
+    g_clear_object(&g_live_src);
+    g_live_src = gst_object_ref(element);
+    g_mutex_unlock(&g_live_lock);
+}
+
 static void gstSourceChangedCallback(G_GNUC_UNUSED GObject *object, G_GNUC_UNUSED GParamSpec *pspec,
                                      G_GNUC_UNUSED gpointer data)
 {
@@ -1431,6 +1614,13 @@ static void busOnError(GstMessage *msg)
     {
         fatal = FALSE;
     }
+    /* the watched live source broke off (a read error, its own retry with a
+     * Range the live server refuses): its EOS follows and the source alone
+     * opens the stream again (liveSrcProbe) - no restart of the pipeline */
+    else if (liveSrcError(msg))
+    {
+        fatal = FALSE;
+    }
     /* a multi-period MPD: the DASH pipeline links only the pads of
      * the first period, dashdemux stops at the next one (not linked).
      * Played on with playbin3 (its dashdemux2 goes through the
@@ -1492,6 +1682,7 @@ static void busOnAsyncDone(GstMessage *msg)
         fprintf(stderr, "{\"PLAYBACK_OPEN\":{\"OutputName\":\"gstreamer\", \"file\":\"%s\", \"sts\":0}}\n", escapedFile);
         ChaptersFromMp4File();
     }
+    liveArm();
     if (g_ts_reseek_sec >= 0 && g_playback_info.isReady)
     {
         /* the TS seek through READY prerolled again: playing, then the
@@ -1869,6 +2060,10 @@ static gboolean gstBusCall(G_GNUC_UNUSED GstBus *bus, GstMessage *msg)
                 /* s_a / s_f of the picture subtitles (-G) */
                 GsubBusMessage(msgstruct);
             }
+            else if (!strcmp(messagename, LIVE_RECONNECT_MSG))
+            {
+                liveSrcReconnect(msg);
+            }
         }
         break;
     }
@@ -1912,6 +2107,7 @@ void backend_gst_poll(void)
     brTick();
     recoverTick();
     bufferPauseTick();
+    liveArmTick();
 }
 
 const PlaybackInfo_t* backend_get_playback_info(void)
@@ -2869,6 +3065,7 @@ static void playStateReset(void)
     CcReset();
     brDetach();
     RadioReset();
+    liveReset();
     g_last_pos_ms = -1;
     g_ps = PLAY_STATE_START;
 }
@@ -3081,6 +3278,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         {
             /* also without -H: ssl-strict, timeout and retries */
             g_signal_connect(g_gst_playbin, "notify::source", G_CALLBACK(gstSourceChangedCallback), NULL);
+            g_signal_connect(g_gst_playbin, "source-setup", G_CALLBACK(liveSrcSetup), NULL);
             g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(gstDeepElementAddedCallback), NULL);
 
 
