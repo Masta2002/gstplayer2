@@ -99,6 +99,9 @@ int  backend_seek_absolute_snap(const double seconds, const int after);
 int  backend_set_start(const double seconds);
 /* --playbin3: playbin3 instead of playbin and the own DASH pipeline */
 int  backend_set_playbin3(const int enable);
+/* -x <uri>: the sound from a separate stream (playbin's suburi), as
+ * exteplayer3 -x; NULL: none */
+void backend_set_audio_uri(const char *uri);
 /* c_l: the chapter list (TOC) again */
 void backend_send_chapters(void);
 int  backend_set_speed(const float speed);

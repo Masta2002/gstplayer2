@@ -448,46 +448,41 @@ ifdsrc_create (GstPushSrc * psrc, GstBuffer ** outbuf)
   //} while (readbytes == -1 && errno == EINTR);  /* retry if interrupted */
   if (!src->seek_failed && src->timeout > 0)
   {
+      /* a file that is still being written: read what is there, wait (10 ms
+       * steps, the poll set only carries the flushing control) only at its
+       * current end, up to the timeout. The wait used to come before every
+       * read: one block (4 KB) per 10 ms, about 3 Mbit/s - a 4K stream
+       * played at a third of its speed with the picture jumping back */
       guint64 timestamp = get_timestamp();
       do
       {
         try_again = FALSE;
+        do
+        {
+            readbytes = read (src->fd, info.data, blocksize);
+        } while(readbytes == -1 && errno == EINTR); /* retry if interrupted */
+        if (0 != readbytes || (get_timestamp() - timestamp) >= src->timeout)
+        {
+            break;
+        }
 
         retval = gst_poll_wait (src->fdset, 10000*GST_USECOND);
         GST_LOG_OBJECT (src, "poll returned %d", retval);
 
         if (G_UNLIKELY (retval == -1))
         {
-          if (errno == EINTR || errno == EAGAIN)
+          if (errno == EBUSY)
           {
-            /* retry if interrupted */
-            try_again = TRUE;
-          }
-          else if (errno == EBUSY)
-          {
+            /* unlock: flushing / stopping */
             goto stopped;
           }
-          else
+          if (errno != EINTR && errno != EAGAIN)
           {
             goto poll_error;
           }
         }
-        else if (G_UNLIKELY (retval == 0))
-        {
-            if (!src->seek_failed)
-            {
-                do
-                {
-                    readbytes = read (src->fd, info.data, blocksize);
-                } while(readbytes == -1 && errno == EINTR); /* retry if interrupted */
-                //printf("timeout [%llu] < [%llu]\n", get_timestamp() - timestamp,  src->timeout);
-                if (0 == readbytes && (get_timestamp() - timestamp) < src->timeout)
-                {
-                    try_again = TRUE;
-                }
-            }
-        }
-      } while (G_UNLIKELY (try_again)); /* retry if interrupted or timeout */
+        try_again = !src->seek_failed;
+      } while (G_UNLIKELY (try_again)); /* more data or the timeout */
   }
   else
   {
@@ -529,11 +524,15 @@ poll_error:
     GST_ELEMENT_ERROR (src, RESOURCE, READ, (NULL),
         ("poll on file descriptor: %s.", g_strerror (errno)));
     GST_DEBUG_OBJECT (psrc, "Error during poll");
+    gst_buffer_unmap (buf, &info);
+    gst_buffer_unref (buf);
     return GST_FLOW_ERROR;
   }
 stopped:
   {
     GST_DEBUG_OBJECT (psrc, "Poll stopped");
+    gst_buffer_unmap (buf, &info);
+    gst_buffer_unref (buf);
     return GST_FLOW_FLUSHING;
   }
 #endif

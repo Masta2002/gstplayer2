@@ -368,7 +368,7 @@ static void PrintUsage(void)
            "[-r ring-buffer-max-size (KB) ] [-s buffer-size (KB) ] [-d buffer-duration (seconds) ] [-p buffer-path] "
            "[-H http-header] [-v videosink] [-a audiosink] [-e] [-M max-video WxH (DASH)] [--start seconds] "
            "[--playbin3|--playbin] [--key kid:key]... [-L level] [--log file] "
-           "[-G dir (picture subtitles as PNG files)] [-W window WxH (1280x720)]\n");
+           "[-G dir (picture subtitles as PNG files)] [-W window WxH (1280x720)] [-x audio-uri]\n");
 }
 
 /* the commands of the front end until playback ends; the exit code */
@@ -660,13 +660,14 @@ int main(int argc,char* argv[])
     signal(SIGINT, SigHandler);
     signal(SIGABRT, AbortHandler);
     /* inform client that we can handle additional commands */
-    int ver = 10038;
+    int ver = 10039;
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
      * ga<seconds> (keyframe at or after); playbin3 = --playbin3; drmkey =
      * --key kid:key (CENC, as exteplayer3); gsub = -G / -W (PGS, DVB, DVD
-     * subtitles as PNG files and s_a, as exteplayer3 -G) */
-    fprintf(stderr, "{\"GSTPLAYER_EXTENDED\":{\"version\":%d,\"gst_ver_major\":%d,\"start\":1,\"c_l\":1,\"seekms\":1,\"playbin3\":1,\"drmkey\":1,\"gsub\":1}}\n", ver, GST_VERSION_MAJOR);
+     * subtitles as PNG files and s_a, as exteplayer3 -G); xaudio = -x <uri>
+     * and "&suburi=" (the sound from a separate stream, as exteplayer3 -x) */
+    fprintf(stderr, "{\"GSTPLAYER_EXTENDED\":{\"version\":%d,\"gst_ver_major\":%d,\"start\":1,\"c_l\":1,\"seekms\":1,\"playbin3\":1,\"drmkey\":1,\"gsub\":1,\"xaudio\":1}}\n", ver, GST_VERSION_MAJOR);
 
     int c;
     opterr = 0;
@@ -689,6 +690,7 @@ int main(int argc,char* argv[])
     };
     const char *graphicSubDir = NULL;
     const char *graphicSubSize = NULL;
+    const char *audioUri = NULL;
     double startSeconds = 0.0;
     /* playbin unless --playbin3 (--playbin = default, explicit);
      * GSTPLAYER2_PLAYBIN3=1 / =0 for front ends that cannot pass options */
@@ -700,9 +702,13 @@ int main(int argc,char* argv[])
             usePlaybin3 = env > 0 ? 1 : 0;
         }
     }
-    while ((c = getopt_long (argc-1, argv+1, "i:r:s:d:p:t:l:v:a:eH:M:L:G:W:", longOptions, NULL)) != -1)
+    while ((c = getopt_long (argc-1, argv+1, "i:r:s:d:p:t:l:v:a:eH:M:L:G:W:x:", longOptions, NULL)) != -1)
         switch (c)
         {
+        case 'x':
+            /* -x <uri>: the sound from a separate stream (exteplayer3 -x) */
+            audioUri = optarg;
+            break;
         case '3':
             usePlaybin3 = 1;
             break;
@@ -808,6 +814,21 @@ int main(int argc,char* argv[])
             PrintUsage();
             exit(GP2_EXIT_ERROR);
         }
+    {
+        /* "<video>&suburi=<audio>": the form of servicemp3 that ServiceApp
+         * passes on as it is (YouTube plugin); exteplayer3 gets it split
+         * into the file and -x. The whole url was refused by the server
+         * (403: a signed url with a second one appended) */
+        char *sub = strstr(filename, "&suburi=");
+        if (sub)
+        {
+            if (!audioUri)
+            {
+                audioUri = sub + 8;
+            }
+            *sub = '\0';
+        }
+    }
     if (graphicSubDir)
     {
         if (0 != backend_set_graphic_subtitles(graphicSubDir, graphicSubSize))
@@ -831,6 +852,7 @@ int main(int argc,char* argv[])
     if (startSeconds > 0)
         backend_set_start(startSeconds);
     backend_set_playbin3(usePlaybin3);
+    backend_set_audio_uri(audioUri);
     /* -i, before the start: the DASH pipeline takes the audio set when it is
      * created, playbin switches once the track list is known */
     if (audioTrackIdx >= 0)

@@ -2,7 +2,7 @@ dnl required version of autoconf
 AC_PREREQ([2.53])
 
 dnl gst-ifdsrc: the ifd:// source element of gstplayer2 (see ../README.md)
-AC_INIT([gst-ifdsrc],[1.1.1])
+AC_INIT([gst-ifdsrc],[1.1.2])
 
 dnl required versions of gstreamer and plugins-base
 GST_REQUIRED=1.4.5
