@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10040
+VERSION = 10041
 FAILED = []
 
 
@@ -66,6 +66,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return None
         if self.path.startswith('/live/'):
             return self.live_ts()
+        if self.path.startswith('/range/') or self.path.startswith('/fakerange/'):
+            return self.range_file(self.path.startswith('/fakerange/'))
         if SLOW_SEGMENTS[0] and self.path.rsplit('/', 1)[-1].startswith('chunk-'):
             # DASH in about real time: fakesink plays as fast as the data comes
             time.sleep(SLOW_SEGMENTS[0])
@@ -96,6 +98,44 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         self.close_connection = True
+        return None
+
+    def range_file(self, fake):
+        # /range/<file>: Range as it should be (206 from the offset);
+        # /fakerange/<file>: an Xtream catch-up nginx - "Accept-Ranges: 0-<size>",
+        # 206 with the asked Content-Range, but the body from byte 0
+        path = os.path.join(MEDIA, self.path.split('?')[0].rsplit('/', 1)[-1])
+        if not os.path.isfile(path):
+            self.send_error(404)
+            return None
+        with open(path, 'rb') as f:
+            data = f.read()
+        size = len(data)
+        start = 0
+        end = size - 1
+        rng = self.headers.get('Range', '')
+        if rng.startswith('bytes='):
+            first, _, last = rng[6:].split(',')[0].partition('-')
+            start = int(first) if first.isdigit() else 0
+            if last.isdigit() and not fake:
+                end = min(int(last), size - 1)
+        if start >= size:
+            self.send_response(416)
+            self.send_header('Content-Range', 'bytes */%d' % size)
+            self.end_headers()
+            return None
+        self.send_response(206 if rng else 200)
+        self.send_header('Content-Type', 'video/mp2t')
+        self.send_header('Accept-Ranges', ('0-%d' % size) if fake else 'bytes')
+        if rng:
+            self.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, size))
+        self.send_header('Content-Length', str(end + 1 - start))
+        self.end_headers()
+        body = data if fake else data[start:end + 1]
+        try:
+            self.wfile.write(body[:end + 1 - start])
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         return None
 
     def log_message(self, fmt, *args):
@@ -238,7 +278,7 @@ def test_ifd_missing_error(tmp):
     env = {'GST_PLUGIN_PATH': '', 'GST_REGISTRY': os.path.join(tmp, 'reg-noifd.bin')}
     run = Run([os.path.join(MEDIA, 'a.mp4'), '-t', '1000', '-l', '0'] + SINKS, env=env, timeout=30)
     check('ifd-missing: no invalid JSON lines', not run.bad_json, repr(run.bad_json[:3]))
-    msgs = [e.get('msg', '') for e in run.events('GST_ERROR')] + [e.get('msg', '') for e in run.events('GST_MISSING_PLUGIN')]
+    msgs = [e.get('msg', '') for e in run.events('GST_ERROR') + run.events('GST_MISSING_PLUGIN') + run.events('GST_WARNING')]
     check('ifd-missing: error mentions "ifd" with quotes intact', any('"ifd"' in m or 'IFD' in m for m in msgs),
           repr(msgs) + '\n' + run.dump())
 
@@ -382,7 +422,8 @@ def test_separate_audio(tmp, base):
     for tag, args in (('xaudio-http', ['%s/vonly.mp4' % base, '-x', '%s/aonly.m4a' % base] + HEADER_ARGS),
                       ('xaudio-suburi', ['%s/vonly.mp4&suburi=%s/aonly.m4a' % (base, base)] + HEADER_ARGS),
                       ('xaudio-local', [os.path.join(MEDIA, 'vonly.mp4'), '-x', os.path.join(MEDIA, 'aonly.m4a')]),
-                      ('xaudio-pb3', ['%s/vonly.mp4' % base, '-x', '%s/aonly.m4a' % base, '--playbin3'])):
+                      ('xaudio-pb3', ['%s/vonly.mp4' % base, '-x', '%s/aonly.m4a' % base, '--playbin3']),
+                      ('xaudio-webm', ['%s/vonly.webm' % base, '-x', '%s/aonly.m4a' % base])):
         print('%s: video + separate audio' % tag)
         with REQUESTS_LOCK:
             del REQUESTS[:]
@@ -396,12 +437,36 @@ def test_separate_audio(tmp, base):
         check('%s: audio track from the separate url' % tag, bool(lists), repr(run.events('a_l')) + '\n' + run.dump())
         videos = [v for v in run.events('v_c') if v.get('w') == 320 and v.get('h') == 240]
         check('%s: video 320x240' % tag, bool(videos), repr(run.events('v_c')))
+        # 10041: a WebM video (YouTube's VP9) goes to playbin3, MP4 stays
+        want = 3 if tag in ('xaudio-webm', 'xaudio-pb3') else 2
+        check('%s: PLAYBIN v %d' % (tag, want), run.events('PLAYBIN') == [{'v': want}], repr(run.events('PLAYBIN')))
         if tag in ('xaudio-http', 'xaudio-suburi'):
             with REQUESTS_LOCK:
                 requests = list(REQUESTS)
             check('%s: no request with &suburi= in the path' % tag,
                   not any('suburi' in path for path, _ in requests), repr([p for p, _ in requests]))
             header_checks(tag, requests, lambda p: p == '/aonly.m4a', 'audio file')
+
+    # 10041: indexed (sidx) MP4 pair as YouTube sends it: one on-demand MPD
+    # through the proxy, playbin3 - with the suburi the seek failed (sts -1)
+    # and fast forward stayed at x1
+    tag = 'xaudio-indexed'
+    print('%s: indexed video + audio MP4, seek gf6' % tag)
+    url = '%s/range/vidx.mp4&suburi=%s/range/aidx.m4a' % (base, base)
+    with REQUESTS_LOCK:
+        del REQUESTS[:]
+    run = Run([url] + HEADER_ARGS + SYNC_SINKS, timeout=60, commands=[(2, 'gf6'), (1.5, 'j'), (0.3, 'q')])
+    common_checks(tag, run, expect_eos=False)
+    check('%s: played with playbin3 (the MPD)' % tag, {'v': 3} in run.events('PLAYBIN'), repr(run.events('PLAYBIN')))
+    check('%s: audio track' % tag, any(tracks for tracks in run.events('a_l')), repr(run.events('a_l')))
+    seeks = run.events('PLAYBACK_SEEK_ABS')
+    check('%s: seek sts 0' % tag, bool(seeks) and seeks[0].get('sts') == 0, repr(seeks) + '\n' + run.dump())
+    js = [j.get('ms', 0) for j in run.events('J')]
+    check('%s: position after the seek >= 6 s' % tag, bool(js) and js[-1] >= 6000, repr(js) + '\n' + run.dump())
+    with REQUESTS_LOCK:
+        requests = list(REQUESTS)
+    ranged = [p for p, h in requests if p.startswith('/range/') and 'Range' in h]
+    check('%s: segments by Range' % tag, len(ranged) >= 2, repr([p for p, _ in requests]))
 
 
 def segments(requests, prefix):
@@ -516,6 +581,37 @@ def test_live_reconnect(tmp, base):
         check(tag + ': no restart of the pipeline', not run.events('PLAYBIN')[1:], repr(run.events('PLAYBIN')))
 
 
+def test_fake_range(tmp, base):
+    # 10041: a server that only pretends to seek (Accept-Ranges not "bytes",
+    # every Range answered from byte 0) - seeks and winding are refused, the
+    # stream plays on; a server with real ranges still seeks
+    for fake in (True, False):
+        tag = 'fake-range' if fake else 'real-range'
+        path = '/%s/long.ts' % ('fakerange' if fake else 'range')
+        print('%s: gf5, f4 on %s' % (tag, path))
+        with REQUESTS_LOCK:
+            del REQUESTS[:]
+        run = Run([base + path] + SYNC_SINKS, timeout=40,
+                  commands=[(2, 'gf5'), (1, 'f4'), (1, 'j'), (0.5, 'c')])
+        common_checks(tag, run)
+        seeks = run.events('PLAYBACK_SEEK_ABS')
+        ffwd = run.events('PLAYBACK_FASTFORWARD')
+        warnings = [w for w in run.events('GST_WARNING') if 'does not seek' in w.get('msg', '')]
+        with REQUESTS_LOCK:
+            ranged = [h for p, h in REQUESTS if p == path and 'Range' in h and not h['Range'].startswith('bytes=0-')]
+        if fake:
+            check(tag + ': seek refused (sts -1)', bool(seeks) and seeks[0].get('sts') == -1, repr(seeks))
+            check(tag + ': fast forward refused (sts -1)', bool(ffwd) and ffwd[0].get('sts') == -1, repr(ffwd))
+            check(tag + ': one warning', len(warnings) == 1 and 'Accept-Ranges: 0-' in warnings[0].get('msg', ''),
+                  repr(run.events('GST_WARNING')))
+            check(tag + ': no Range request after the start', not ranged, repr(ranged))
+            js = [j.get('ms', 0) for j in run.events('J')]
+            check(tag + ': plays on from where it was (no jump to 5 s)', bool(js) and js[0] < 4800, repr(js))
+        else:
+            check(tag + ': seek done (sts 0)', bool(seeks) and seeks[0].get('sts') == 0, repr(seeks))
+            check(tag + ': no warning', not warnings, repr(warnings))
+
+
 def test_stdin_eof(tmp):
     # the front end dies: closed stdin must end the player like "q"
     print('stdin closed while playing')
@@ -622,6 +718,9 @@ def test_controls(tmp, base):
     check('http-404: GST_ERROR resource / 404 / fatal',
           any(e.get('domain') == 'resource' and e.get('http') == 404 and e.get('fatal') == 1 for e in errors),
           repr(errors))
+    # 10041: the errors that follow (internal data stream error, typefind)
+    # are warnings - ServiceApp takes the last GST_ERROR, it must keep the 404
+    check('http-404: only one GST_ERROR', len(errors) == 1, repr(errors) + '\n' + repr(run.events('GST_WARNING')))
     check('http-404: ends by itself', not run.timed_out)
     opens = run.events('PLAYBACK_OPEN')
     check('http-404: PLAYBACK_OPEN sts < 0, exit code 10 (as exteplayer3)',
@@ -770,6 +869,7 @@ def main():
     test_two_audio_ts(tmp)
     test_stdin_eof(tmp)
     test_live_reconnect(tmp, base)
+    test_fake_range(tmp, base)
     test_chapters(tmp)
     test_radio_title(tmp)
     test_mpd_in_query(tmp, base)

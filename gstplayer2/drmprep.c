@@ -19,6 +19,8 @@
 #define FETCH_MAX       (8 * 1024 * 1024)
 #define FETCH_WAIT_S    20
 #define HARVEST_MAX     16
+#define PX_DOC          "doc:"
+#define PAIR_HEAD       (64 * 1024)
 
 static GMutex g_key_lock;
 static GHashTable *g_key_seen;        /* key arguments already given to CencAddKey */
@@ -54,21 +56,40 @@ static gboolean PrepCancelled(void)
 
 /* ---- fetch with GStreamer's own source (souphttpsrc), -H applied ---- */
 
+typedef struct
+{
+    GByteArray *out;
+    gsize limit;      /* bytes wanted, the rest of the resource is not read */
+    gint full;        /* atomic: limit reached */
+} FetchBuf_t;
+
 static GstPadProbeReturn FetchProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, gpointer data)
 {
-    GByteArray *out = data;
+    FetchBuf_t *fb = data;
     GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
     GstMapInfo map;
-    if (buf && out->len < FETCH_MAX && gst_buffer_map(buf, &map, GST_MAP_READ))
+    if (buf && fb->out->len < fb->limit && gst_buffer_map(buf, &map, GST_MAP_READ))
     {
-        g_byte_array_append(out, map.data, (guint)MIN(map.size, (gsize)(FETCH_MAX - out->len)));
+        g_byte_array_append(fb->out, map.data, (guint)MIN(map.size, (gsize)(fb->limit - fb->out->len)));
         gst_buffer_unmap(buf, &map);
+    }
+    if (fb->limit < FETCH_MAX && fb->out->len >= fb->limit)
+    {
+        g_atomic_int_set(&fb->full, 1);
     }
     return GST_PAD_PROBE_OK;
 }
 
+static gchar *FetchN(const gchar *uri, gsize *len, gsize limit);
+
 /* the whole resource, NUL-terminated; NULL on an error */
 static gchar *Fetch(const gchar *uri, gsize *len)
+{
+    return FetchN(uri, len, FETCH_MAX);
+}
+
+/* the first LIMIT bytes (less: the whole resource), NUL-terminated */
+static gchar *FetchN(const gchar *uri, gsize *len, gsize limit)
 {
     GstElement *pipe;
     GstElement *src;
@@ -77,6 +98,7 @@ static gchar *Fetch(const gchar *uri, gsize *len)
     GstBus *bus;
     GstMessage *msg;
     GByteArray *out;
+    FetchBuf_t fb;
     gboolean ok;
 
     if (PrepCancelled())
@@ -112,20 +134,23 @@ static gchar *Fetch(const gchar *uri, gsize *len)
         g_byte_array_unref(out);
         return NULL;
     }
+    fb.out = out;
+    fb.limit = MIN(limit, (gsize)FETCH_MAX);
+    fb.full = 0;
     pad = gst_element_get_static_pad(src, "src");
     if (pad)
     {
-        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, FetchProbe, out, NULL);
+        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, FetchProbe, &fb, NULL);
         gst_object_unref(pad);
     }
     bus = gst_element_get_bus(pipe);
     gst_element_set_state(pipe, GST_STATE_PLAYING);
     msg = NULL;
-    for (guint step = 0; step < FETCH_WAIT_S * 10 && !msg && !PrepCancelled(); ++step)
+    for (guint step = 0; step < FETCH_WAIT_S * 100 && !msg && !g_atomic_int_get(&fb.full) && !PrepCancelled(); ++step)
     {
-        msg = gst_bus_timed_pop_filtered(bus, GST_SECOND / 10, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
+        msg = gst_bus_timed_pop_filtered(bus, GST_SECOND / 100, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
     }
-    ok = msg && GST_MESSAGE_EOS == GST_MESSAGE_TYPE(msg);
+    ok = g_atomic_int_get(&fb.full) || (msg && GST_MESSAGE_EOS == GST_MESSAGE_TYPE(msg));
     if (msg)
     {
         gst_message_unref(msg);
@@ -306,8 +331,10 @@ static gchar *ProxyUrl(const gchar *origin)
         g_ptr_array_add(g_px_origin, g_strdup(origin));
     }
     g_mutex_unlock(&g_px_lock);
-    /* the suffix tells the player which pipeline it is */
-    return g_strdup_printf("http://127.0.0.1:%u/p/%u.%s", g_px_port, i, MpdUri(origin) ? "mpd" : "m3u8");
+    /* the suffix tells the player which pipeline it is; "doc:" = an MPD made
+     * here (DrmPairMpd), served as it is */
+    return g_strdup_printf("http://127.0.0.1:%u/p/%u.%s", g_px_port, i,
+                           (MpdUri(origin) || g_str_has_prefix(origin, PX_DOC)) ? "mpd" : "m3u8");
 }
 
 /* the number in ATTR="..." of the tag that starts at TAG, 0 without one */
@@ -684,6 +711,11 @@ static gpointer ProxyClient(gpointer data)
     {
         ProxyReply(os, "404 Not Found", "text/plain", NULL, 0);
     }
+    else if (g_str_has_prefix(origin, PX_DOC))
+    {
+        const gchar *doc = origin + strlen(PX_DOC);
+        ProxyReply(os, "200 OK", "application/dash+xml", doc, strlen(doc));
+    }
     else
     {
         g_autofree gchar *text = Fetch(origin, NULL);
@@ -823,6 +855,7 @@ gchar *DrmPrepare(const gchar *uri)
         {
             /* a master playlist: the first variant and the renditions */
             g_auto(GStrv) lines = g_strsplit(top, "\n", -1);
+            g_autofree gchar *first_variant = NULL;
             gboolean variant = FALSE;
             gboolean first = TRUE;
             for (gchar **l = lines; *l && media->len < HARVEST_MAX; ++l)
@@ -844,17 +877,38 @@ gchar *DrmPrepare(const gchar *uri)
                 {
                     if (variant && first)
                     {
-                        g_ptr_array_add(media, gst_uri_join_strings(uri, *l));
+                        first_variant = gst_uri_join_strings(uri, *l);
+                        g_ptr_array_add(media, g_strdup(first_variant));
                         first = FALSE;
                     }
                     variant = FALSE;
                 }
             }
-            /* the variant decides: a CENC one is the reason for the proxy */
+            /* the variant decides: a CENC one is the reason for the proxy.
+             * The renditions only when the variant uses a sample-encryption
+             * method at all - a clear or plain AES-128 video (key over http)
+             * means the same for its renditions; they were fetched one after
+             * the other on every play (a PlutoTV film: 3 requests, 1.6 s
+             * before playbin started; up to 16 with many languages) */
+            if (first_variant)
+            {
+                g_autofree gchar *text = Fetch(first_variant, NULL);
+                cenc = text && HlsNeedsProxy(text);
+                if (!cenc && !(text && (strstr(text, "METHOD=SAMPLE-AES") || strstr(text, "METHOD=ISO-23001-7"))))
+                {
+                    LogDiag("drm: the first variant has no sample encryption, its renditions are not checked");
+                    g_ptr_array_set_size(media, 0);
+                }
+            }
             for (guint i = 0; i < media->len && !cenc; ++i)
             {
                 const gchar *m = g_ptr_array_index(media, i);
-                g_autofree gchar *text = m ? Fetch(m, NULL) : NULL;
+                g_autofree gchar *text = NULL;
+                if (!m || (first_variant && !strcmp(m, first_variant)))
+                {
+                    continue;
+                }
+                text = Fetch(m, NULL);
                 cenc = text && HlsNeedsProxy(text);
             }
         }
@@ -886,6 +940,165 @@ gchar *DrmPrepare(const gchar *uri)
         LogDiag("drm: %u key(s) from the playlist", KeysNew() - before);
         CencRegister();
     }
+    return play;
+}
+
+/* ---- a YouTube video + audio pair as an on-demand MPD ---- */
+
+typedef struct
+{
+    guint64 sidx_start;   /* the index (sidx) box: indexRange */
+    guint64 sidx_end;
+    double duration;      /* the sum of the index, 0 unknown */
+} Mp4Head_t;
+
+static guint32 Be32(const guint8 *p)
+{
+    return ((guint32)p[0] << 24) | ((guint32)p[1] << 16) | ((guint32)p[2] << 8) | p[3];
+}
+
+/* ftyp, moov, then sidx before the first fragment: the init segment is
+ * everything before the sidx */
+static gboolean Mp4Head(const guint8 *d, gsize n, Mp4Head_t *h)
+{
+    guint64 off = 0;
+    gboolean moov = FALSE;
+    memset(h, 0, sizeof(*h));
+    if (n < 8 || memcmp(d + 4, "ftyp", 4))
+    {
+        return FALSE;
+    }
+    while (off + 8 <= n)
+    {
+        guint64 size = Be32(d + off);
+        const guint8 *type = d + off + 4;
+        if (1 == size)
+        {
+            if (off + 16 > n)
+            {
+                return FALSE;
+            }
+            size = ((guint64)Be32(d + off + 8) << 32) | Be32(d + off + 12);
+        }
+        if (size < 8)
+        {
+            return FALSE;
+        }
+        if (!memcmp(type, "moov", 4))
+        {
+            moov = TRUE;
+        }
+        else if (!memcmp(type, "sidx", 4))
+        {
+            guint64 p = off + 8;
+            h->sidx_start = off;
+            h->sidx_end = off + size - 1;
+            if (moov && off + size <= n && size >= 32)
+            {
+                guint8 version = d[p];
+                guint32 timescale = Be32(d + p + 8);
+                guint64 sum = 0;
+                guint count;
+                p += 12 + (0 == version ? 8 : 16) + 2;
+                count = ((guint)d[p] << 8) | d[p + 1];
+                p += 2;
+                for (guint i = 0; i < count && p + 12 <= off + size; ++i, p += 12)
+                {
+                    sum += Be32(d + p + 4);
+                }
+                h->duration = timescale ? (double)sum / timescale : 0.0;
+            }
+            return moov;
+        }
+        else if (!memcmp(type, "moof", 4) || !memcmp(type, "mdat", 4))
+        {
+            /* fragments without an index first, or a plain MP4 */
+            return FALSE;
+        }
+        off += size;
+    }
+    return FALSE;
+}
+
+static gboolean PairHead(const gchar *uri, Mp4Head_t *h, gboolean *ebml)
+{
+    gsize len = 0;
+    g_autofree gchar *head = FetchN(uri, &len, PAIR_HEAD);
+    if (ebml)
+    {
+        /* the EBML magic: a WebM / Matroska file */
+        *ebml = head && len >= 4 && 0 == memcmp(head, "\x1a\x45\xdf\xa3", 4);
+    }
+    return head && Mp4Head((const guint8 *)head, len, h);
+}
+
+static gchar *PairRep(const gchar *mime, const gchar *id, guint bandwidth, const gchar *uri, const Mp4Head_t *h)
+{
+    g_autofree gchar *base = g_markup_escape_text(uri, -1);
+    return g_strdup_printf("  <AdaptationSet mimeType=\"%s\" segmentAlignment=\"true\">\n"
+                           "   <Representation id=\"%s\" bandwidth=\"%u\">\n"
+                           "    <BaseURL>%s</BaseURL>\n"
+                           "    <SegmentBase indexRange=\"%" G_GUINT64_FORMAT "-%" G_GUINT64_FORMAT "\">"
+                           "<Initialization range=\"0-%" G_GUINT64_FORMAT "\"/></SegmentBase>\n"
+                           "   </Representation>\n"
+                           "  </AdaptationSet>\n",
+                           mime, id, bandwidth, base, h->sidx_start, h->sidx_end, h->sidx_start - 1);
+}
+
+/*
+ * -x with a video and an audio MP4 that both start with an index (YouTube's
+ * DASH files, "&suburi=" from the YouTube plugin): one on-demand MPD for both
+ * through the proxy. With playbin's suburi the two qtdemux play in push mode
+ * and cannot seek fragments - every seek and fast forward failed; dashdemux
+ * seeks by the index. NULL: not such a pair, played as before; *webm then
+ * says whether the video is WebM (YouTube's VP9).
+ */
+gchar *DrmPairMpd(const gchar *video, const gchar *audio, gboolean *webm)
+{
+    Mp4Head_t vh;
+    Mp4Head_t ah;
+    gboolean ok;
+    double duration;
+    g_autofree gchar *vrep = NULL;
+    g_autofree gchar *arep = NULL;
+    g_autofree gchar *doc = NULL;
+    gchar *play;
+
+    if (!video || !audio ||
+        !(g_str_has_prefix(video, "http://") || g_str_has_prefix(video, "https://")) ||
+        !(g_str_has_prefix(audio, "http://") || g_str_has_prefix(audio, "https://")) ||
+        HttpPathEndsWith(video, ".mpd") || HttpPathEndsWith(video, ".m3u8") ||
+        HttpPathEndsWith(audio, ".m3u8"))
+    {
+        return NULL;
+    }
+    g_prep_cancel = FALSE;
+    g_prep_thread = g_thread_self();
+    ok = PairHead(video, &vh, webm) && PairHead(audio, &ah, NULL);
+    g_prep_thread = NULL;
+    if (!ok)
+    {
+        LogDiag("pair: video / audio not both indexed MP4, played as two streams");
+        return NULL;
+    }
+    duration = MAX(vh.duration, ah.duration);
+    vrep = PairRep("video/mp4", "v", 4000000, video, &vh);
+    arep = PairRep("audio/mp4", "a", 128000, audio, &ah);
+    doc = g_strdup_printf(PX_DOC "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                          "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" minBufferTime=\"PT2S\"\n"
+                          " profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\" mediaPresentationDuration=\"PT%.3fS\">\n"
+                          " <Period>\n%s%s </Period>\n</MPD>\n",
+                          duration, vrep, arep);
+    if (duration <= 0 || !ProxyStart())
+    {
+        return NULL;
+    }
+    g_mpd_webm = FALSE;
+    play = ProxyUrl(doc);
+    LogDiag("pair: video + audio MP4 as an on-demand MPD %s (%.1f s, index %" G_GUINT64_FORMAT
+            "+%" G_GUINT64_FORMAT " / %" G_GUINT64_FORMAT "+%" G_GUINT64_FORMAT ")",
+            play, duration, vh.sidx_start, vh.sidx_end - vh.sidx_start + 1, ah.sidx_start,
+            ah.sidx_end - ah.sidx_start + 1);
     return play;
 }
 

@@ -177,6 +177,8 @@ gboolean CencMoovSample(guint trackId, GstClockTime dts, gsize size, guint *hint
 
 /* keys of the MPD / HLS playlists; the URI to play instead or NULL */
 gchar *DrmPrepare(const gchar *uri);
+/* -x video + audio MP4 with an index: the URI of one MPD for both, or NULL */
+gchar *DrmPairMpd(const gchar *video, const gchar *audio, gboolean *webm);
 /* WebM video in the last MPD: no Representation switches */
 gboolean DrmMpdWebm(void);
 /* -M: the largest video a WebM MPD keeps (0: any) */

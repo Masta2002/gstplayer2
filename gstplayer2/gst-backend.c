@@ -78,6 +78,8 @@ static int g_seek_pending_after = 0;
 /* PLAYBACK_OPEN sts 0 was sent: the first preroll of the stream (a restart
  * after a stream error does not send it again) */
 static gboolean g_open_sent = FALSE;
+/* a fatal GST_ERROR went out: later errors are warnings */
+static gboolean g_fatal_sent = FALSE;
 /* the stop of a stream that has not opened yet (q while opening): 1 s for
  * the state change, then the process ends with 11 like exteplayer3 */
 static volatile sig_atomic_t g_stop_opening = 0;
@@ -113,6 +115,8 @@ static void dashPlayWaitTick(void);
  * first one); the restart after its error plays the MPD with playbin3 */
 static gboolean g_dash_new_period = FALSE;
 static gboolean g_dash_pb3_fallback = FALSE;
+/* -x: the video is WebM (DrmPairMpd) - played with playbin3 */
+static gboolean g_webm_pair = FALSE;
 static void windStop(const gboolean seekBack);
 static void windTick(void);
 static void pauseCheck(void);
@@ -680,8 +684,86 @@ static guint g_live_tries;     /* reconnects in a row without LIVE_RECONNECT_DAT
 static GstElement *g_live_src; /* the watched source (source-setup), a reference */
 static void liveArm(void);
 
+/*
+ * A server whose Accept-Ranges is not "bytes" (RFC 9110: the unit it takes;
+ * an Xtream catch-up nginx sends "Accept-Ranges: 0-<size>") does not seek:
+ * that one answers every Range with 206 and the matching Content-Range but
+ * sends the file from byte 0. A seek then fed tsdemux the start of the file
+ * at the new offset: every later seek failed ("Couldn't convert start
+ * position to an offset"), ~600 warnings a second, the CPU from 4 to 65 %.
+ * souphttpsrc only takes "none" as not seekable - seeks are refused here.
+ */
+static gint g_http_no_range;      /* the open http stream does not seek */
+static gint g_http_no_range_said; /* the warning went out (once a play) */
+static gchar g_http_ranges[64];   /* the Accept-Ranges value, g_live_lock */
+
+/* streaming thread: the http-headers event of the source */
+static void rangeHeaderCheck(GstEvent *event)
+{
+    const GstStructure *s = gst_event_get_structure(event);
+    g_autoptr(GstStructure) resp = NULL;
+    gint i, n;
+    if (!s || !gst_structure_has_name(s, "http-headers") ||
+        !gst_structure_get(s, "response-headers", GST_TYPE_STRUCTURE, &resp, NULL) || !resp)
+    {
+        return;
+    }
+    n = gst_structure_n_fields(resp);
+    for (i = 0; i < n; i++)
+    {
+        const gchar *name = gst_structure_nth_field_name(resp, i);
+        const gchar *val = NULL;
+        g_autofree gchar *low = NULL;
+        if (g_ascii_strcasecmp(name, "Accept-Ranges"))
+        {
+            continue;
+        }
+        val = gst_structure_get_string(resp, name);
+        if (!val)
+        {
+            return; /* several values: left alone */
+        }
+        low = g_ascii_strdown(val, -1);
+        if (!strstr(low, "bytes"))
+        {
+            g_mutex_lock(&g_live_lock);
+            g_strlcpy(g_http_ranges, val, sizeof(g_http_ranges));
+            g_mutex_unlock(&g_live_lock);
+            if (!g_atomic_int_get(&g_http_no_range))
+            {
+                LogDiag("http: Accept-Ranges \"%s\", the stream does not seek", val);
+            }
+            g_atomic_int_set(&g_http_no_range, 1);
+        }
+        return;
+    }
+}
+
+/* main thread: a seek of a stream whose server does not seek - refused */
+static gboolean rangeRefused(void)
+{
+    gchar val[sizeof(g_http_ranges)];
+    if (g_is_local_file || !g_atomic_int_get(&g_http_no_range))
+    {
+        return FALSE;
+    }
+    if (!g_atomic_int_get(&g_http_no_range_said))
+    {
+        g_atomic_int_set(&g_http_no_range_said, 1);
+        g_mutex_lock(&g_live_lock);
+        g_strlcpy(val, g_http_ranges, sizeof(val));
+        g_mutex_unlock(&g_live_lock);
+        /* the value comes from the server: only plain characters in JSON */
+        g_strcanon(val, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-,. ", '_');
+        fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"the server does not seek (Accept-Ranges: %s), no seek\"}}\n", val);
+    }
+    return TRUE;
+}
+
 static void liveReset(void)
 {
+    g_atomic_int_set(&g_http_no_range, 0);
+    g_atomic_int_set(&g_http_no_range_said, 0);
     g_atomic_int_set(&g_live_armed, 0);
     g_mutex_lock(&g_live_lock);
     g_live_bytes = 0;
@@ -709,6 +791,11 @@ static GstPadProbeReturn liveSrcProbe(GstPad *pad, GstPadProbeInfo *info, G_GNUC
         return GST_PAD_PROBE_OK;
     }
     event = GST_PAD_PROBE_INFO_EVENT(info);
+    if (event && GST_EVENT_TYPE(event) == GST_EVENT_CUSTOM_DOWNSTREAM_STICKY)
+    {
+        rangeHeaderCheck(event);
+        return GST_PAD_PROBE_OK;
+    }
     if (!event || GST_EVENT_TYPE(event) != GST_EVENT_EOS || !g_atomic_int_get(&g_live_armed))
     {
         return GST_PAD_PROBE_OK;
@@ -1578,6 +1665,16 @@ static void busOnError(GstMessage *msg)
     gboolean restartSet = FALSE; /* this error set the restart */
 
     gst_message_parse_error(msg, &err, &debug);
+    /* the errors after a fatal one (internal data stream error, typefind
+     * without data) are the same failure: warnings only - ServiceApp took
+     * the last GST_ERROR, a 403 then ended as -1 and was reconnected */
+    if (g_fatal_sent)
+    {
+        g_autofree gchar *afterMsg = json_escape(err->message);
+        g_autofree gchar *afterSrc = json_escape(src ? src : "");
+        fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"after the error: %s\",\"src\":\"%s\"}}\n", afterMsg, afterSrc);
+        return;
+    }
     /* souphttpsrc puts the HTTP status into the details */
     gst_message_parse_error_details(msg, &details);
     if (details)
@@ -1655,6 +1752,7 @@ static void busOnError(GstMessage *msg)
 
     g_autofree gchar *escapedMsg = json_escape(err->message);
     g_autofree gchar *escapedSrc = json_escape(src ? src : "");
+    g_fatal_sent = fatal;
     fprintf(stderr, "{\"GST_ERROR\":{\"msg\":\"%s\",\"code\":%i,\"domain\":\"%s\",\"src\":\"%s\",\"http\":%u,\"fatal\":%d}}\n",
             escapedMsg, err->code, domain, escapedSrc, http, fatal ? 1 : 0);
     if (restartSet)
@@ -3084,6 +3182,13 @@ static void choosePipeline(const gchar *filename)
     {
         pb3 = FALSE;
     }
+    /* -x with a WebM video (YouTube's VP9 + m4a): playbin3 - playbin's
+     * suburi bin played 2160p VP9 with picture stops of up to 1.7 s in
+     * every run, playbin3 without */
+    if (g_webm_pair && g_audio_uri)
+    {
+        pb3 = TRUE;
+    }
     g_is_pb3 = FALSE;
     if (pb3 || (g_dash_pb3_fallback && dash))
     {
@@ -3214,7 +3319,20 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         /* keys in the MPD / HLS playlists; HLS CENC then plays through the
          * playlist proxy. A restart passes the proxy URI: kept, not freed */
         static gchar *s_prepared = NULL;
-        gchar *prepared = DrmPrepare(filename);
+        gchar *prepared = g_audio_uri ? DrmPairMpd(filename, g_audio_uri, &g_webm_pair) : NULL;
+        if (prepared)
+        {
+            /* the audio is in the MPD now (a restart plays the MPD alone).
+             * playbin3: the own DASH pipeline (dashdemux) brings new pads
+             * on a fast forward seek of its SegmentBase streams and stops
+             * (not linked) */
+            g_clear_pointer(&g_audio_uri, g_free);
+            g_dash_pb3_fallback = TRUE;
+        }
+        else
+        {
+            prepared = DrmPrepare(filename);
+        }
         if (prepared)
         {
             gchar *old = s_prepared;
@@ -3714,6 +3832,10 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
     GstSeekFlags flags = g_seek_flags;
     gboolean result = FALSE;
 
+    if (rangeRefused())
+    {
+        return FALSE;
+    }
     if (SEEK_SNAP_NEAREST == after)
     {
         /* the keyframe / segment start nearest to the position */
@@ -3868,7 +3990,7 @@ int backend_set_speed(const float speed)
          * not work on the dvb sinks and rewind cannot work without a stop
          * position. Not for a stream without a length (live). */
         int64_t pos = 0;
-        if (noLength())
+        if (noLength() || rangeRefused())
         {
             return -1;
         }
@@ -3952,7 +4074,10 @@ static void windTick(void)
         windStop(TRUE);
         return;
     }
-    doSeek(target * GST_MSECOND, 0, TRUE);
+    /* forward: the keyframe at or after the target - the one before it was
+     * the same keyframe again and again while the GOP is longer than the
+     * step (a YouTube MP4 at f2: 1 s per tick, the picture ran at x1) */
+    doSeek(target * GST_MSECOND, g_ps.wind_speed > 0 ? 1 : 0, TRUE);
 }
 
 /* the status line of the log: the position last reported, the decoder time
