@@ -1897,6 +1897,17 @@ static void FillAudioTracks(void)
             track->Id = i;
             SetStr(&(track->Name), lang ? lang : "und");
             SetStr(&(track->Encoding), (i == g_dash.audioLinked && g_dash.audioEncoding) ? g_dash.audioEncoding : "audio/mp4");
+            if (i == g_dash.audioLinked && g_dash.audioCaps)
+            {
+                /* the played set: codec name and c/d/sr, as the playbin list */
+                g_autoptr(GstCaps) caps = gst_caps_new_full(gst_structure_copy(g_dash.audioCaps), NULL);
+                g_autofree gchar *desc = gst_pb_utils_get_codec_description(caps);
+                if (desc)
+                {
+                    SetStr(&(track->Encoding), desc);
+                }
+                track->Extra = AudioExtra(g_dash.audioCaps, NULL, i, NULL);
+            }
             g_free(lang);
         }
         g_mutex_unlock(&g_dash_lock);
@@ -1947,6 +1958,16 @@ static void FillAudioTracks(void)
                 if (!Eac3TaggedAc3(caps ? gst_caps_get_structure(caps, 0) : NULL, g_codec))
                 {
                     SetStr(&(track->Encoding), (char *)g_codec);
+                }
+                else
+                {
+                    /* the name of the caps ("E-AC-3 (ATSC A/52B)", as playbin3),
+                     * not the caps name */
+                    g_autofree gchar *desc = gst_pb_utils_get_codec_description(caps);
+                    if (desc)
+                    {
+                        SetStr(&(track->Encoding), desc);
+                    }
                 }
                 g_free(g_codec);
             }
