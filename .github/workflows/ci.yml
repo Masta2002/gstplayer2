@@ -110,6 +110,14 @@ jobs:
           # video and sound as separate files (YouTube: -x / &suburi=)
           ffmpeg -v error -i $m/a.mp4 -c copy -an $m/vonly.mp4
           ffmpeg -v error -i $m/a.mp4 -c copy -vn $m/aonly.m4a
+          # YouTube's VP9 video is WebM
+          ffmpeg -v error -i $m/a.mp4 -an -c:v libvpx -b:v 300k -deadline realtime $m/vonly.webm
+          # YouTube's DASH files: fragmented, the index (sidx) before the first fragment
+          ffmpeg -v error -f lavfi -i testsrc=d=12:s=320x240:r=25 -f lavfi -i sine=f=440:d=12 \
+            -c:v libx264 -g 25 -pix_fmt yuv420p -c:a aac -shortest $m/b.mp4
+          IDX="+empty_moov+default_base_moof+frag_keyframe+global_sidx"
+          ffmpeg -v error -i $m/b.mp4 -c copy -an -f mp4 -movflags $IDX $m/vidx.mp4
+          ffmpeg -v error -i $m/b.mp4 -c copy -vn -f mp4 -movflags $IDX $m/aidx.m4a
           ffmpeg -v error -i $m/a.mp4 -c copy -f hls -hls_time 1 -hls_playlist_type vod $m/hls/index.m3u8
           ffmpeg -v error -i $m/a.mp4 -c copy -f dash -seg_duration 1 -use_template 1 -use_timeline 0 \
             -init_seg_name 'init-$RepresentationID$.m4s' -media_seg_name 'chunk-$RepresentationID$-$Number%05d$.m4s' \
