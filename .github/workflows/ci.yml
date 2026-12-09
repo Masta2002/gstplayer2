@@ -107,9 +107,11 @@ jobs:
           # ~12 MB for the ifd:// throughput (intra-only MPEG-2 at q 1)
           ffmpeg -v error -f lavfi -i testsrc2=d=6:s=1280x720:r=25 -c:v mpeg2video -q:v 1 -g 1 -f mpegts $m/big.ts
           ls -l $m/big.ts
-          # video and sound as separate files (YouTube: -x / &suburi=)
-          ffmpeg -v error -i $m/a.mp4 -c copy -an $m/vonly.mp4
-          ffmpeg -v error -i $m/a.mp4 -c copy -vn $m/aonly.m4a
+          # video and sound as separate files (YouTube: -x / &suburi=), moov first as
+          # YouTube's: with the moov at the end qtdemux in push mode (the test server
+          # has no Range) reported "no playable streams" in about 1 of 8 playbin3 starts
+          ffmpeg -v error -i $m/a.mp4 -c copy -an -movflags +faststart $m/vonly.mp4
+          ffmpeg -v error -i $m/a.mp4 -c copy -vn -movflags +faststart -f mp4 $m/aonly.m4a
           # YouTube's VP9 video is WebM
           ffmpeg -v error -i $m/a.mp4 -an -c:v libvpx -b:v 300k -deadline realtime $m/vonly.webm
           # YouTube's DASH files: fragmented, the index (sidx) before the first fragment

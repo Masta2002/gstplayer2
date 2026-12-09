@@ -139,6 +139,7 @@ static gint g_ts_demux_eos = 0;
 static double g_ts_reseek_sec = -1.0;
 static int g_ts_reseek_after = 0;
 static gint g_ts_reseek_audio = -1;   /* playbin's current-audio before READY */
+static gboolean g_reseeking = FALSE; /* the seek after that READY start (no READY again) */
 
 /* c_l: the last chapter list (TOC), sent again on "cl" */
 static gchar *g_chapters_line = NULL;
@@ -1806,7 +1807,9 @@ static void busOnAsyncDone(GstMessage *msg)
             gst_element_set_state(g_gst_playbin, GST_STATE_PLAYING);
         }
         g_ps.seek_busy = FALSE;
+        g_reseeking = TRUE;
         doSeek((gint64)(sec * GST_SECOND), g_ts_reseek_after, FALSE);
+        g_reseeking = FALSE;
     }
     else if (g_ps.seek_busy)
     {
@@ -2251,6 +2254,7 @@ static void dashReset(void)
     g_clear_pointer(&g_dash.videoEncoding, g_free);
     g_clear_pointer(&g_dash.audioEncoding, g_free);
     g_clear_pointer(&g_dash.videoCaps, gst_structure_free);
+    g_clear_pointer(&g_dash.audioCaps, gst_structure_free);
     g_dash.demux = NULL;
     g_dash.vsink = NULL;
     g_dash.asink = NULL;
@@ -2529,6 +2533,8 @@ static void dashParsedPadAdded(GstElement *parsebin, GstPad *pad, gpointer data)
             g_dash.aFilter = filter;
             g_free(g_dash.audioEncoding);
             g_dash.audioEncoding = g_strdup(media);
+            g_clear_pointer(&g_dash.audioCaps, gst_structure_free);
+            g_dash.audioCaps = gst_structure_copy(s);
         }
     }
 
@@ -2735,6 +2741,7 @@ int dashSwitchAudio(int i)
     g_dash.asink = NULL;
     g_free(g_dash.audioEncoding);
     g_dash.audioEncoding = NULL;
+    g_clear_pointer(&g_dash.audioCaps, gst_structure_free);
     g_dash.audioLinked = i;
     g_mutex_unlock(&g_dash_lock);
 
@@ -2970,7 +2977,51 @@ static GstCaps *Pb3StopCaps(const gchar *videosink, const gchar *audiosink)
  * substream is an AC-3 core (bsid 6, 7.1 / Atmos as E-AC-3 dependent frames)
  * left it as audio/x-ac3 with the dependent frames still in the stream, the
  * sink took it as AC-3 and played the 5.1 core. Input E-AC-3 stays E-AC-3. */
-static GstPadProbeReturn Ac3ParseCapsProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, gpointer data)
+typedef struct
+{
+    guint64 units;    /* frames that start a block of audio (AC-3 core / independent) */
+    guint64 frames;   /* all frames, the dependent ones too */
+} Ac3RawTime_t;
+
+/* a raw E-AC-3 file with an AC-3 core: ac3parse gives every frame 32 ms,
+ * the dependent ones (the 7.1 / Atmos part) too - its times run at twice the
+ * speed. The times scaled by units / frames; a dependent frame belongs to
+ * the frame before it (no time of its own) */
+static GstPadProbeReturn Ac3RawTimeProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    Ac3RawTime_t *t = data;
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    guint8 head[6];
+    gboolean dependent;
+    if (!buf || gst_buffer_extract(buf, 0, head, sizeof(head)) != sizeof(head) || 0x0B != head[0] || 0x77 != head[1])
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    dependent = (head[5] >> 3) > 10 && 1 == (head[2] >> 6);
+    buf = gst_buffer_make_writable(buf);
+    if (dependent)
+    {
+        GST_BUFFER_PTS(buf) = GST_CLOCK_TIME_NONE;
+        GST_BUFFER_DTS(buf) = GST_CLOCK_TIME_NONE;
+        GST_BUFFER_DURATION(buf) = 0;
+    }
+    else if (GST_CLOCK_TIME_IS_VALID(GST_BUFFER_PTS(buf)) && t->frames > t->units)
+    {
+        /* ac3parse's time counts the frames before this one, the real
+         * time only the units before it */
+        GST_BUFFER_PTS(buf) = gst_util_uint64_scale(GST_BUFFER_PTS(buf), t->units, t->frames);
+        GST_BUFFER_DTS(buf) = GST_BUFFER_PTS(buf);
+    }
+    t->frames++;
+    if (!dependent)
+    {
+        t->units++;
+    }
+    GST_PAD_PROBE_INFO_DATA(info) = buf;
+    return GST_PAD_PROBE_OK;
+}
+
+static GstPadProbeReturn Ac3ParseCapsProbe(GstPad *pad, GstPadProbeInfo *info, gpointer data)
 {
     GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
     GstCaps *caps = NULL;
@@ -2991,8 +3042,31 @@ static GstPadProbeReturn Ac3ParseCapsProbe(G_GNUC_UNUSED GstPad *pad, GstPadProb
      * never reached its end there */
     sinkPad = gst_element_get_static_pad(GST_ELEMENT(data), "sink");
     inCaps = sinkPad ? gst_pad_get_current_caps(sinkPad) : NULL;
-    if (!inCaps || gst_caps_is_empty(inCaps) ||
-        !gst_structure_has_name(gst_caps_get_structure(inCaps, 0), "audio/x-eac3"))
+    if (!inCaps || gst_caps_is_empty(inCaps))
+    {
+        /* a raw file pulled through typefind: E-AC-3 when the typefinder
+         * found E-AC-3 frames (Eac3TypeFind) - ac3parse then counts every
+         * dependent frame as 32 ms of its own, Ac3RawTimeProbe fixes the
+         * times (as E-AC-3 without it the sink played to twice the length) */
+        g_autoptr(GstPad) peer = sinkPad ? gst_pad_get_peer(sinkPad) : NULL;
+        g_autoptr(GstElement) up = peer ? gst_pad_get_parent_element(peer) : NULL;
+        g_autoptr(GstCaps) found = NULL;
+        if (up && g_object_class_find_property(G_OBJECT_GET_CLASS(up), "caps"))
+        {
+            g_object_get(up, "caps", &found, NULL);
+        }
+        if (!found || gst_caps_is_empty(found) ||
+            !gst_structure_has_name(gst_caps_get_structure(found, 0), "audio/x-eac3"))
+        {
+            return GST_PAD_PROBE_OK;
+        }
+        if (!g_object_get_data(G_OBJECT(pad), "gst2-raw-time"))
+        {
+            g_object_set_data(G_OBJECT(pad), "gst2-raw-time", GINT_TO_POINTER(1));
+            gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, Ac3RawTimeProbe, g_new0(Ac3RawTime_t, 1), g_free);
+        }
+    }
+    else if (!gst_structure_has_name(gst_caps_get_structure(inCaps, 0), "audio/x-eac3"))
     {
         return GST_PAD_PROBE_OK;
     }
@@ -3836,6 +3910,33 @@ int backend_resume(void)
     return sts;
 }
 
+/* the current caps of a dvb sink's sink pad, NULL without */
+static GstCaps *dvbSinkCaps(GstElement *sink)
+{
+    g_autoptr(GstPad) pad = sink ? gst_element_get_static_pad(sink, "sink") : NULL;
+    return pad ? gst_pad_get_current_caps(pad) : NULL;
+}
+
+/*
+ * AAC without a picture on the dvb audio sink: the box's AAC decoder (stereo)
+ * stops after a flush seek - its time stands at what it decoded ahead
+ * (14 s + 6.7 s), no sound, the stand-still ended the file. A fresh start
+ * at the position plays (--start), so the seek goes through READY.
+ */
+static gboolean audioOnlyAac(void)
+{
+    g_autoptr(GstCaps) acaps = dvbSinkCaps(g_dvbAudioSink);
+    g_autoptr(GstCaps) vcaps = dvbSinkCaps(g_dvbVideoSink);
+    const GstStructure *s = (acaps && !gst_caps_is_empty(acaps)) ? gst_caps_get_structure(acaps, 0) : NULL;
+    gint version = 0;
+    if (!s || (vcaps && !gst_caps_is_empty(vcaps)) || !gst_structure_has_name(s, "audio/mpeg") ||
+        !gst_structure_get_int(s, "mpegversion", &version))
+    {
+        return FALSE;
+    }
+    return (2 == version || 4 == version) ? TRUE : FALSE;
+}
+
 /* the flush seek itself; trick: keyframe seek of fast forward / rewind */
 static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean trick)
 {
@@ -3865,12 +3966,17 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
     {
         time_nanoseconds = 0;
     }
-    if (!trick && g_is_local_file && isPlaybin() && g_atomic_int_get(&g_ts_demux_eos))
+    if (!trick && !g_reseeking && !isDashPipeline() &&
+        ((g_is_local_file && isPlaybin() && g_atomic_int_get(&g_ts_demux_eos)) || audioOnlyAac()))
     {
         g_atomic_int_set(&g_ts_demux_eos, 0);
         g_ts_reseek_sec = time_nanoseconds / (double)GST_SECOND;
         g_ts_reseek_after = after;
-        g_object_get(G_OBJECT(g_gst_playbin), "current-audio", &g_ts_reseek_audio, NULL);
+        g_ts_reseek_audio = -1;
+        if (isPlaybin())
+        {
+            g_object_get(G_OBJECT(g_gst_playbin), "current-audio", &g_ts_reseek_audio, NULL);
+        }
         gst_element_set_state(g_gst_playbin, GST_STATE_READY);
         result = (GST_STATE_CHANGE_FAILURE != gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED));
         if (!result)

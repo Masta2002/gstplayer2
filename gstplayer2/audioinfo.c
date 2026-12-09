@@ -396,6 +396,98 @@ static guint Eac3Channels(const guint8 *data, gsize size)
     return channels_for_acmod[acmod] + lfeon;
 }
 
+/* an AC-3 frame (bsid <= 8): acmod + lfeon, 0 for anything else */
+static guint Ac3CoreChannels(const guint8 *data, gsize size)
+{
+    static const guint channels_for_acmod[8] = { 2, 1, 2, 3, 3, 4, 4, 5 };
+    BitReader_t br;
+    guint bsid, acmod;
+    if (!data || size < 8 || 0x0b != data[0] || 0x77 != data[1])
+    {
+        return 0;
+    }
+    br = BrInit(data, size, FALSE);
+    BrRead(&br, 16 + 16);         /* sync, crc1 (BrRead: 32 bits at most) */
+    BrRead(&br, 2 + 6);           /* fscod, frmsizecod */
+    bsid = BrRead(&br, 5);
+    BrRead(&br, 3);               /* bsmod */
+    acmod = BrRead(&br, 3);
+    if ((acmod & 1) && 1 != acmod)
+    {
+        BrRead(&br, 2);           /* cmixlev */
+    }
+    if (acmod & 4)
+    {
+        BrRead(&br, 2);           /* surmixlev */
+    }
+    if (2 == acmod)
+    {
+        BrRead(&br, 2);           /* dsurmod */
+    }
+    if (!br.ok || bsid > 8)
+    {
+        return 0;
+    }
+    return channels_for_acmod[acmod] + BrRead(&br, 1);
+}
+
+/* an E-AC-3 dependent frame (7.1 / Atmos behind an AC-3 core or an
+ * independent frame): the channels its chanmap adds - FFmpeg
+ * ff_eac3_custom_channel_map_locations, the first five are the 5.1 ones
+ * already there, pairs count two. 0 for any other frame */
+static guint Eac3DependentChannels(const guint8 *data, gsize size)
+{
+    /* new channels per chanmap bit, bit 15 (MSB) = location 0 */
+    static const guint added[16] = { 0, 0, 0, 0, 0, 2, 2, 1, 1, 2, 2, 2, 1, 2, 1, 0 };
+    BitReader_t br;
+    guint frame_type, acmod, bsid, chanmap, extra = 0, i;
+    if (!data || size < 12 || 0x0b != data[0] || 0x77 != data[1])
+    {
+        return 0;
+    }
+    br = BrInit(data, size, FALSE);
+    BrRead(&br, 16);
+    frame_type = BrRead(&br, 2);
+    BrRead(&br, 3 + 11 + 2 + 2); /* substream id, frame size, sample rate, blocks */
+    acmod = BrRead(&br, 3);
+    BrRead(&br, 1);              /* lfeon */
+    bsid = BrRead(&br, 5);
+    if (!br.ok || 1 != frame_type || bsid <= 10 || bsid > 16)
+    {
+        return 0;
+    }
+    BrRead(&br, 5);              /* dialnorm */
+    if (BrRead(&br, 1))
+    {
+        BrRead(&br, 8);          /* compr */
+    }
+    if (0 == acmod)
+    {
+        BrRead(&br, 5);          /* dialnorm2 */
+        if (BrRead(&br, 1))
+        {
+            BrRead(&br, 8);
+        }
+    }
+    if (!BrRead(&br, 1))         /* chanmape */
+    {
+        return 0;
+    }
+    chanmap = BrRead(&br, 16);
+    if (!br.ok)
+    {
+        return 0;
+    }
+    for (i = 0; i < 16; ++i)
+    {
+        if (chanmap & (1u << (15 - i)))
+        {
+            extra += added[i];
+        }
+    }
+    return extra;
+}
+
 /* ---- DTS ---- */
 
 static guint32 Be32(const guint8 *d)
@@ -637,6 +729,8 @@ typedef struct
     guint rate;               /* LPCM: from its header, 0 unknown */
     guint bits;
     gboolean done;            /* nothing more to learn */
+    gboolean dependent;       /* E-AC-3: a dependent frame's channels added */
+    guint core;               /* E-AC-3: the channels of an AC-3 core, 0 none */
     gint64 since;             /* ms, when the probe was set */
 } AudioInfo_t;
 
@@ -670,7 +764,29 @@ static GstPadProbeReturn AudioInfoProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeIn
     ++ai->frames;
     if (1 == ai->kind)
     {
-        guint ch = ai->channels ? ai->channels : Eac3Channels(map.data, map.size);
+        guint dep = ai->dependent ? 0 : Eac3DependentChannels(map.data, map.size);
+        guint ch = ai->channels;
+        if (!ch && !dep)
+        {
+            ch = Eac3Channels(map.data, map.size);
+            if (!ch && !ai->core)
+            {
+                /* an AC-3 core in front of the E-AC-3 frames */
+                ai->core = Ac3CoreChannels(map.data, map.size);
+            }
+        }
+        if (dep)
+        {
+            /* 7.1: the 5.1 in front plus the dependent frame's (exteplayer3 8) */
+            guint base = ch ? ch : ai->core;
+            if (base)
+            {
+                /* the probe may start at a dependent frame: only once the
+                 * frame in front of it is known */
+                ai->dependent = TRUE;
+                ch = (base <= 6) ? base + dep : base;
+            }
+        }
         if (ch && ch != ai->channels)
         {
             ai->channels = ch;
@@ -678,8 +794,14 @@ static GstPadProbeReturn AudioInfoProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeIn
         }
         if (Eac3HasAtmos(map.data, map.size))
         {
-            ai->desc = "Dolby Digital + Atmos";
-            changed = done = TRUE;
+            if (!ai->desc)
+            {
+                ai->desc = "Dolby Digital + Atmos";
+                changed = TRUE;
+            }
+            /* Atmos rides on a dependent frame: its channels counted first
+             * (a few frames more when the frame in front is not known yet) */
+            done = ai->dependent || ai->frames >= 8;
         }
         done = done || ai->frames >= AI_EAC3_FRAMES;
     }
