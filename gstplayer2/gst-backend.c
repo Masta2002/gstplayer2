@@ -54,6 +54,8 @@ PlaybackInfo_t g_playback_info;
 static gboolean g_is_local_file = 0;
 gint64  g_duration = 0;
 static gchar  *g_filename = NULL;
+/* the first URI when playbin plays its redirect target (DrmPrepare) */
+static gchar  *g_restart_uri = NULL;
 /* -x: the uri of the separate sound stream (suburi), NULL without */
 static gchar  *g_audio_uri = NULL;
 static gchar  *g_download_buffer_path = NULL;
@@ -3331,7 +3333,15 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         }
         else
         {
-            prepared = DrmPrepare(filename);
+            gboolean redirected = FALSE;
+            prepared = DrmPrepare(filename, &redirected);
+            if (filename != g_restart_uri)
+            {
+                /* the redirect target holds a token of the server's
+                 * session: a restart asks the first URI again */
+                g_free(g_restart_uri);
+                g_restart_uri = redirected ? g_strdup(filename) : NULL;
+            }
         }
         if (prepared)
         {
@@ -3583,7 +3593,7 @@ static void recoverTick(void)
         {
             g_start_sec = at / 1000.0;
         }
-        backend_play(g_filename, g_play_args.path, g_play_args.ringSize, g_play_args.duration, g_play_args.size,
+        backend_play(g_restart_uri ? g_restart_uri : g_filename, g_play_args.path, g_play_args.ringSize, g_play_args.duration, g_play_args.size,
                      g_play_args.headers, g_play_args.vsink, g_play_args.asink, g_play_args.subtitles);
         return;
     }
