@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10041
+VERSION = 10042
 FAILED = []
 
 
@@ -66,6 +66,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return None
         if self.path.startswith('/live/'):
             return self.live_ts()
+        if self.path.startswith('/redir/'):
+            # an Xtream panel: 302 to the edge with a session token
+            self.send_response(302)
+            self.send_header('Location', 'http://%s/hls/%s?token=1' % (self.headers['Host'], self.path[len('/redir/'):]))
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return None
         if self.path.startswith('/range/') or self.path.startswith('/fakerange/'):
             return self.range_file(self.path.startswith('/fakerange/'))
         if SLOW_SEGMENTS[0] and self.path.rsplit('/', 1)[-1].startswith('chunk-'):
@@ -677,6 +684,17 @@ def test_playbin3(tmp, base):
     run = Run(['%s/hls/index.m3u8' % base] + SINKS, timeout=90)
     common_checks('default-hls', run)
     check('default-hls: PLAYBIN v 2', run.events('PLAYBIN') == [{'v': 2}], repr(run.events('PLAYBIN')))
+    for tag, extra in (('redirect-hls', []), ('redirect-hls-pb3', ['--playbin3'])):
+        # 10042: the playlist check and playbin ask a redirecting server
+        # once - a second request was a second session at an IPTV panel
+        print('%s: HLS behind a 302 (an Xtream panel)' % tag)
+        with REQUESTS_LOCK:
+            del REQUESTS[:]
+        run = Run(['%s/redir/index.m3u8' % base] + extra + SINKS, timeout=90)
+        common_checks(tag, run)
+        with REQUESTS_LOCK:
+            panel = [p for p, h in REQUESTS if p.startswith('/redir/')]
+        check(tag + ': one request to the redirecting URI', len(panel) == 1, repr(panel))
     print('--playbin / GSTPLAYER2_PLAYBIN3=0: playbin')
     run = Run(['%s/hls/index.m3u8' % base, '--playbin'] + SINKS, timeout=90)
     common_checks('force-pb2', run)

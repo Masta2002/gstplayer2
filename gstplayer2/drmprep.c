@@ -80,16 +80,36 @@ static GstPadProbeReturn FetchProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *
     return GST_PAD_PROBE_OK;
 }
 
-static gchar *FetchN(const gchar *uri, gsize *len, gsize limit);
+static gchar *FetchR(const gchar *uri, gsize *len, gsize limit, gchar **final);
 
 /* the whole resource, NUL-terminated; NULL on an error */
 static gchar *Fetch(const gchar *uri, gsize *len)
 {
-    return FetchN(uri, len, FETCH_MAX);
+    return FetchR(uri, len, FETCH_MAX, NULL);
 }
 
 /* the first LIMIT bytes (less: the whole resource), NUL-terminated */
 static gchar *FetchN(const gchar *uri, gsize *len, gsize limit)
+{
+    return FetchR(uri, len, limit, NULL);
+}
+
+/* the target of the source's last redirect, NULL without one */
+static gchar *FetchRedirect(GstElement *src)
+{
+    gchar *target = NULL;
+    GstQuery *q = gst_query_new_uri();
+    if (gst_element_query(src, q))
+    {
+        gst_query_parse_uri_redirection(q, &target);
+    }
+    gst_query_unref(q);
+    return target;
+}
+
+/* FetchN; FINAL (when given) gets the URI the data came from after
+ * redirects, NULL without one */
+static gchar *FetchR(const gchar *uri, gsize *len, gsize limit, gchar **final)
 {
     GstElement *pipe;
     GstElement *src;
@@ -154,6 +174,10 @@ static gchar *FetchN(const gchar *uri, gsize *len, gsize limit)
     if (msg)
     {
         gst_message_unref(msg);
+    }
+    if (final)
+    {
+        *final = ok ? FetchRedirect(src) : NULL;
     }
     gst_element_set_state(pipe, GST_STATE_NULL);
     gst_object_unref(bus);
@@ -811,10 +835,18 @@ static void KeysFromMpd(const gchar *text)
  * Before a play: keys in the MPD / HLS playlists. Returns the URI to play
  * instead (the HLS proxy), or NULL to play the given one.
  */
-gchar *DrmPrepare(const gchar *uri)
+gchar *DrmPrepare(const gchar *uri, gboolean *redirected)
 {
     guint before = KeysNew();
     gchar *play = NULL;
+    /* where the playlist came from after redirects: the base of its
+     * relative URIs, and what playbin plays (below) */
+    g_autofree gchar *final = NULL;
+    const gchar *ext = NULL;
+    if (redirected)
+    {
+        *redirected = FALSE;
+    }
     if (g_px_port)
     {
         g_autofree gchar *own = g_strdup_printf("http://127.0.0.1:%u/", g_px_port);
@@ -828,7 +860,12 @@ gchar *DrmPrepare(const gchar *uri)
     g_prep_thread = g_thread_self();
     if (HttpPathEndsWith(uri, ".mpd"))
     {
-        g_autofree gchar *mpd = Fetch(uri, NULL);
+        g_autofree gchar *mpd = FetchR(uri, NULL, FETCH_MAX, &final);
+        ext = ".mpd";
+        if (final)
+        {
+            uri = final;
+        }
         g_mpd_webm = mpd && strstr(mpd, "video/webm");
         if (mpd && strstr(mpd, "cenc_decryption_key"))
         {
@@ -848,7 +885,12 @@ gchar *DrmPrepare(const gchar *uri)
     }
     else if (HttpPathEndsWith(uri, ".m3u8"))
     {
-        g_autofree gchar *top = Fetch(uri, NULL);
+        g_autofree gchar *top = FetchR(uri, NULL, FETCH_MAX, &final);
+        ext = ".m3u8";
+        if (final)
+        {
+            uri = final;
+        }
         g_autoptr(GPtrArray) media = g_ptr_array_new_with_free_func(g_free);
         gboolean cenc = FALSE;
         if (top && strstr(top, "#EXT-X-STREAM-INF"))
@@ -929,6 +971,19 @@ gchar *DrmPrepare(const gchar *uri)
             play = ProxyUrl(uri);
             LogDiag("drm: HLS keys through the playlist proxy %s", play);
         }
+    }
+    if (!play && final && !g_prep_cancel && HttpPathEndsWith(final, ext))
+    {
+        /* playbin plays the redirect target: a second request to the
+         * first URI is a second session at an IPTV panel (Xtream: a new
+         * token, the line's connection limit - 403 for gstplayer2 only,
+         * exteplayer3 asks once). A restart goes to the first URI again */
+        play = g_strdup(final);
+        if (redirected)
+        {
+            *redirected = TRUE;
+        }
+        LogDiag("prep: plays the redirect target of the checked playlist");
     }
     g_prep_thread = NULL;
     if (g_prep_cancel)

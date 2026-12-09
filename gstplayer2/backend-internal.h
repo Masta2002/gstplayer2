@@ -175,8 +175,10 @@ gboolean CencMoovSample(guint trackId, GstClockTime dts, gsize size, guint *hint
 
 /* ---- drmprep.c ---- */
 
-/* keys of the MPD / HLS playlists; the URI to play instead or NULL */
-gchar *DrmPrepare(const gchar *uri);
+/* keys of the MPD / HLS playlists; the URI to play instead or NULL.
+ * REDIRECTED: the URI is the playlist's redirect target (a restart goes
+ * to the given one again) */
+gchar *DrmPrepare(const gchar *uri, gboolean *redirected);
 /* -x video + audio MP4 with an index: the URI of one MPD for both, or NULL */
 gchar *DrmPairMpd(const gchar *video, const gchar *audio, gboolean *webm);
 /* WebM video in the last MPD: no Representation switches */
