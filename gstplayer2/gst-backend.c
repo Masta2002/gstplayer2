@@ -3097,6 +3097,267 @@ static void Ac3ParseHook(GstBin *bin, GstBin *subBin, GstElement *element, gpoin
 }
 
 /*
+ * Blu-ray (HDMV) programs in MPEG-TS / M2TS: tsdemux calls stream type 0x81
+ * E-AC-3 unless an AC-3 descriptor says otherwise (on a Blu-ray 0x81 is
+ * AC-3, E-AC-3 is 0x84), and makes no pad at all for 0x82 (DTS) - the track
+ * was missing, exteplayer3 plays it. The PMT on its way in: 0x81 gets an
+ * AC-3 descriptor (bsid 8), 0x82 becomes 0x8a (DTS of the generic table)
+ */
+#define TS_HDMV_MAX_PMT 16
+
+typedef struct
+{
+    guint16 pmtPid[TS_HDMV_MAX_PMT];
+    guint nPmt;
+} TsHdmv_t;
+
+static guint32 Crc32Mpeg(const guint8 *d, gsize n)
+{
+    guint32 crc = 0xFFFFFFFF;
+    gsize i;
+    for (i = 0; i < n; i++)
+    {
+        int b;
+        crc ^= (guint32)d[i] << 24;
+        for (b = 0; b < 8; b++)
+        {
+            crc = (crc & 0x80000000) ? (crc << 1) ^ 0x04C11DB7 : crc << 1;
+        }
+    }
+    return crc;
+}
+
+/* the PMT section at s with room bytes up to the end of its packet: TRUE
+ * when it was changed */
+static gboolean TsHdmvPmtFix(guint8 *s, gsize room)
+{
+    guint secLen;
+    guint piLen;
+    guint pos;
+    guint end;
+    gboolean hdmv = FALSE;
+    gboolean changed = FALSE;
+    guint32 crc;
+    if (room < 16 || 0x02 != s[0])
+    {
+        return FALSE;
+    }
+    secLen = ((s[1] & 0x0F) << 8) | s[2];
+    if (secLen < 13 || 3 + secLen > room)
+    {
+        return FALSE;
+    }
+    end = 3 + secLen - 4;
+    piLen = ((s[10] & 0x0F) << 8) | s[11];
+    if (12 + piLen > end)
+    {
+        return FALSE;
+    }
+    for (pos = 12; pos + 2 <= 12 + piLen; pos += 2 + s[pos + 1])
+    {
+        if (0x05 == s[pos] && s[pos + 1] >= 4 && pos + 6 <= 12 + piLen && !memcmp(s + pos + 2, "HDMV", 4))
+        {
+            hdmv = TRUE;
+        }
+    }
+    if (!hdmv)
+    {
+        return FALSE;
+    }
+    pos = 12 + piLen;
+    while (pos + 5 <= end)
+    {
+        guint esLen = ((s[pos + 3] & 0x0F) << 8) | s[pos + 4];
+        guint d;
+        gboolean ac3Desc = FALSE;
+        if (pos + 5 + esLen > end)
+        {
+            break;
+        }
+        for (d = pos + 5; d + 2 <= pos + 5 + esLen; d += 2 + s[d + 1])
+        {
+            if (0x81 == s[d])
+            {
+                ac3Desc = TRUE;
+            }
+        }
+        if (0x82 == s[pos])
+        {
+            s[pos] = 0x8A;
+            changed = TRUE;
+        }
+        else if (0x81 == s[pos] && !ac3Desc && 3 + secLen + 5 <= room)
+        {
+            /* the ATSC AC-3 descriptor: sample rate code 0, bsid 8 */
+            static const guint8 ac3[5] = { 0x81, 0x03, 0x08, 0x00, 0x00 };
+            guint at = pos + 5 + esLen;
+            memmove(s + at + sizeof(ac3), s + at, 3 + secLen - at);
+            memcpy(s + at, ac3, sizeof(ac3));
+            esLen += sizeof(ac3);
+            s[pos + 3] = (guint8)((s[pos + 3] & 0xF0) | (esLen >> 8));
+            s[pos + 4] = (guint8)(esLen & 0xFF);
+            secLen += sizeof(ac3);
+            s[1] = (guint8)((s[1] & 0xF0) | (secLen >> 8));
+            s[2] = (guint8)(secLen & 0xFF);
+            end += sizeof(ac3);
+            changed = TRUE;
+        }
+        pos += 5 + esLen;
+    }
+    if (changed)
+    {
+        crc = Crc32Mpeg(s, 3 + secLen - 4);
+        s[3 + secLen - 4] = (guint8)(crc >> 24);
+        s[3 + secLen - 3] = (guint8)(crc >> 16);
+        s[3 + secLen - 2] = (guint8)(crc >> 8);
+        s[3 + secLen - 1] = (guint8)crc;
+    }
+    return changed;
+}
+
+/* the first packet start in d: its offset, *ps 188 / 192; -1 if none */
+static gssize TsFirstPacket(const guint8 *d, gsize n, guint *ps)
+{
+    gsize i;
+    for (i = 0; i < 192 && i + 192 * 2 < n; i++)
+    {
+        if (0x47 == d[i] && 0x47 == d[i + 188] && 0x47 == d[i + 376])
+        {
+            *ps = 188;
+            return (gssize)i;
+        }
+        if (0x47 == d[i] && 0x47 == d[i + 192] && 0x47 == d[i + 384])
+        {
+            *ps = 192;
+            return (gssize)i;
+        }
+    }
+    return -1;
+}
+
+static GstPadProbeReturn TsHdmvProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    TsHdmv_t *st = data;
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    GstMapInfo map;
+    gboolean want = FALSE;
+    guint ps = 188;
+    gssize first;
+    gsize pos;
+    guint i;
+    if (!buf || !gst_buffer_map(buf, &map, GST_MAP_READ))
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    first = TsFirstPacket(map.data, map.size, &ps);
+    for (pos = (gsize)first; first >= 0 && pos + 188 <= map.size; pos += ps)
+    {
+        const guint8 *p = map.data + pos;
+        guint pid = ((p[1] & 0x1F) << 8) | p[2];
+        if (0x47 != p[0] || !(p[1] & 0x40))
+        {
+            continue;
+        }
+        if (0 == pid)
+        {
+            want = TRUE;
+        }
+        for (i = 0; i < st->nPmt; i++)
+        {
+            if (st->pmtPid[i] == pid)
+            {
+                want = TRUE;
+            }
+        }
+    }
+    gst_buffer_unmap(buf, &map);
+    if (!want)
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    buf = gst_buffer_make_writable(buf);
+    GST_PAD_PROBE_INFO_DATA(info) = buf;
+    if (!gst_buffer_map(buf, &map, GST_MAP_READWRITE))
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    for (pos = (gsize)first; pos + 188 <= map.size; pos += ps)
+    {
+        guint8 *p = map.data + pos;
+        guint pid = ((p[1] & 0x1F) << 8) | p[2];
+        guint afc = (p[3] >> 4) & 3;
+        gsize off = 4;
+        guint8 *s;
+        if (0x47 != p[0] || !(p[1] & 0x40) || !(afc & 1))
+        {
+            continue;
+        }
+        if (afc & 2)
+        {
+            off += 1 + p[4];
+        }
+        if (off + 1 >= 188 || off + 1 + p[off] >= 188)
+        {
+            continue;
+        }
+        s = p + off + 1 + p[off];
+        if (0 == pid && 0x00 == s[0])
+        {
+            /* PAT: the PMT PIDs */
+            guint secLen = ((s[1] & 0x0F) << 8) | s[2];
+            guint k;
+            if ((gsize)(s - p) + 3 + secLen > 188 || secLen < 9)
+            {
+                continue;
+            }
+            for (k = 8; k + 4 <= 3 + secLen - 4; k += 4)
+            {
+                guint prog = (s[k] << 8) | s[k + 1];
+                guint pmt = ((s[k + 2] & 0x1F) << 8) | s[k + 3];
+                gboolean known = FALSE;
+                if (!prog)
+                {
+                    continue;
+                }
+                for (i = 0; i < st->nPmt; i++)
+                {
+                    known = known || st->pmtPid[i] == pmt;
+                }
+                if (!known && st->nPmt < TS_HDMV_MAX_PMT)
+                {
+                    st->pmtPid[st->nPmt++] = (guint16)pmt;
+                }
+            }
+            continue;
+        }
+        for (i = 0; i < st->nPmt; i++)
+        {
+            if (st->pmtPid[i] == pid)
+            {
+                TsHdmvPmtFix(s, 188 - (gsize)(s - p));
+                break;
+            }
+        }
+    }
+    gst_buffer_unmap(buf, &map);
+    return GST_PAD_PROBE_OK;
+}
+
+/* deep-element-added of playbin / playbin3 */
+static void TsDemuxHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element, G_GNUC_UNUSED gpointer data)
+{
+    GstElementFactory *factory = gst_element_get_factory(element);
+    if (factory && !strcmp(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)), "tsdemux"))
+    {
+        g_autoptr(GstPad) sink = gst_element_get_static_pad(element, "sink");
+        if (sink)
+        {
+            gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_BUFFER, TsHdmvProbe, g_new0(TsHdmv_t, 1), g_free);
+        }
+    }
+}
+
+/*
  * Subtitle streams the pipelines leave out, given caps they take (marked, so
  * tracks.c / closedcaptions.c still know what they are):
  *  - CEA-608 of MOV / MP4 (closedcaption/x-cea-608): playbin knows no such
@@ -3447,6 +3708,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
     {
         g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(mqCapHook), NULL);
         g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(SubDemuxHook), NULL);
+        g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(TsDemuxHook), NULL);
     }
     if(g_gst_playbin && g_is_pb3)
     {
