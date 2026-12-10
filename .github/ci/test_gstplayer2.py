@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10043
+VERSION = 10044
 FAILED = []
 
 
@@ -569,6 +569,25 @@ def test_two_audio_ts(tmp):
               repr(last))
 
 
+def test_hdmv_audio(tmp):
+    # 10044: a Blu-ray M2TS (HDMV) - tsdemux made no pad for DTS (0x82) and
+    # called AC-3 (0x81) E-AC-3; the PMT is changed on its way in
+    for pb3 in (False, True):
+        tag = 'hdmv-audio%s' % (' pb3' if pb3 else '')
+        print('Blu-ray M2TS with AC-3 + DTS (%s)' % ('playbin3' if pb3 else 'playbin'))
+        run = Run([os.path.join(MEDIA, 'bd_ac3_dts.m2ts')] + SYNC_SINKS, timeout=40,
+                  commands=[(2.5, 'ai1'), (1, 'al'), (0.5, 'q')],
+                  env={'GSTPLAYER2_PLAYBIN3': '1'} if pb3 else None)
+        common_checks(tag, run, expect_eos=False)
+        lists = [tracks for tracks in run.events('a_l') if tracks]
+        last = lists[-1] if lists else []
+        check(tag + ': two audio tracks', len(last) == 2, repr(lists) + '\n' + run.dump())
+        check(tag + ': AC-3 and DTS', len(last) == 2 and last[0].get('d') == 'Dolby Digital' and
+              'E-AC-3' not in last[0].get('e', '') and 'DTS' in last[1].get('e', '') + last[1].get('d', ''), repr(last))
+        check(tag + ': languages eng / ger', [t.get('n') for t in last] == ['eng', 'ger'], repr(last))
+        check(tag + ': switch to DTS', {'id': 1, 'sts': 0} in run.events('a_s'), repr(run.events('a_s')))
+
+
 def test_live_reconnect(tmp, base):
     # the server closes a live TS three times: the source opens it again in
     # the same process, the 404 after it ends playback after 5 tries in a row
@@ -885,6 +904,7 @@ def main():
     test_dash_multi(tmp, base)
     test_dash_switch(tmp, base)
     test_two_audio_ts(tmp)
+    test_hdmv_audio(tmp)
     test_stdin_eof(tmp)
     test_live_reconnect(tmp, base)
     test_fake_range(tmp, base)
