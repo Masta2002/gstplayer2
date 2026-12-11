@@ -36,9 +36,6 @@
 
 static int g_pfd[2] = {-1, -1}; /* wakes up the poll() of the main loop: a new message on the gst bus */
 
-/* tracks.c: -i as a list position (belongs into gst-backend.h) */
-int backend_set_track_at(const char type, const int pos);
-
 static void SigHandler (int signum)
 {
    /* only async-signal-safe calls: the signal can interrupt the main thread
@@ -567,6 +564,12 @@ static int RunCommandLoop(const char *fileArg)
             HandleTracks(argvBuff);
             break;
         }
+        case 'i':
+        {
+            /* as exteplayer3: the state on request */
+            backend_send_playback_info();
+            break;
+        }
         case 'q':
         {
             quit = TRUE;
@@ -839,7 +842,7 @@ int main(int argc,char* argv[])
     signal(SIGINT, SigHandler);
     signal(SIGABRT, AbortHandler);
     /* inform client that we can handle additional commands */
-    int ver = 10044;
+    int ver = 10045;
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
      * ga<seconds> (keyframe at or after); playbin3 = --playbin3; drmkey =
@@ -1062,7 +1065,14 @@ int main(int argc,char* argv[])
         retCode = GP2_EXIT_NO_PIPELINE;
     }
 
-    backend_deinit();
+    if (0 != backend_deinit())
+    {
+        /* the pipeline did not stop: its threads still use the wake pipe */
+        fflush(stdout);
+        fflush(stderr);
+        LogRingWrite("gstplayer2: the last lines, the pipeline did not stop\n");
+        _exit(GP2_EXIT_ERROR);
+    }
 
     if(-1 < g_pfd[0])
     {

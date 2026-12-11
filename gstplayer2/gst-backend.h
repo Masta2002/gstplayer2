@@ -119,6 +119,10 @@ TrackDescription_t* backend_get_current_track(const char type);
 int backend_set_track(const char type, const int id);
 /* the id of the n-th listed audio / subtitle track, -2 none */
 int backend_track_id_at(const char type, const int pos);
+/* -i: the n-th listed track, kept until the list is known */
+int backend_set_track_at(const char type, const int pos);
+/* 'i': the PLAYBACK_INFO line again */
+void backend_send_playback_info(void);
 const PlaybackInfo_t* backend_get_playback_info(void);
 void backend_gst_poll(void);
 int backend_set_download_timeout(const uint64_t mseconds);

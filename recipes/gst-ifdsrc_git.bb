@@ -12,8 +12,8 @@ inherit autotools pkgconfig gittag
 
 SRCREV = "${AUTOREV}"
 # own version (configure.ac); the v<n> tags of the repository are gstplayer2 versions
-PV = "1.1.1+git"
-PKGV = "1.1.1+git${GITPKGV}"
+PV = "1.1.3+git"
+PKGV = "1.1.3+git${GITPKGV}"
 
 SRC_URI = "git://github.com/oe-mirrors/gstplayer2.git;protocol=https;branch=master"
 

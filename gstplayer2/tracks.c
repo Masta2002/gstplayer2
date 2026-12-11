@@ -167,8 +167,6 @@ static int g_audio_switch_deferred = -2;
 static int g_text_switch_deferred = -2;
 /* -i <n>: a position in a_l, taken once the list is known (-1 = none) */
 static int g_audio_wanted_pos = -1;
-/* for gstplayer.c (-i); belongs into gst-backend.h next to backend_track_id_at */
-int backend_set_track_at(const char type, const int pos);
 
 void TracksMarkDirty(void)
 {

@@ -448,6 +448,13 @@ static void dvbSinksForget(void)
     gst_clear_object(&g_dvbVideoSink);
 }
 
+static void InfoStructChanged(void);
+
+void backend_send_playback_info(void)
+{
+    InfoStructChanged();
+}
+
 static void InfoStructChanged(void)
 {
     PlaybackInfo_t *ptrP = &g_playback_info;
@@ -5398,6 +5405,8 @@ static void VideoBlank(void)
 int backend_deinit(void)
 {
     backend_stop();
+    /* the playlist proxy: its client threads stop fetching */
+    DrmProxyStop();
     if (g_gst_playbin)
     {
         /* the pipeline did not go to NULL: its streaming threads may still
