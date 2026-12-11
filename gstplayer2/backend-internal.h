@@ -172,7 +172,8 @@ typedef struct
 } CencMoovSample_t;
 
 void CencMoovWatch(GstElement *qtdemux);
-gboolean CencMoovSample(guint trackId, GstClockTime dts, gsize size, guint *hint, CencMoovSample_t *out);
+gboolean CencMoovSample(const gchar *upstream, guint trackId, GstClockTime dts, gsize size, guint *hint,
+                        CencMoovSample_t *out);
 
 /* ---- drmprep.c ---- */
 
@@ -186,5 +187,7 @@ gchar *DrmPairMpd(const gchar *video, const gchar *audio, gboolean *webm);
 gboolean DrmMpdWebm(void);
 /* -M: the largest video a WebM MPD keeps (0: any) */
 void DrmSetMaxVideo(guint width, guint height);
+/* at the exit: the playlist proxy stops, its fetches end (0.5 s at most) */
+void DrmProxyStop(void);
 
 #endif

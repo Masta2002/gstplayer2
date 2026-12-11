@@ -21,6 +21,10 @@
 #define HARVEST_MAX     16
 #define PX_DOC          "doc:"
 #define PAIR_HEAD       (64 * 1024)
+#define PX_CLIENTS_MAX  16
+#define PX_LINE_MAX     4096
+#define PX_HEADERS_MAX  100
+#define PX_TIMEOUT_S    10
 
 static GMutex g_key_lock;
 static GHashTable *g_key_seen;        /* key arguments already given to CencAddKey */
@@ -32,6 +36,9 @@ static guint g_max_w, g_max_h;        /* -M: the largest video, 0 none */
 static GMutex g_px_lock;
 static GPtrArray *g_px_origin;        /* playlist URLs, index = proxy path */
 static guint16 g_px_port;
+static gint g_px_clients;             /* atomic: client threads running */
+static gint g_px_stop;                /* atomic: DrmProxyStop (the exit) */
+static GCancellable *g_px_cancel;     /* the accept of the listener */
 
 static GThread *g_prep_thread;        /* DrmPrepare runs (before the command loop) */
 static gboolean g_prep_cancel;
@@ -39,10 +46,11 @@ static gboolean g_prep_cancel;
 /* a command (q) or EOF on stdin while DrmPrepare still fetches: nobody reads
  * stdin before backend_play() returns, a hanging playlist would hold the quit
  * back for FETCH_WAIT_S. Nothing has read stdin yet, poll() on the fd is
- * enough; the proxy thread (playback) is never cancelled. */
+ * enough; the proxy thread (playback) is never cancelled. Only before the
+ * first open: a restart (recoverTick) runs with polls (j, l) still unread */
 static gboolean PrepCancelled(void)
 {
-    if (g_prep_thread != g_thread_self())
+    if (g_prep_thread != g_thread_self() || backend_is_opened())
     {
         return FALSE;
     }
@@ -81,6 +89,19 @@ static GstPadProbeReturn FetchProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *
 }
 
 static gchar *FetchR(const gchar *uri, gsize *len, gsize limit, gchar **final);
+
+/* http:// or https://: what a fetched document may point to (fd://0 would
+ * read the player's stdin, file:// / udp:// other things) */
+static gboolean HttpUri(const gchar *uri)
+{
+    return uri && (!g_ascii_strncasecmp(uri, "http://", 7) || !g_ascii_strncasecmp(uri, "https://", 8));
+}
+
+/* PrepCancelled, or the exit stops the proxy's fetches */
+static gboolean FetchStopped(void)
+{
+    return PrepCancelled() || g_atomic_int_get(&g_px_stop);
+}
 
 /* the whole resource, NUL-terminated; NULL on an error */
 static gchar *Fetch(const gchar *uri, gsize *len)
@@ -121,7 +142,7 @@ static gchar *FetchR(const gchar *uri, gsize *len, gsize limit, gchar **final)
     FetchBuf_t fb;
     gboolean ok;
 
-    if (PrepCancelled())
+    if (FetchStopped() || !HttpUri(uri))
     {
         return NULL;
     }
@@ -166,7 +187,7 @@ static gchar *FetchR(const gchar *uri, gsize *len, gsize limit, gchar **final)
     bus = gst_element_get_bus(pipe);
     gst_element_set_state(pipe, GST_STATE_PLAYING);
     msg = NULL;
-    for (guint step = 0; step < FETCH_WAIT_S * 100 && !msg && !g_atomic_int_get(&fb.full) && !PrepCancelled(); ++step)
+    for (guint step = 0; step < FETCH_WAIT_S * 100 && !msg && !g_atomic_int_get(&fb.full) && !FetchStopped(); ++step)
     {
         msg = gst_bus_timed_pop_filtered(bus, GST_SECOND / 100, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
     }
@@ -218,11 +239,20 @@ static void KeyList(const gchar *list)
     g_auto(GStrv) parts = g_strsplit(list, ":", -1);
     for (gchar **p = parts; *p; ++p)
     {
-        gchar *eq = strchr(*p, '=');
+        gchar *eq = NULL;
         g_strstrip(*p);
         if (!**p)
         {
             continue;
+        }
+        /* the "=" between KID and key, not the base64 padding: the last
+         * "=" of a run with more after it */
+        for (gchar *c = strchr(*p, '='); c && !eq; c = strchr(c + 1, '='))
+        {
+            if (c[1] && '=' != c[1])
+            {
+                eq = c;
+            }
         }
         if (eq)
         {
@@ -339,9 +369,14 @@ static gboolean MpdUri(const gchar *uri)
     return HttpPathEndsWith(uri, ".mpd");
 }
 
+/* NULL for an origin that is not http(s) (or a "doc:" made here) */
 static gchar *ProxyUrl(const gchar *origin)
 {
     guint i;
+    if (!HttpUri(origin) && !g_str_has_prefix(origin, PX_DOC))
+    {
+        return NULL;
+    }
     g_mutex_lock(&g_px_lock);
     for (i = 0; i < g_px_origin->len; ++i)
     {
@@ -370,13 +405,14 @@ static guint64 TagNumber(const gchar *tag, const gchar *tagEnd, const gchar *att
     return v ? g_ascii_strtoull(v + strlen(needle), NULL, 10) : 0;
 }
 
-/* the end of the element that starts at P (<Name ... /> or <Name>...</Name>) */
-static const gchar *ElementEnd(const gchar *p, const gchar *name)
+/* the end of the element that starts at P (<Name ... /> or <Name>...</Name>),
+ * before LIMIT (NULL: the end of the text) */
+static const gchar *ElementEnd(const gchar *p, const gchar *name, const gchar *limit)
 {
     const gchar *gt = strchr(p, '>');
     g_autofree gchar *close = g_strdup_printf("</%s>", name);
     const gchar *c;
-    if (!gt)
+    if (!gt || (limit && gt >= limit))
     {
         return NULL;
     }
@@ -384,7 +420,7 @@ static const gchar *ElementEnd(const gchar *p, const gchar *name)
     {
         return gt + 1;
     }
-    c = strstr(gt, close);
+    c = limit ? g_strstr_len(gt, limit - gt, close) : strstr(gt, close);
     return c ? c + strlen(close) : NULL;
 }
 
@@ -403,6 +439,13 @@ static const gchar *NextRep(const gchar *p)
     return NULL;
 }
 
+/* the end of the Representation at R: before the next one (an unclosed one
+ * made every search run to the end of the set) */
+static const gchar *RepEnd(const gchar *r)
+{
+    return ElementEnd(r, "Representation", NextRep(r + 1));
+}
+
 /*
  * WebM video in a DASH MPD: dashdemux starts with the lowest Representation
  * and switches up after the first segment; the new init segment (Tracks)
@@ -418,7 +461,7 @@ static gchar *MpdWebmRewrite(const gchar *text, const gchar *origin)
     gboolean changed = FALSE;
     while ((set = strstr(p, "<AdaptationSet")))
     {
-        const gchar *setEnd = ElementEnd(set, "AdaptationSet");
+        const gchar *setEnd = ElementEnd(set, "AdaptationSet", NULL);
         g_autofree gchar *block = setEnd ? g_strndup(set, (gsize)(setEnd - set)) : NULL;
         const gchar *r, *best = NULL, *fit = NULL, *low = NULL;
         guint64 fitBw = 0, lowBw = 0;
@@ -437,7 +480,7 @@ static gchar *MpdWebmRewrite(const gchar *text, const gchar *origin)
         /* the best fitting one, else the lowest (as dashdemux) */
         for (r = NextRep(block); r; r = NextRep(r + 1))
         {
-            const gchar *rEnd = ElementEnd(r, "Representation");
+            const gchar *rEnd = RepEnd(r);
             const gchar *tagEnd = strchr(r, '>');
             guint64 bw, w, h;
             gboolean fits;
@@ -472,7 +515,7 @@ static gchar *MpdWebmRewrite(const gchar *text, const gchar *origin)
         for (r = block; *r;)
         {
             const gchar *next = NextRep(r);
-            const gchar *nEnd = next ? ElementEnd(next, "Representation") : NULL;
+            const gchar *nEnd = next ? RepEnd(next) : NULL;
             if (!nEnd)
             {
                 g_string_append(out, r);
@@ -596,7 +639,7 @@ static void TagUri(GString *out, const gchar *line, const gchar *base, gboolean 
     if (abs && playlist)
     {
         g_autofree gchar *px = ProxyUrl(abs);
-        g_string_append(out, px);
+        g_string_append(out, px ? px : abs);
     }
     else
     {
@@ -659,7 +702,7 @@ static gchar *HlsRewrite(const gchar *text, const gchar *base, gboolean takeKeys
             if (variant && abs)
             {
                 g_autofree gchar *px = ProxyUrl(abs);
-                g_string_append(out, px);
+                g_string_append(out, px ? px : abs);
             }
             else
             {
@@ -684,18 +727,47 @@ static void ProxyReply(GOutputStream *os, const gchar *status, const gchar *type
     }
 }
 
+/* a request line without its "\n"; NULL at the end, on an error (the
+ * socket's timeout) or past PX_LINE_MAX */
+static gchar *ProxyLine(GDataInputStream *din)
+{
+    GString *line = g_string_new(NULL);
+    for (;;)
+    {
+        GError *err = NULL;
+        guchar c = g_data_input_stream_read_byte(din, NULL, &err);
+        if (err)
+        {
+            g_error_free(err);
+            break;
+        }
+        if ('\n' == c)
+        {
+            return g_string_free(line, FALSE);
+        }
+        if (line->len >= PX_LINE_MAX)
+        {
+            break;
+        }
+        g_string_append_c(line, (gchar)c);
+    }
+    g_string_free(line, TRUE);
+    return NULL;
+}
+
 static gpointer ProxyClient(gpointer data)
 {
     GSocketConnection *conn = data;
     GDataInputStream *din = g_data_input_stream_new(g_io_stream_get_input_stream(G_IO_STREAM(conn)));
     GOutputStream *os = g_io_stream_get_output_stream(G_IO_STREAM(conn));
-    g_autofree gchar *req = g_data_input_stream_read_line(din, NULL, NULL, NULL);
+    g_autofree gchar *req = ProxyLine(din);
     g_autofree gchar *origin = NULL;
     guint idx = G_MAXUINT;
+    guint lines = 0;
     gchar *h;
     g_filter_input_stream_set_close_base_stream(G_FILTER_INPUT_STREAM(din), FALSE);
     /* the request headers up to the empty line */
-    while ((h = g_data_input_stream_read_line(din, NULL, NULL, NULL)))
+    while (req && lines++ < PX_HEADERS_MAX && (h = ProxyLine(din)))
     {
         gboolean end = !*h || !strcmp(h, "\r");
         g_free(h);
@@ -755,30 +827,52 @@ static gpointer ProxyClient(gpointer data)
     g_object_unref(din);
     g_io_stream_close(G_IO_STREAM(conn), NULL, NULL);
     g_object_unref(conn);
+    g_atomic_int_add(&g_px_clients, -1);
     return NULL;
 }
 
 static gpointer ProxyAccept(gpointer data)
 {
     GSocketListener *listener = data;
-    for (;;)
+    while (!g_atomic_int_get(&g_px_stop))
     {
-        GSocketConnection *conn = g_socket_listener_accept(listener, NULL, NULL, NULL);
-        if (conn)
+        GSocketConnection *conn = g_socket_listener_accept(listener, NULL, g_px_cancel, NULL);
+        GThread *client = NULL;
+        if (!conn)
         {
-            g_thread_unref(g_thread_new("gst2-hlsproxy", ProxyClient, conn));
+            if (!g_atomic_int_get(&g_px_stop))
+            {
+                g_usleep(100000);
+            }
+            continue;
+        }
+        /* a client that does not read or write holds its thread at most
+         * PX_TIMEOUT_S per call; at most PX_CLIENTS_MAX at a time */
+        g_socket_set_timeout(g_socket_connection_get_socket(conn), PX_TIMEOUT_S);
+        if (g_atomic_int_add(&g_px_clients, 1) < PX_CLIENTS_MAX && !g_atomic_int_get(&g_px_stop))
+        {
+            client = g_thread_try_new("gst2-hlsproxy", ProxyClient, conn, NULL);
+        }
+        if (client)
+        {
+            g_thread_unref(client);
         }
         else
         {
-            g_usleep(100000);
+            g_atomic_int_add(&g_px_clients, -1);
+            g_io_stream_close(G_IO_STREAM(conn), NULL, NULL);
+            g_object_unref(conn);
         }
     }
+    g_socket_listener_close(listener);
+    g_object_unref(listener);
     return NULL;
 }
 
 static gboolean ProxyStart(void)
 {
     GSocketListener *listener;
+    GThread *accept;
     g_autoptr(GInetAddress) lo = NULL;
     g_autoptr(GSocketAddress) sa = NULL;
     g_autoptr(GSocketAddress) eff = NULL;
@@ -794,11 +888,36 @@ static gboolean ProxyStart(void)
         g_object_unref(listener);
         return FALSE;
     }
+    g_px_cancel = g_cancellable_new();
     g_px_origin = g_ptr_array_new_with_free_func(g_free);
+    accept = g_thread_try_new("gst2-hlsproxy", ProxyAccept, listener, NULL);
+    if (!accept)
+    {
+        g_clear_pointer(&g_px_origin, g_ptr_array_unref);
+        g_clear_object(&g_px_cancel);
+        g_object_unref(listener);
+        return FALSE;
+    }
     g_px_port = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(eff));
-    /* lives as long as the process */
-    g_thread_unref(g_thread_new("gst2-hlsproxy", ProxyAccept, listener));
+    /* lives as long as the process (DrmProxyStop at the exit) */
+    g_thread_unref(accept);
     return TRUE;
+}
+
+/* at the exit: no new clients, the fetches of the running ones end (their
+ * wait loop), up to 0.5 s for them to finish */
+void DrmProxyStop(void)
+{
+    g_atomic_int_set(&g_px_stop, 1);
+    if (!g_px_port)
+    {
+        return;
+    }
+    g_cancellable_cancel(g_px_cancel);
+    for (guint i = 0; i < 50 && g_atomic_int_get(&g_px_clients) > 0; ++i)
+    {
+        g_usleep(10000);
+    }
 }
 
 /* ---- entry points ---- */
@@ -876,9 +995,8 @@ gchar *DrmPrepare(const gchar *uri, gboolean *redirected)
             /* WebM video with more than one Representation: one through
              * the proxy (MpdWebmRewrite) */
             g_autofree gchar *one = MpdWebmRewrite(mpd, uri);
-            if (one && ProxyStart())
+            if (one && ProxyStart() && (play = ProxyUrl(uri)))
             {
-                play = ProxyUrl(uri);
                 LogDiag("dash: WebM video, one Representation through the MPD proxy %s", play);
             }
         }
@@ -958,7 +1076,7 @@ gchar *DrmPrepare(const gchar *uri, gboolean *redirected)
         {
             cenc = HlsNeedsProxy(top);
         }
-        if (cenc && !g_prep_cancel && ProxyStart())
+        if (cenc && !g_prep_cancel && HttpUri(uri) && ProxyStart())
         {
             /* the keys now, before any segment: rewrite every known playlist once */
             g_autofree gchar *r = HlsRewrite(top, uri, TRUE);
@@ -1026,6 +1144,7 @@ static gboolean Mp4Head(const guint8 *d, gsize n, Mp4Head_t *h)
     while (off + 8 <= n)
     {
         guint64 size = Be32(d + off);
+        guint64 hdr = 8;
         const guint8 *type = d + off + 4;
         if (1 == size)
         {
@@ -1034,8 +1153,9 @@ static gboolean Mp4Head(const guint8 *d, gsize n, Mp4Head_t *h)
                 return FALSE;
             }
             size = ((guint64)Be32(d + off + 8) << 32) | Be32(d + off + 12);
+            hdr = 16;
         }
-        if (size < 8)
+        if (size < hdr)
         {
             return FALSE;
         }
@@ -1048,7 +1168,9 @@ static gboolean Mp4Head(const guint8 *d, gsize n, Mp4Head_t *h)
             guint64 p = off + 8;
             h->sidx_start = off;
             h->sidx_end = off + size - 1;
-            if (moov && off + size <= n && size >= 32)
+            /* compared as a distance: a 64 bit size must not wrap; the
+             * count is at 30 (version 0) or 38 (version 1) */
+            if (moov && size <= n - off && size >= 32 && size >= (0 == d[p] ? 32U : 40U))
             {
                 guint8 version = d[p];
                 guint32 timescale = Be32(d + p + 8);
@@ -1069,6 +1191,10 @@ static gboolean Mp4Head(const guint8 *d, gsize n, Mp4Head_t *h)
         {
             /* fragments without an index first, or a plain MP4 */
             return FALSE;
+        }
+        if (size > n - off)
+        {
+            break; /* past the head that was read */
         }
         off += size;
     }
