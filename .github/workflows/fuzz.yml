@@ -60,8 +60,12 @@ jobs:
           if [ -n "$M32" ]; then
             sudo dpkg --add-architecture i386
             sudo apt-get update
-            sudo apt-get -y install clang gcc-multilib libglib2.0-dev:i386 libclang-rt-18-dev:i386 ffmpeg xxd
-            echo "PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig" >> "$GITHUB_ENV"
+            # libglib2.0-dev:i386 does not install next to the amd64 one: its
+            # glibconfig.h from the package, the headers of the host, the i386 library
+            sudo apt-get -y install clang gcc-multilib libglib2.0-dev libglib2.0-0t64:i386 ffmpeg xxd
+            (cd "$RUNNER_TEMP" && apt-get download libglib2.0-dev:i386 && dpkg -x libglib2.0-dev_*_i386.deb g32)
+            ls "$(clang -print-resource-dir)/lib/linux/" | grep -E "i386" | head -n 20
+            echo "GLIB32=-I/usr/include/glib-2.0 -I$RUNNER_TEMP/g32/usr/lib/i386-linux-gnu/glib-2.0/include /usr/lib/i386-linux-gnu/libglib-2.0.so.0" >> "$GITHUB_ENV"
           else
             sudo apt-get update
             sudo apt-get -y install clang libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev ffmpeg xxd
@@ -80,7 +84,7 @@ jobs:
           SAN="-fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined"
           clang $M32 -std=gnu17 -g -O1 -fno-omit-frame-pointer $SAN -Wall -Wno-unused-function \
             -I gstplayer2 -I "$B" .github/fuzz/fuzz_$T.c $SRCS \
-            $(pkg-config --cflags --libs $PKGS) -o "$B/fuzz_$T"
+            $(if [ -n "$M32" ]; then echo "$GLIB32"; else pkg-config --cflags --libs $PKGS; fi) -o "$B/fuzz_$T"
           file "$B/fuzz_$T"
 
       - name: seeds
