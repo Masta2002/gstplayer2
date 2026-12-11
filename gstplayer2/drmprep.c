@@ -605,17 +605,20 @@ static gboolean HexKey(const gchar *hex, gsize len, guint8 out[16])
     return TRUE;
 }
 
-/* URI="..." of a tag made absolute (or a proxy URL for a playlist) */
-static void TagUri(GString *out, const gchar *line, const gchar *base, gboolean playlist)
+/* URI="..." of a tag made absolute (or a proxy URL for a playlist); FALSE:
+ * the line is left out (a URI neither http(s) nor data: - a remote playlist
+ * must not make hlsdemux open file:// or fd://) */
+static gboolean TagUri(GString *out, const gchar *line, const gchar *base, gboolean playlist)
 {
     const gchar *a = strstr(line, "URI=\"");
     const gchar *e = a ? strchr(a + 5, '"') : NULL;
     g_autofree gchar *uri = NULL;
     g_autofree gchar *abs = NULL;
+    const gchar *res;
     if (!e)
     {
         g_string_append(out, line);
-        return;
+        return TRUE;
     }
     a += 5;
     uri = g_strndup(a, (gsize)(e - a));
@@ -628,24 +631,30 @@ static void TagUri(GString *out, const gchar *line, const gchar *base, gboolean 
             g_string_append_len(out, line, a - line);
             g_string_append_printf(out, "http://127.0.0.1:%u/k/%s", g_px_port, uri + 6);
             g_string_append(out, e);
-            return;
+            return TRUE;
         }
     }
     if (!strstr(uri, "://") || g_str_has_prefix(uri, "http"))
     {
         abs = gst_uri_join_strings(base, uri);
     }
-    g_string_append_len(out, line, a - line);
-    if (abs && playlist)
+    res = abs ? abs : uri;
+    if (!HttpUri(res) && (playlist || g_ascii_strncasecmp(res, "data:", 5)))
     {
-        g_autofree gchar *px = ProxyUrl(abs);
-        g_string_append(out, px ? px : abs);
+        return FALSE;
+    }
+    g_string_append_len(out, line, a - line);
+    if (playlist)
+    {
+        g_autofree gchar *px = ProxyUrl(res);
+        g_string_append(out, px ? px : res);
     }
     else
     {
-        g_string_append(out, abs ? abs : uri);
+        g_string_append(out, res);
     }
     g_string_append(out, e);
+    return TRUE;
 }
 
 /*
@@ -658,6 +667,7 @@ static gchar *HlsRewrite(const gchar *text, const gchar *base, gboolean takeKeys
     g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
     gboolean cenc = HlsIsCenc(text);
     gboolean variant = FALSE;
+    gssize item = -1; /* where the EXTINF / EXT-X-STREAM-INF line starts in OUT */
     for (gchar **lp = lines; *lp; ++lp)
     {
         gchar *l = *lp;
@@ -683,32 +693,52 @@ static gchar *HlsRewrite(const gchar *text, const gchar *base, gboolean takeKeys
             }
             continue;
         }
-        if (g_str_has_prefix(l, "#EXT-X-STREAM-INF"))
+        if (g_str_has_prefix(l, "#EXT-X-STREAM-INF") || g_str_has_prefix(l, "#EXTINF"))
         {
-            variant = TRUE;
+            /* the tag of the URI line that follows: left out with it */
+            variant = g_str_has_prefix(l, "#EXT-X-STREAM-INF");
+            item = (gssize)out->len;
             g_string_append(out, l);
         }
         else if (g_str_has_prefix(l, "#EXT-X-MEDIA:") || g_str_has_prefix(l, "#EXT-X-I-FRAME-STREAM-INF:"))
         {
-            TagUri(out, l, base, TRUE);
+            if (!TagUri(out, l, base, TRUE))
+            {
+                continue;
+            }
         }
         else if ('#' == l[0])
         {
-            TagUri(out, l, base, FALSE);
+            if (!TagUri(out, l, base, FALSE))
+            {
+                continue;
+            }
         }
         else
         {
             g_autofree gchar *abs = gst_uri_join_strings(base, l);
-            if (variant && abs)
+            if (!HttpUri(abs))
+            {
+                /* not http(s) (file://, fd://): the line and its tag out */
+                if (item >= 0)
+                {
+                    g_string_truncate(out, (gsize)item);
+                }
+                variant = FALSE;
+                item = -1;
+                continue;
+            }
+            if (variant)
             {
                 g_autofree gchar *px = ProxyUrl(abs);
                 g_string_append(out, px ? px : abs);
             }
             else
             {
-                g_string_append(out, abs ? abs : l);
+                g_string_append(out, abs);
             }
             variant = FALSE;
+            item = -1;
         }
         g_string_append_c(out, '\n');
     }

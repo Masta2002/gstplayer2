@@ -119,20 +119,25 @@ static void LogUrl(GString *out, const char *url)
 {
     const char *scheme_end = strstr(url, "://");
     const char *auth = scheme_end + 3;
-    size_t auth_len = strcspn(auth, "/?#");
-    const char *path = auth + auth_len;
-    size_t path_len = strcspn(path, "?#");
-    const char *last = path;
+    size_t auth_len;
+    const char *path;
+    size_t path_len;
+    const char *last;
     const char *p;
 
-    for (p = auth; p < path; ++p)
+    /* user:pass@: up to the last '@' before the query - a password may
+     * hold a '/' ("user:pa/ss@host") */
+    for (p = auth; *p && '?' != *p; ++p)
     {
         if ('@' == *p)
         {
-            /* user:pass@ */
             auth = p + 1;
         }
     }
+    auth_len = strcspn(auth, "/?#");
+    path = auth + auth_len;
+    path_len = strcspn(path, "?#");
+    last = path;
     for (p = path; p < path + path_len; ++p)
     {
         if ('/' == *p)
@@ -755,16 +760,17 @@ static int RunCommandLoop(const char *fileArg)
              * second: a growing ifd:// file, a live window); before the
              * open no answer - an unknown length in the preroll is no 0 -,
              * after it 0 for an unknown one (live): ServiceApp asks every
-             * 0.5 s until it gets a 0 */
+             * 0.5 s until it gets a 0. A failed query (a reseek, restart
+             * or preroll) is no 0: the length sent last, if any */
             double length = 0;
             commandRetVal = backend_query_duration(&length);
-            if (0 == commandRetVal && length > 0)
+            if (0 != commandRetVal && backend_is_opened() && 0 == backend_last_length(&length))
             {
-                fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":%d}}\n", length, commandRetVal);
+                commandRetVal = 0;
             }
-            else if (backend_is_opened())
+            if (0 == commandRetVal && (length > 0 || backend_is_opened()))
             {
-                fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":0}}\n", 0.0);
+                fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":0}}\n", length > 0 ? length : 0.0);
             }
             break;
         }
@@ -1070,6 +1076,8 @@ int main(int argc,char* argv[])
         /* the pipeline did not stop: its threads still use the wake pipe */
         fflush(stdout);
         fflush(stderr);
+        /* _exit skips LogStop: the pipe to the front end and the file */
+        LogDrainPipe();
         LogRingWrite("gstplayer2: the last lines, the pipeline did not stop\n");
         _exit(GP2_EXIT_ERROR);
     }

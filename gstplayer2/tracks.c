@@ -1840,6 +1840,12 @@ static int SelectAudioTrack(unsigned int i)
     return ret;
 }
 
+void TracksDeferAudio(int i)
+{
+    g_audio_switch_deferred = i;
+    g_audio_idx = i;
+}
+
 /* the pipeline reached PLAYING: switches that had to wait */
 void TracksApplyDeferred(void)
 {
@@ -2468,6 +2474,11 @@ void TracksRefresh(void)
         {
             /* -i: the position in the list, now that it is known */
             wanted = backend_track_id_at('a', g_audio_wanted_pos);
+            if (wanted < 0)
+            {
+                /* no track at that position: the answer -i could not give */
+                fprintf(stderr, "{\"a_s\":{\"id\":%d,\"sts\":-1}}\n", g_audio_wanted_pos);
+            }
             g_audio_wanted_pos = -1;
         }
         if (wanted >= 0 && wanted != g_audio_idx)

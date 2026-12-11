@@ -128,6 +128,30 @@ int main(void)
     expect("small canvas: y", y, 0);
     expect("small canvas: w", w, 1280);
     expect("small canvas: h", h, 720);
+    /* SD DVB: 720x576, a region over the right edge (700 + 40) is clipped,
+     * the canvas stays (the other region where it was) */
+    page.canvasW = 720;
+    page.canvasH = 576;
+    page.n = 2;
+    page.r[0].x = 700;
+    page.r[0].y = 500;
+    page.r[0].w = 40;
+    page.r[0].h = 40;
+    page.r[1].x = 100;
+    page.r[1].y = 500;
+    page.r[1].w = 200;
+    page.r[1].h = 40;
+    expect("overhang: shown", GsubRectToWindow(&page, 0, 1280, 720, &x, &y, &w, &h), 1);
+    expect("overhang: x", x, 1244);
+    expect("overhang: y", y, 625);
+    expect("overhang: w (clipped)", w, 36);
+    expect("overhang: h", h, 50);
+    expect("overhang, other: shown", GsubRectToWindow(&page, 1, 1280, 720, &x, &y, &w, &h), 1);
+    expect("overhang, other: x", x, 177);
+    expect("overhang, other: y", y, 625);
+    expect("overhang, other: w", w, 356);
+    expect("overhang, other: h", h, 50);
+    page.n = 1;
     /* no canvas: the window */
     page.canvasW = page.canvasH = 0;
     page.r[0].x = 640;

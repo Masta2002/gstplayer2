@@ -78,6 +78,10 @@ static int g_seek_pending_after = 0;
 /* counts the flush seeks (doSeek, atomic): an EOS posted before the last
  * one (marked in gstBusSyncHandler) is of the data the seek flushed */
 static gint g_seek_gen = 0;
+/* the generation of the last seek that went out (main thread): an EOS
+ * stamped before it is ignored; a failed seek does not move it, the EOS
+ * of the data that plays on still ends the stream */
+static gint g_eos_accept_from = 0;
 static GQuark g_eos_gen_quark;
 
 
@@ -388,7 +392,7 @@ gchar *json_escape(const gchar *str)
     {
         /* tags of a broken file (Latin-1 titles): a JSON reader refuses
          * the whole line */
-#if GLIB_CHECK_VERSION(2, 52, 0)
+#if defined(GLIB_VERSION_2_52) && GLIB_VERSION_MAX_ALLOWED >= GLIB_VERSION_2_52
         valid = g_utf8_make_valid(str, -1);
 #else
         GString *fix = g_string_new(NULL);
@@ -893,6 +897,21 @@ static gboolean liveSrcError(GstMessage *msg)
     /* <=: the streaming thread may have counted this error's reconnect
      * already (the last one is LIVE_RECONNECT_MAX); used up is MAX + 1 */
     own = g_live_src && GST_MESSAGE_SRC(msg) == GST_OBJECT(g_live_src) && g_live_tries <= LIVE_RECONNECT_MAX;
+    g_mutex_unlock(&g_live_lock);
+    return own;
+}
+
+/* main thread: an error of the watched live source after its reconnects
+ * are used up - the end of playback, no restart of the pipeline */
+static gboolean liveSrcUsedUp(GstMessage *msg)
+{
+    gboolean own;
+    if (!g_atomic_int_get(&g_live_armed))
+    {
+        return FALSE;
+    }
+    g_mutex_lock(&g_live_lock);
+    own = g_live_src && GST_MESSAGE_SRC(msg) == GST_OBJECT(g_live_src) && g_live_tries > LIVE_RECONNECT_MAX;
     g_mutex_unlock(&g_live_lock);
     return own;
 }
@@ -1664,6 +1683,18 @@ static void reseekFinish(void)
     g_reseeking = FALSE;
 }
 
+/* reseekFinish in PAUSED: the audio switch (its selector commit deadlocks
+ * there) as a deferred track switch on the next PLAYING */
+static void reseekFinishPaused(void)
+{
+    if (g_ts_reseek_audio >= 0)
+    {
+        TracksDeferAudio(g_ts_reseek_audio);
+        g_ts_reseek_audio = -1;
+    }
+    reseekFinish();
+}
+
 /* a state change of the pipeline: the play state, the sinks */
 static void busOnStateChanged(GstMessage *msg)
 {
@@ -1839,6 +1870,12 @@ static void busOnError(GstMessage *msg)
     {
         fatal = FALSE;
     }
+    /* its reconnects used up (5 in a row without data): the end, fatal -
+     * a restart would only start the same reconnects again */
+    else if (liveSrcUsedUp(msg))
+    {
+        fatal = TRUE;
+    }
     /* a multi-period MPD: the DASH pipeline links only the pads of
      * the first period, dashdemux stops at the next one (not linked).
      * Played on with playbin3 (its dashdemux2 goes through the
@@ -1921,7 +1958,7 @@ static void busOnAsyncDone(GstMessage *msg)
         {
             gst_element_set_state(g_gst_playbin, GST_STATE_PLAYING);
         }
-        if (g_ts_reseek_audio >= 0)
+        if (g_ts_reseek_audio >= 0 && !g_ps.user_paused)
         {
             /* the selector commit in the prerolled PAUSED and a flush
              * seek right after it deadlock on 1.28 (tracks.c defers its
@@ -1931,7 +1968,9 @@ static void busOnAsyncDone(GstMessage *msg)
         }
         else
         {
-            reseekFinish();
+            /* paused by the user: the seek now (the picture of the
+             * target), only the audio switch waits for PLAYING */
+            reseekFinishPaused();
         }
     }
     else if (g_ps.seek_busy && g_ts_reseek_sec < 0)
@@ -2222,7 +2261,7 @@ static gboolean gstBusCall(G_GNUC_UNUSED GstBus *bus, GstMessage *msg)
     case GST_MESSAGE_EOS:
         {
             gint gen = GPOINTER_TO_INT(gst_mini_object_get_qdata(GST_MINI_OBJECT_CAST(msg), g_eos_gen_quark));
-            if (gen && gen != g_atomic_int_get(&g_seek_gen) + 1)
+            if (gen && gen - 1 < g_eos_accept_from)
             {
                 /* posted before the last flush seek ('k-60' / 'gf' near the
                  * end): of the flushed data, the seek brings its own EOS */
@@ -2338,6 +2377,29 @@ void backend_gst_poll(void)
              GST_STATE_VOID_PENDING == pending))
         {
             seekDone();
+        }
+    }
+    else if (g_ps.seek_busy && g_ts_reseek_sec >= 0 && getTimestamp() - g_seek_busy_since >= SEEK_BUSY_MAX_MS * 3)
+    {
+        /* the TS seek through READY did not finish (no ASYNC_DONE / no
+         * PLAYING): every later seek only retargeted it */
+        GstState st = GST_STATE_NULL;
+        gst_element_get_state(g_gst_playbin, &st, NULL, 0);
+        LogDiag("READY seek not finished, state %s", gst_element_state_get_name(st));
+        if (GST_STATE_PLAYING == st)
+        {
+            reseekFinish();
+        }
+        else if (GST_STATE_PAUSED == st)
+        {
+            reseekFinishPaused();
+        }
+        else
+        {
+            g_ts_reseek_sec = -1.0;
+            g_ts_reseek_audio = -1;
+            g_ps.reseek_wait_play = FALSE;
+            g_ps.seek_busy = FALSE;
         }
     }
     dashPlayWaitTick();
@@ -4313,6 +4375,17 @@ static void StopWatchdogArm(void)
     alarm(g_stop_opening ? 1 : 8);
 }
 
+/* the last length sent unasked (0: none, live); -1: none sent yet */
+int backend_last_length(double *length)
+{
+    if (g_ps.length_sent < 0)
+    {
+        return -1;
+    }
+    *length = g_ps.length_sent;
+    return 0;
+}
+
 /* the stream has prerolled once (PLAYBACK_OPEN sts 0 was sent) */
 gboolean backend_is_opened(void)
 {
@@ -4552,6 +4625,7 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
 {
     GstSeekFlags flags = g_seek_flags;
     gboolean result = FALSE;
+    gint gen = 0;
 
     if (rangeRefused())
     {
@@ -4576,9 +4650,6 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
     {
         time_nanoseconds = 0;
     }
-    /* before the seek goes out: an EOS posted from here on may already be
-     * the one of the new data */
-    g_atomic_int_inc(&g_seek_gen);
     if (!trick && !g_reseeking && !isDashPipeline() &&
         ((g_is_local_file && isPlaybin() && g_atomic_int_get(&g_ts_demux_eos)) || audioOnlyAac()))
     {
@@ -4591,6 +4662,9 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
             g_object_get(G_OBJECT(g_gst_playbin), "current-audio", &g_ts_reseek_audio, NULL);
         }
         gst_element_set_state(g_gst_playbin, GST_STATE_READY);
+        /* in READY no streaming thread posts any more: an EOS from here
+         * on is of the new start */
+        gen = g_atomic_int_add(&g_seek_gen, 1) + 1;
         result = (GST_STATE_CHANGE_FAILURE != gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED));
         if (!result)
         {
@@ -4599,8 +4673,12 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
     }
     else
     {
-        g_autoptr(GstElement) demux = (isDashPipeline() && DrmMpdWebm())
-                                          ? gst_bin_get_by_name(GST_BIN(g_gst_playbin), "d") : NULL;
+        g_autoptr(GstElement) demux = NULL;
+        /* before the seek goes out: an EOS posted from here on may already
+         * be the one of the new data */
+        gen = g_atomic_int_add(&g_seek_gen, 1) + 1;
+        demux = (isDashPipeline() && DrmMpdWebm())
+                    ? gst_bin_get_by_name(GST_BIN(g_gst_playbin), "d") : NULL;
         if (demux)
         {
             /* WebM DASH: matroskademux in push mode has no index and does
@@ -4621,6 +4699,8 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
     memset(&g_eos_fix, 0, sizeof(g_eos_fix));
     if (result)
     {
+        /* an EOS stamped before this seek is of the flushed data */
+        g_eos_accept_from = gen;
         /* the flush takes the sinks out of EOS: a new one comes at the end */
         g_ps.eos_wait.active = FALSE;
         g_last_pos_ms = GST_TIME_AS_MSECONDS(time_nanoseconds);

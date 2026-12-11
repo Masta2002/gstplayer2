@@ -114,6 +114,8 @@ int  backend_pause(void);
 int  backend_resume(void);
 int  backend_query_position(int64_t *ms);
 int  backend_query_duration(double *length);
+/* the length last sent unasked (PLAYBACK_LENGTH); -1: none yet */
+int  backend_last_length(double *length);
 TrackDescription_t* backend_get_tracks_list(const char type, int *num);
 TrackDescription_t* backend_get_current_track(const char type);
 int backend_set_track(const char type, const int id);

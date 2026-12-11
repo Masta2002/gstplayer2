@@ -93,6 +93,8 @@ void TracksStartRetries(void);
 void TracksMarkDirty(void);
 void TracksConnectPlaybin(GstElement *playbin);
 void TracksApplyDeferred(void);
+/* playbin audio stream i: switched on the next PLAYING (TracksApplyDeferred) */
+void TracksDeferAudio(int i);
 guint TracksFrameRate(const GstStructure *str);
 void UpdateVideoTrackInf_1(const int aspect, const int width, const int height);
 void UpdateVideoTrackInf_2(const unsigned int framerate);

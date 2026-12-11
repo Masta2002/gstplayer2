@@ -1325,27 +1325,44 @@ gboolean GsubRectToWindow(const GsubPage *page, int i, int winW, int winH, int *
 {
     const GsubRect *r;
     int cw, ch, k;
+    int extW = 0, extH = 0;
+    gboolean badW, badH;
     if (!page || i < 0 || i >= page->n || winW <= 0 || winH <= 0)
     {
         return FALSE;
     }
     cw = page->canvasW > 0 ? page->canvasW : winW;
     ch = page->canvasH > 0 ? page->canvasH : winH;
-    /* the canvas comes from the stream: not smaller than what is on it */
+    /* the canvas comes from the stream: kept when it is plausible (a region
+     * a few pixels over the edge of a 720 canvas, common in SD DVB, is
+     * clipped); one under 64 or smaller than a rectangle on it (a 1x1
+     * display definition) gives way to what is on it */
+    badW = cw < 64;
+    badH = ch < 64;
     for (k = 0; k < page->n; ++k)
     {
-        cw = MAX(cw, page->r[k].x + page->r[k].w);
-        ch = MAX(ch, page->r[k].y + page->r[k].h);
+        extW = MAX(extW, page->r[k].x + page->r[k].w);
+        extH = MAX(extH, page->r[k].y + page->r[k].h);
+        badW = badW || page->r[k].w > cw;
+        badH = badH || page->r[k].h > ch;
+    }
+    if (badW)
+    {
+        cw = MAX(cw, extW);
+    }
+    if (badH)
+    {
+        ch = MAX(ch, extH);
     }
     r = &page->r[i];
-    if (r->x < 0 || r->y < 0 || r->w <= 0 || r->h <= 0)
+    if (r->x < 0 || r->y < 0 || r->w <= 0 || r->h <= 0 || r->x >= cw || r->y >= ch)
     {
         return FALSE;
     }
     *x = (int)((gint64)r->x * winW / cw);
     *y = (int)((gint64)r->y * winH / ch);
-    *w = (int)MIN((gint64)(r->x + r->w) * winW / cw, (gint64)winW) - *x;
-    *h = (int)MIN((gint64)(r->y + r->h) * winH / ch, (gint64)winH) - *y;
+    *w = (int)((gint64)MIN(r->x + r->w, cw) * winW / cw) - *x;
+    *h = (int)((gint64)MIN(r->y + r->h, ch) * winH / ch) - *y;
     return *w > 0 && *h > 0;
 }
 
