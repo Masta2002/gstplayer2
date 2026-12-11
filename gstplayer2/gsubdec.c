@@ -15,6 +15,9 @@
 #define DVB_MAX_REGION_OBJECTS 32
 #define DVB_MAX_CLUTS 16
 #define DVB_MAX_SIZE 4096
+/* the pixels of all rectangles of one page (one object can be on a page
+ * several times) */
+#define PAGE_MAX_PIXELS ((guint64)4096 * 4096)
 
 static guint BE16(const guint8 *p)
 {
@@ -127,7 +130,7 @@ typedef struct
     gboolean used;
     int w, h;
     guint8 *rle;
-    gsize len, want;
+    gsize len, want, size;
 } PgsObject;
 
 typedef struct
@@ -234,7 +237,8 @@ static void PgsRle(const guint8 *p, gsize len, int w, int h, guint8 *out)
 static void PgsRender(Pgs *s, GsubPageFunc func, void *user)
 {
     GsubPage page;
-    int i;
+    guint64 pixels = 0;
+    int i, j;
     PageInit(&page, s->w, s->h, s->pts, -1);
     for (i = 0; i < s->nComp; ++i)
     {
@@ -246,9 +250,20 @@ static void PgsRender(Pgs *s, GsubPageFunc func, void *user)
         {
             continue;
         }
-        idx = g_malloc((gsize)o->w * o->h);
-        memset(idx, 0, (gsize)o->w * o->h);
-        PgsRle(o->rle, o->len, o->w, o->h, idx);
+        /* the same object again (and the same part of it): once */
+        for (j = 0; j < i; ++j)
+        {
+            const PgsComp *e = &s->comp[j];
+            if (e->objectId == c->objectId && e->cropped == c->cropped &&
+                (!c->cropped || (e->cx == c->cx && e->cy == c->cy && e->cw == c->cw && e->ch == c->ch)))
+            {
+                break;
+            }
+        }
+        if (j < i)
+        {
+            continue;
+        }
         w = o->w;
         h = o->h;
         if (c->cropped)
@@ -258,11 +273,14 @@ static void PgsRender(Pgs *s, GsubPageFunc func, void *user)
             w = MIN(c->cw, o->w - x0);
             h = MIN(c->ch, o->h - y0);
         }
-        if (w <= 0 || h <= 0)
+        if (w <= 0 || h <= 0 || pixels + (guint64)w * h > PAGE_MAX_PIXELS)
         {
-            g_free(idx);
             continue;
         }
+        pixels += (guint64)w * h;
+        idx = g_malloc((gsize)o->w * o->h);
+        memset(idx, 0, (gsize)o->w * o->h);
+        PgsRle(o->rle, o->len, o->w, o->h, idx);
         rgba = g_malloc((gsize)w * h * 4);
         for (yy = 0; yy < h; ++yy)
         {
@@ -357,8 +375,12 @@ static void PgsSegment(Pgs *s, guint8 type, const guint8 *p, gsize len, gint64 p
                 return;
             }
             g_free(o->rle);
-            o->want = dataLen - 4;
-            o->rle = g_malloc(o->want ? o->want : 1);
+            /* at most what the RLE of w x h can take (4 bytes a pixel, an
+             * end of line), not the 16 MiB the field allows; the buffer
+             * grows with the data that comes */
+            o->want = MIN((gsize)dataLen - 4, (gsize)o->w * o->h * 4 + (gsize)o->h * 2 + 1024);
+            o->size = MIN(o->want, (gsize)65536);
+            o->rle = g_malloc(o->size ? o->size : 1);
             o->len = 0;
             p += 11;
             len -= 11;
@@ -371,6 +393,11 @@ static void PgsSegment(Pgs *s, guint8 type, const guint8 *p, gsize len, gint64 p
         if (o->rle && o->len < o->want)
         {
             gsize n = MIN(len, o->want - o->len);
+            if (o->len + n > o->size)
+            {
+                o->size = MIN(MAX(o->size * 2, o->len + n), o->want);
+                o->rle = g_realloc(o->rle, o->size);
+            }
             memcpy(o->rle + o->len, p, n);
             o->len += n;
         }
@@ -510,7 +537,9 @@ static void DvbDefaultClut(DvbClut *c)
     }
 }
 
-static void DvbReset(Dvb *s)
+/* all: the display definition too (it comes before the page composition
+ * of an acquisition point, which keeps it) */
+static void DvbReset(Dvb *s, gboolean all)
 {
     int i;
     for (i = 0; i < DVB_MAX_REGIONS; ++i)
@@ -521,6 +550,12 @@ static void DvbReset(Dvb *s)
     memset(s->clut, 0, sizeof(s->clut));
     s->nPage = 0;
     s->havePage = FALSE;
+    if (all)
+    {
+        /* SD without a display definition */
+        s->w = 720;
+        s->h = 576;
+    }
 }
 
 static DvbRegion *DvbFindRegion(Dvb *s, guint8 id, gboolean create)
@@ -616,14 +651,17 @@ static void DvbPut(DvbDraw *d, int run, int code, int bits)
     {
         v = (guint8)(code & (1 == r->depth ? 3 : 15));
     }
-    while (run-- > 0)
+    if (run <= 0)
     {
-        if (d->y >= 0 && d->y < r->h && d->x >= 0 && d->x < r->w)
-        {
-            r->pix[(gsize)d->y * r->w + d->x] = v;
-        }
-        d->x++;
+        return;
     }
+    /* the part of the run inside the region at once */
+    if (d->y >= 0 && d->y < r->h && d->x < r->w && d->x + run > 0)
+    {
+        int x0 = MAX(d->x, 0), x1 = MIN(d->x + run, r->w);
+        memset(r->pix + (gsize)d->y * r->w + x0, v, (gsize)(x1 - x0));
+    }
+    d->x += run;
 }
 
 /* one pixel code string; the bytes it took */
@@ -836,8 +874,13 @@ static void DvbRegionSegment(Dvb *s, const guint8 *p, gsize len)
     r->nObj = 0;
     while (off + 6 <= len)
     {
-        int type = p[off + 2] >> 6;
-        if (r->nObj < DVB_MAX_REGION_OBJECTS)
+        int type = p[off + 2] >> 6, k = 0;
+        /* an object once a region (DvbObject draws each entry) */
+        while (k < r->nObj && (guint)r->obj[k].objectId != BE16(p + off))
+        {
+            ++k;
+        }
+        if (k == r->nObj && r->nObj < DVB_MAX_REGION_OBJECTS)
         {
             r->obj[r->nObj].objectId = (guint16)BE16(p + off);
             r->obj[r->nObj].x = (int)(BE16(p + off + 2) & 0xfff);
@@ -899,7 +942,8 @@ static void DvbClutSegment(Dvb *s, const guint8 *p, gsize len)
 static void DvbRender(Dvb *s, GsubPageFunc func, void *user)
 {
     GsubPage page;
-    int i;
+    guint64 pixels = 0;
+    int i, j;
     PageInit(&page, s->w, s->h, s->pts, -1);
     for (i = 0; i < s->nPage; ++i)
     {
@@ -908,6 +952,14 @@ static void DvbRender(Dvb *s, GsubPageFunc func, void *user)
         guint8 *rgba;
         gsize k, n;
         if (!r || !r->pix) continue;
+        /* a region once a page, the pixels of a page limited */
+        j = 0;
+        while (j < i && s->page[j].regionId != s->page[i].regionId)
+        {
+            ++j;
+        }
+        if (j < i || pixels + (guint64)r->w * r->h > PAGE_MAX_PIXELS) continue;
+        pixels += (guint64)r->w * r->h;
         c = DvbFindClut(s, r->clutId, FALSE);
         if (!c) c = &s->def;
         n = (gsize)r->w * r->h;
@@ -953,7 +1005,7 @@ static void DvbFeed(Dvb *s, const guint8 *p, gsize len, gint64 pts, GsubPageFunc
             if (1 == state || 2 == state)
             {
                 /* acquisition point / mode change: everything is sent again */
-                DvbReset(s);
+                DvbReset(s, FALSE);
             }
             s->nPage = 0;
             for (off = 2; off + 6 <= segLen && s->nPage < DVB_MAX_REGIONS; off += 6)
@@ -1227,8 +1279,7 @@ GsubDec *GsubDecNew(GsubCodec codec)
 {
     GsubDec *d = g_new0(GsubDec, 1);
     d->codec = codec;
-    d->dvb.w = 720;
-    d->dvb.h = 576;
+    DvbReset(&d->dvb, TRUE);
     DvbDefaultClut(&d->dvb.def);
     d->dvd.w = 720;
     d->dvd.h = 576;
@@ -1239,7 +1290,7 @@ void GsubDecReset(GsubDec *d)
 {
     if (!d) return;
     PgsReset(&d->pgs, TRUE);
-    DvbReset(&d->dvb);
+    DvbReset(&d->dvb, TRUE);
     d->dvd.len = 0;
 }
 
@@ -1270,7 +1321,35 @@ void GsubDecSetCanvas(GsubDec *d, int w, int h)
     d->dvd.h = h;
 }
 
-void GsubDecFeed(GsubDec *d, const guint8 *data, gsize size, gint64 ptsMs, GsubPageFunc func, void *user)
+gboolean GsubRectToWindow(const GsubPage *page, int i, int winW, int winH, int *x, int *y, int *w, int *h)
+{
+    const GsubRect *r;
+    int cw, ch, k;
+    if (!page || i < 0 || i >= page->n || winW <= 0 || winH <= 0)
+    {
+        return FALSE;
+    }
+    cw = page->canvasW > 0 ? page->canvasW : winW;
+    ch = page->canvasH > 0 ? page->canvasH : winH;
+    /* the canvas comes from the stream: not smaller than what is on it */
+    for (k = 0; k < page->n; ++k)
+    {
+        cw = MAX(cw, page->r[k].x + page->r[k].w);
+        ch = MAX(ch, page->r[k].y + page->r[k].h);
+    }
+    r = &page->r[i];
+    if (r->x < 0 || r->y < 0 || r->w <= 0 || r->h <= 0)
+    {
+        return FALSE;
+    }
+    *x = (int)((gint64)r->x * winW / cw);
+    *y = (int)((gint64)r->y * winH / ch);
+    *w = (int)MIN((gint64)(r->x + r->w) * winW / cw, (gint64)winW) - *x;
+    *h = (int)MIN((gint64)(r->y + r->h) * winH / ch, (gint64)winH) - *y;
+    return *w > 0 && *h > 0;
+}
+
+void GsubDecFeed(GsubDec *d,const guint8 *data, gsize size, gint64 ptsMs, GsubPageFunc func, void *user)
 {
     if (!d || !data || !func) return;
     switch (d->codec)
