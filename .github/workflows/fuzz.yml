@@ -1,0 +1,178 @@
+name: fuzz the byte parsers
+
+# libFuzzer + ASan / UBSan on the parsers of gstplayer2 that read stream
+# bytes (harnesses in .github/fuzz). By hand, or a push to ci/fuzz*.
+# Every target runs FUZZ_SECONDS in fork mode (crashes do not stop it);
+# each distinct crash is printed with its stack trace and a minimized
+# reproducer, crashes and the corpus are uploaded as artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: run time per target (s)
+        default: "600"
+  push:
+    branches: ["ci/fuzz*"]
+
+permissions:
+  contents: read
+
+env:
+  FUZZ_SECONDS: ${{ github.event.inputs.seconds || '600' }}
+
+jobs:
+  fuzz:
+    name: ${{ matrix.target }}${{ matrix.m32 && ' (32 bit)' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [gsubdec, mkvflags, cencmoov, audioinfo, closedcaptions, cea608, tshdmv, cencdec]
+        m32: [false]
+        include:
+          - { target: gsubdec, srcs: gstplayer2/gsubdec.c, pkgs: glib-2.0 }
+          - { target: mkvflags, srcs: gstplayer2/mkvflags.c, pkgs: glib-2.0 }
+          - { target: cencmoov, srcs: "", pkgs: gstreamer-1.0 }
+          - { target: audioinfo, srcs: "", pkgs: gstreamer-1.0 }
+          - { target: closedcaptions, srcs: gstplayer2/cea608.c, pkgs: gstreamer-1.0 gstreamer-video-1.0 }
+          - { target: cea608, srcs: gstplayer2/cea608.c, pkgs: glib-2.0 }
+          - { target: tshdmv, srcs: "", pkgs: glib-2.0 }
+          - { target: cencdec, srcs: gstplayer2/aes128.c gstplayer2/cencmoov.c, pkgs: gstreamer-1.0 gstreamer-base-1.0 }
+          # the boxes are 32 bit (ARM / MIPS): the GLib-only targets also as i386
+          - { target: gsubdec, m32: true, srcs: gstplayer2/gsubdec.c, pkgs: glib-2.0 }
+          - { target: mkvflags, m32: true, srcs: gstplayer2/mkvflags.c, pkgs: glib-2.0 }
+          - { target: cea608, m32: true, srcs: gstplayer2/cea608.c, pkgs: glib-2.0 }
+          - { target: tshdmv, m32: true, srcs: "", pkgs: glib-2.0 }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    # the i386 libraries may not install on the runner: not a finding
+    continue-on-error: ${{ matrix.m32 }}
+    env:
+      T: ${{ matrix.target }}
+      SRCS: ${{ matrix.srcs }}
+      PKGS: ${{ matrix.pkgs }}
+      M32: ${{ matrix.m32 && '-m32' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: install deps
+        run: |
+          if [ -n "$M32" ]; then
+            sudo dpkg --add-architecture i386
+            sudo apt-get update
+            sudo apt-get -y install clang gcc-multilib libglib2.0-dev:i386 libclang-rt-18-dev:i386 ffmpeg xxd
+            echo "PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig" >> "$GITHUB_ENV"
+          else
+            sudo apt-get update
+            sudo apt-get -y install clang libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev ffmpeg xxd
+          fi
+          clang --version
+
+      - name: build fuzz_${{ matrix.target }}
+        run: |
+          set -x
+          B=$RUNNER_TEMP/build
+          mkdir -p "$B"
+          # tshdmv: the PMT rewrite is static in gst-backend.c - cut out of it unchanged
+          awk '/^#define TS_HDMV_MAX_PMT/{p=1} /^static GstPadProbeReturn TsHdmvProbe/{p=0} p' \
+            gstplayer2/gst-backend.c > "$B/ts_hdmv_extract.c"
+          grep -q "TsHdmvPmtFix" "$B/ts_hdmv_extract.c"
+          SAN="-fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined"
+          clang $M32 -std=gnu17 -g -O1 -fno-omit-frame-pointer $SAN -Wall -Wno-unused-function \
+            -I gstplayer2 -I "$B" .github/fuzz/fuzz_$T.c $SRCS \
+            $(pkg-config --cflags --libs $PKGS) -o "$B/fuzz_$T"
+          file "$B/fuzz_$T"
+
+      - name: seeds
+        run: |
+          m=$RUNNER_TEMP/media
+          mkdir -p "$m"
+          F="ffmpeg -v error -y"
+          V="-f lavfi -i testsrc=d=1:s=64x64:r=10"
+          A="-f lavfi -i sine=f=440:d=1"
+          A2="-f lavfi -i sine=f=880:d=1"
+          case "$T" in
+            audioinfo)
+              $F $A -ac 6 -c:a eac3 -f eac3 $m/a.eac3
+              $F $A -ac 2 -c:a ac3 -f ac3 $m/a.ac3
+              $F $A -ac 2 -c:a dca -strict -2 -f dts $m/a.dts ;;
+            mkvflags)
+              printf '1\n00:00:00,000 --> 00:00:00,900\nHello\n' > $m/s.srt
+              $F $V $A -i $m/s.srt -i $m/s.srt -map 0:v -map 1:a -map 2 -map 3 -c:v libx264 -c:a aac \
+                -c:s srt -disposition:s:1 forced $m/subs.mkv ;;
+            cencmoov)
+              $F $V $A -c:v libx264 -pix_fmt yuv420p -c:a aac -encryption_scheme cenc-aes-ctr \
+                -encryption_key a0b1c2d3e4f5061728394a5b6c7d8e9f -encryption_kid ffeeddccbbaa99887766554433221100 \
+                -movflags +faststart $m/enc_flat.mp4 ;;
+            tshdmv)
+              $F $V $A $A2 -map 0:v -map 1:a -map 2:a -c:v libx264 -pix_fmt yuv420p -c:a:0 ac3 -c:a:1 dca -strict -2 \
+                -ac:a:1 2 -f mpegts -mpegts_m2ts_mode 1 $m/bd.m2ts
+              $F $V $A -map 0:v -map 1:a -c:v libx264 -pix_fmt yuv420p -c:a ac3 -f mpegts $m/bd.ts ;;
+          esac
+          ls -l "$m"
+          python3 .github/fuzz/make_seeds.py "$RUNNER_TEMP/seeds" "$m"
+          mkdir -p "$RUNNER_TEMP/corpus" "$RUNNER_TEMP/artifacts"
+          cp "$RUNNER_TEMP/seeds/$T"/* "$RUNNER_TEMP/corpus/"
+          ls -l "$RUNNER_TEMP/corpus"
+
+      - name: fuzz ${{ matrix.target }} for ${{ env.FUZZ_SECONDS }} s
+        env:
+          ASAN_OPTIONS: abort_on_error=1:symbolize=1:detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cd "$RUNNER_TEMP"
+          set +e
+          ./build/fuzz_$T -fork=$(nproc) -ignore_crashes=1 -ignore_ooms=1 -ignore_timeouts=1 \
+            -max_total_time=$FUZZ_SECONDS -timeout=20 -rss_limit_mb=2048 -max_len=65536 \
+            -artifact_prefix=artifacts/ corpus 2>&1 | tee fuzz.log | grep -E "^#|INFO: (fuzzed|exiting)|CRASH|Done" | tail -n 40
+          echo "exit: ${PIPESTATUS[0]}"
+          echo "---- last stats"
+          grep -E "^#[0-9]+" fuzz.log | tail -n 1
+          ls -l artifacts
+
+      - name: crashes (trace + minimized reproducer)
+        if: always()
+        env:
+          ASAN_OPTIONS: abort_on_error=0:symbolize=1:detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cd "$RUNNER_TEMP"
+          set +e
+          shopt -s nullglob
+          declare -A seen
+          n=0
+          for f in artifacts/crash-* artifacts/leak-* artifacts/timeout-* artifacts/oom-*; do
+            out=$(timeout 60 ./build/fuzz_$T -runs=1 "$f" 2>&1)
+            key=$(echo "$out" | grep -m1 -E "^SUMMARY:" | sed -E 's/0x[0-9a-f]+//g')
+            [ -z "$key" ] && key="noreproduce:$(basename "$f" | cut -c1-6)"
+            if [ -n "${seen[$key]}" ]; then
+              continue
+            fi
+            seen[$key]=1
+            n=$((n + 1))
+            echo "::group::$f: $key"
+            echo "$out" | head -n 80
+            echo "::endgroup::"
+            if [ $n -le 12 ]; then
+              min="artifacts/min-$(basename "$f")"
+              timeout 300 ./build/fuzz_$T -minimize_crash=1 -max_total_time=120 -exact_artifact_path="$min" "$f" > /dev/null 2>&1
+              [ -s "$min" ] || cp "$f" "$min"
+              echo "== minimized: $min ($(stat -c %s "$min") bytes), key: $key"
+              xxd "$min" | head -n 20
+              timeout 60 ./build/fuzz_$T -runs=1 "$min" 2>&1 | grep -E "ERROR|SUMMARY|runtime error|^    #[0-9] " | head -n 16
+            fi
+          done
+          echo "distinct crashes: $n"
+          echo "### $T${M32:+ (32 bit)}: $n distinct crash(es)" >> "$GITHUB_STEP_SUMMARY"
+          grep -E "^#[0-9]+" fuzz.log | tail -n 1 >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: upload crashes and corpus
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.target }}${{ matrix.m32 && '-m32' || '' }}
+          path: |
+            ${{ runner.temp }}/artifacts
+            ${{ runner.temp }}/corpus
+            ${{ runner.temp }}/fuzz.log
+          if-no-files-found: ignore
