@@ -25,6 +25,9 @@ void LogGst(void);
 void LogRingAdd(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
 /* the last lines into the file, async-signal-safe (no lock) */
 void LogRingWrite(const char *head);
+/* with --log: the lines still in the stderr pipe to the front end, before a
+ * signal handler's last line and _exit (async-signal-safe) */
+void LogDrainPipe(void);
 /* a diagnostic line: in the last lines, printed on stdout with LOG_TIME */
 void LogDiag(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
 
