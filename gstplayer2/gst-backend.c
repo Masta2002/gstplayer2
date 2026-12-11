@@ -60,7 +60,7 @@ static gchar  *g_restart_uri = NULL;
 static gchar  *g_audio_uri = NULL;
 static gchar  *g_download_buffer_path = NULL;
 static StrPair_t **g_ptr_http_header_fields = NULL;
-static int  g_sfd = -1;     /* Used to wake up main loop when new message in the gst bus is available */
+static gint g_sfd = -1;     /* Used to wake up main loop when new message in the gst bus is available (atomic) */
 static int g_fileFd = -1;
 static guint64 g_iptv_download_timeout = 0;
 static gboolean g_is_live = TRUE;
@@ -75,6 +75,10 @@ static gint64 g_seek_busy_since = 0;      /* ms, getTimestamp() */
 #define HTTP_TIMEOUT_S ((guint)60)
 #define HTTP_RETRIES ((gint)20)
 static int g_seek_pending_after = 0;
+/* counts the flush seeks (doSeek, atomic): an EOS posted before the last
+ * one (marked in gstBusSyncHandler) is of the data the seek flushed */
+static gint g_seek_gen = 0;
+static GQuark g_eos_gen_quark;
 
 
 /* PLAYBACK_OPEN sts 0 was sent: the first preroll of the stream (a restart
@@ -109,6 +113,7 @@ static struct
  * one after, SEEK_SNAP_NEAREST the nearest */
 #define SEEK_SNAP_NEAREST 2
 static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean trick);
+static gboolean seekTracked(gint64 time_nanoseconds, const int after);
 static void seekDone(void);
 static gboolean dashSinksReady(void);
 static gboolean hasFactory(const gchar *name);
@@ -224,6 +229,15 @@ typedef struct
     gboolean buffer_settled;
     gboolean buffer_live; /* the last buffering message was GST_BUFFERING_LIVE */
     gint64 br_reported_at;
+    /* DASH audio switch: the bitrate probe waits for the new audio sink
+     * (brDashAudioTick); the old sink was g_dvbAudioSink */
+    gboolean br_audio_wait;
+    gboolean br_audio_cached;
+    /* a rate seek (slow motion) is in effect: 1.0 needs a seek back */
+    gboolean rate_set;
+    /* the TS seek through READY prerolled, its seek waits for PLAYING
+     * (the audio stream is selected there first: reseekFinish) */
+    gboolean reseek_wait_play;
     /* waiting for the decoder after an early EOS */
     EosWait_t eos_wait;
     /* HLS whose time stamps start later than 0: see position.c */
@@ -362,12 +376,34 @@ static gboolean PosDebug(void)
 gchar *json_escape(const gchar *str)
 {
     GString *out = NULL;
+    g_autofree gchar *valid = NULL;
     size_t len;
     size_t i;
 
     if (NULL == str)
     {
         return g_strdup("");
+    }
+    if (!g_utf8_validate(str, -1, NULL))
+    {
+        /* tags of a broken file (Latin-1 titles): a JSON reader refuses
+         * the whole line */
+#if GLIB_CHECK_VERSION(2, 52, 0)
+        valid = g_utf8_make_valid(str, -1);
+#else
+        GString *fix = g_string_new(NULL);
+        const gchar *p = str;
+        const gchar *bad = NULL;
+        while (!g_utf8_validate(p, -1, &bad))
+        {
+            g_string_append_len(fix, p, bad - p);
+            g_string_append_c(fix, '?');
+            p = bad + 1;
+        }
+        g_string_append(fix, p);
+        valid = g_string_free(fix, FALSE);
+#endif
+        str = valid;
     }
 
     len = strlen(str);
@@ -568,13 +604,16 @@ static void gsElementAddedCallback(G_GNUC_UNUSED GstBin *bin, GstElement *elemen
                 g_object_set(G_OBJECT(element), "temp-template", NULL, NULL);
             }
         }
-        else if (g_str_has_prefix(elementname, "uridecodebin")
-            || g_str_has_prefix(elementname, "decodebin"))
+        else if ((g_str_has_prefix(elementname, "uridecodebin")
+            || g_str_has_prefix(elementname, "decodebin")) &&
+            !g_object_get_data(G_OBJECT(element), "gst2-element-added"))
         {
             /*
              * Listen for queue2 element added to uridecodebin / decodebin as well.
-             * Ignore other bins since they may have unrelated queues
+             * Ignore other bins since they may have unrelated queues. Once:
+             * playbin adds its uridecodebin again after every READY
              */
+            g_object_set_data(G_OBJECT(element), "gst2-element-added", GINT_TO_POINTER(1));
             g_signal_connect(element, "element-added", G_CALLBACK(gsElementAddedCallback), data);
         }
     }
@@ -812,6 +851,8 @@ static GstPadProbeReturn liveSrcProbe(GstPad *pad, GstPadProbeInfo *info, G_GNUC
     }
     else
     {
+        /* used up: the error of this EOS is fatal (liveSrcError) */
+        g_live_tries = LIVE_RECONNECT_MAX + 1;
         tries = 0;
     }
     g_mutex_unlock(&g_live_lock);
@@ -842,7 +883,9 @@ static gboolean liveSrcError(GstMessage *msg)
         return FALSE;
     }
     g_mutex_lock(&g_live_lock);
-    own = g_live_src && GST_MESSAGE_SRC(msg) == GST_OBJECT(g_live_src) && g_live_tries < LIVE_RECONNECT_MAX;
+    /* <=: the streaming thread may have counted this error's reconnect
+     * already (the last one is LIVE_RECONNECT_MAX); used up is MAX + 1 */
+    own = g_live_src && GST_MESSAGE_SRC(msg) == GST_OBJECT(g_live_src) && g_live_tries <= LIVE_RECONNECT_MAX;
     g_mutex_unlock(&g_live_lock);
     return own;
 }
@@ -994,36 +1037,72 @@ static GstPadProbeReturn brProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *inf
     return GST_PAD_PROBE_OK;
 }
 
+/* main thread: the probe of slot i (0 video, 1 audio) off, its count reset */
+static void brDetachSlot(int i)
+{
+    if (g_br_pad[i])
+    {
+        gst_pad_remove_probe(g_br_pad[i], g_br_probe[i]);
+        gst_clear_object(&g_br_pad[i]);
+    }
+    g_br_last[i] = -1;
+    g_mutex_lock(&g_br_lock);
+    g_br[i].bytes = 0;
+    g_br[i].first = g_br[i].last = GST_CLOCK_TIME_NONE;
+    g_mutex_unlock(&g_br_lock);
+}
+
 static void brDetach(void)
 {
-    int i;
-    for (i = 0; i < 2; ++i)
+    brDetachSlot(0);
+    brDetachSlot(1);
+}
+
+static void brAttachSlot(int i, GstElement *sink)
+{
+    if (sink && (g_br_pad[i] = gst_element_get_static_pad(sink, "sink")))
     {
-        if (g_br_pad[i])
-        {
-            gst_pad_remove_probe(g_br_pad[i], g_br_probe[i]);
-            gst_clear_object(&g_br_pad[i]);
-        }
-        g_br_last[i] = -1;
+        g_br_probe[i] = gst_pad_add_probe(g_br_pad[i], GST_PAD_PROBE_TYPE_BUFFER, brProbe, GINT_TO_POINTER(i), NULL);
     }
-    g_mutex_lock(&g_br_lock);
-    memset(g_br, 0, sizeof(g_br));
-    g_br[0].first = g_br[0].last = g_br[1].first = g_br[1].last = GST_CLOCK_TIME_NONE;
-    g_mutex_unlock(&g_br_lock);
 }
 
 static void brAttach(GstElement *vsink, GstElement *asink)
 {
-    GstElement *sinks[2] = { vsink, asink };
-    int i;
     brDetach();
-    for (i = 0; i < 2; ++i)
+    brAttachSlot(0, vsink);
+    brAttachSlot(1, asink);
+}
+
+/* main thread: after a DASH audio switch the probe goes on the new audio
+ * sink once dashParsedPadAdded made it (a streaming thread: g_br_pad is
+ * the main thread's) */
+static void brDashAudioTick(void)
+{
+    GstElement *asink = NULL;
+    if (!g_ps.br_audio_wait || !isDashPipeline())
     {
-        if (sinks[i] && (g_br_pad[i] = gst_element_get_static_pad(sinks[i], "sink")))
-        {
-            g_br_probe[i] = gst_pad_add_probe(g_br_pad[i], GST_PAD_PROBE_TYPE_BUFFER, brProbe, GINT_TO_POINTER(i), NULL);
-        }
+        return;
     }
+    g_mutex_lock(&g_dash_lock);
+    if (g_dash.asink)
+    {
+        asink = GST_ELEMENT(gst_object_ref(g_dash.asink));
+    }
+    g_mutex_unlock(&g_dash_lock);
+    if (!asink)
+    {
+        return;
+    }
+    g_ps.br_audio_wait = FALSE;
+    brDetachSlot(1);
+    brAttachSlot(1, asink);
+    if (g_ps.br_audio_cached && !g_dvbAudioSink && !strcmp(g_type_name(G_OBJECT_TYPE(asink)), "GstDVBAudioSink"))
+    {
+        /* the old one was the cached dvb audio sink: the new one is */
+        g_dvbAudioSink = GST_ELEMENT(gst_object_ref(asink));
+    }
+    g_ps.br_audio_cached = FALSE;
+    gst_object_unref(asink);
 }
 
 /* main loop: every 5 s of playing, BITRATE when a value changed by 5 % */
@@ -1032,6 +1111,7 @@ static void brTick(void)
     gint64 now = g_get_monotonic_time() / 1000;
     int kbps[2] = { -1, -1 };
     int i;
+    brDashAudioTick();
     if ((!g_br_pad[0] && !g_br_pad[1]) || now - g_ps.br_reported_at < 5000)
     {
         return;
@@ -1222,13 +1302,21 @@ static void gstDeepElementAddedCallback(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED
     }
 }
 
-static GstBusSyncReply gstBusSyncHandler(G_GNUC_UNUSED GstBus *bus, G_GNUC_UNUSED GstMessage *message,
+static GstBusSyncReply gstBusSyncHandler(G_GNUC_UNUSED GstBus *bus, GstMessage *message,
                                          G_GNUC_UNUSED gpointer user_data)
 {
-    if(0 < g_sfd)
+    /* streaming threads: backend_deinit may take the pipe away */
+    int sfd = g_atomic_int_get(&g_sfd);
+    if (GST_MESSAGE_EOS == GST_MESSAGE_TYPE(message))
+    {
+        /* the seek generation it was posted in (gstBusCall), + 1: 0 none */
+        gst_mini_object_set_qdata(GST_MINI_OBJECT_CAST(message), g_eos_gen_quark,
+                                  GINT_TO_POINTER(g_atomic_int_get(&g_seek_gen) + 1), NULL);
+    }
+    if(0 < sfd)
     {
         int savedErrno = errno; /* In case we change 'errno' */
-        if (write(g_sfd, "x", 1) < 0)   /* wake up main loop */
+        if (write(sfd, "x", 1) < 0)   /* wake up main loop */
         {
             /* the pipe is full: the main loop is awake anyway */
         }
@@ -1550,6 +1638,25 @@ static void RadioReset(void)
     g_clear_pointer(&g_chapters_line, g_free);
 }
 
+/* the TS seek through READY prerolled: the audio stream chosen before (only
+ * once it plays: busOnAsyncDone), then the seek to the newest target */
+static void reseekFinish(void)
+{
+    double sec = g_ts_reseek_sec;
+    g_ts_reseek_sec = -1.0;
+    g_ps.reseek_wait_play = FALSE;
+    if (g_ts_reseek_audio >= 0)
+    {
+        /* as TracksApplyDeferred: the switch, the flush seek after it */
+        SelectAudioStream(g_ts_reseek_audio);
+        g_ts_reseek_audio = -1;
+    }
+    g_ps.seek_busy = FALSE;
+    g_reseeking = TRUE;
+    doSeek((gint64)(sec * GST_SECOND), g_ts_reseek_after, FALSE);
+    g_reseeking = FALSE;
+}
+
 /* a state change of the pipeline: the play state, the sinks */
 static void busOnStateChanged(GstMessage *msg)
 {
@@ -1578,6 +1685,10 @@ static void busOnStateChanged(GstMessage *msg)
                     backend_query_duration(NULL);
                     g_playback_info.isPaused = 0;
                     bufferingSettle();
+                    if (g_ps.reseek_wait_play)
+                    {
+                        reseekFinish();
+                    }
                     TracksApplyDeferred();
                     break;
                 }
@@ -1784,34 +1895,39 @@ static void busOnAsyncDone(GstMessage *msg)
         ChaptersFromMp4File();
     }
     liveArm();
-    if (g_ts_reseek_sec >= 0 && g_playback_info.isReady)
+    if (g_ts_reseek_sec >= 0 && g_playback_info.isReady && !g_ps.reseek_wait_play)
     {
         /* the TS seek through READY prerolled again: playing, then the
          * seek itself (a flush seek of the paused preroll does not
          * preroll again on every sink, as with --start) */
-        double sec = g_ts_reseek_sec;
-        g_ts_reseek_sec = -1.0;
         if (g_ts_reseek_audio >= 0)
         {
             /* the stream chosen before (a<N>), not the first one again */
             gint now = -1;
             g_object_get(G_OBJECT(g_gst_playbin), "current-audio", &now, NULL);
-            if (now != g_ts_reseek_audio)
+            if (now == g_ts_reseek_audio)
             {
-                g_object_set(G_OBJECT(g_gst_playbin), "current-audio", g_ts_reseek_audio, NULL);
+                g_ts_reseek_audio = -1;
             }
-            g_ts_reseek_audio = -1;
         }
         if (!g_ps.user_paused)
         {
             gst_element_set_state(g_gst_playbin, GST_STATE_PLAYING);
         }
-        g_ps.seek_busy = FALSE;
-        g_reseeking = TRUE;
-        doSeek((gint64)(sec * GST_SECOND), g_ts_reseek_after, FALSE);
-        g_reseeking = FALSE;
+        if (g_ts_reseek_audio >= 0)
+        {
+            /* the selector commit in the prerolled PAUSED and a flush
+             * seek right after it deadlock on 1.28 (tracks.c defers its
+             * switches the same way): both once it plays (reseekFinish),
+             * a seek meanwhile only takes its place */
+            g_ps.reseek_wait_play = TRUE;
+        }
+        else
+        {
+            reseekFinish();
+        }
     }
-    else if (g_ps.seek_busy)
+    else if (g_ps.seek_busy && g_ts_reseek_sec < 0)
     {
         /* the flush seek prerolled: the next one may go */
         seekDone();
@@ -2098,6 +2214,19 @@ static gboolean gstBusCall(G_GNUC_UNUSED GstBus *bus, GstMessage *msg)
         break;
     case GST_MESSAGE_EOS:
         {
+            gint gen = GPOINTER_TO_INT(gst_mini_object_get_qdata(GST_MINI_OBJECT_CAST(msg), g_eos_gen_quark));
+            if (gen && gen != g_atomic_int_get(&g_seek_gen) + 1)
+            {
+                /* posted before the last flush seek ('k-60' / 'gf' near the
+                 * end): of the flushed data, the seek brings its own EOS */
+                LogDiag("EOS from before the last seek, ignored");
+                break;
+            }
+            if (g_ps.recover_at && g_play_args.set && g_filename)
+            {
+                /* an error set a restart (recoverTick): it plays on */
+                break;
+            }
             if (eosWaitStart())
             {
                 /* the decoder still plays its buffer: the end comes later */
@@ -2189,10 +2318,12 @@ void backend_gst_poll(void)
         }
     }
     TracksPoll();
-    if (g_ps.seek_busy)
+    if (g_ps.seek_busy && g_ts_reseek_sec < 0)
     {
         /* the dvb sinks preroll without ASYNC_DONE: the seek is done once
-         * the pipeline has settled again; at the latest after 3 s */
+         * the pipeline has settled again; at the latest after 3 s. Not the
+         * TS seek through READY: its preroll ends with ASYNC_DONE (the seek
+         * after it would go out beside a new one) */
         GstState st = GST_STATE_NULL, pending = GST_STATE_VOID_PENDING;
         gint64 since = getTimestamp() - g_seek_busy_since;
         if (since >= SEEK_BUSY_MAX_MS ||
@@ -2576,8 +2707,9 @@ static void dashLinkBranch(GstPad *pad, gboolean isVideo)
 
     if (!queue || !parse)
     {
-        if (queue) gst_object_unref(queue);
-        if (parse) gst_object_unref(parse);
+        /* floating references: sunk, then dropped */
+        if (queue) gst_object_unref(gst_object_ref_sink(queue));
+        if (parse) gst_object_unref(gst_object_ref_sink(parse));
         GST_ELEMENT_ERROR(g_dash.demux, CORE, MISSING_PLUGIN, ("DASH: queue/parsebin not available"), (NULL));
         return;
     }
@@ -2758,6 +2890,17 @@ int dashSwitchAudio(int i)
         }
         gst_clear_object(&oldPad);
     }
+    /* nothing may keep using the old sink: the cached dvb audio sink
+     * (decoder time, error source) and the bitrate probe on its pad; the
+     * probe goes on the new sink once it is there (brDashAudioTick) */
+    g_ps.br_audio_cached = FALSE;
+    if (old[3] && old[3] == g_dvbAudioSink)
+    {
+        gst_clear_object(&g_dvbAudioSink);
+        g_ps.br_audio_cached = TRUE;
+    }
+    brDetachSlot(1);
+    g_ps.br_audio_wait = TRUE;
     for (k = 0; k < 4; ++k)
     {
         if (old[k])
@@ -2808,9 +2951,10 @@ static GstElement* createDashPlaybackPipeline(const gchar* uri, const gchar *vid
     if (!pipeline || !src || !demux)
     {
         g_warning("[gstplayer2] DASH pipeline: souphttpsrc or dashdemux missing");
-        if (pipeline) gst_object_unref(pipeline);
-        if (src) gst_object_unref(src);
-        if (demux) gst_object_unref(demux);
+        /* floating references: sunk, then dropped */
+        if (pipeline) gst_object_unref(gst_object_ref_sink(pipeline));
+        if (src) gst_object_unref(gst_object_ref_sink(src));
+        if (demux) gst_object_unref(gst_object_ref_sink(demux));
         return NULL;
     }
 
@@ -2835,7 +2979,7 @@ static GstElement* createDashPlaybackPipeline(const gchar* uri, const gchar *vid
     if (!gst_element_link(src, demux))
     {
         g_warning("[gstplayer2] DASH pipeline: cannot link souphttpsrc to dashdemux");
-        gst_object_unref(pipeline);
+        gst_object_unref(gst_object_ref_sink(pipeline));
         dashReset();
         return NULL;
     }
@@ -2917,7 +3061,8 @@ static void Eac3TypeFind(GstTypeFind *tf, gpointer data)
 
 void backend_init(int *argc, char **argv[], const int sfd)
 {
-    g_sfd = sfd;
+    g_eos_gen_quark = g_quark_from_static_string("gst2-seek-gen");
+    g_atomic_int_set(&g_sfd, sfd);
     gst_init(argc, argv);
     /* --key: the CENC decryptor for decodebin / parsebin */
     CencRegister();
@@ -3109,6 +3254,15 @@ typedef struct
 {
     guint16 pmtPid[TS_HDMV_MAX_PMT];
     guint nPmt;
+    /* push mode: a PAT / PMT packet cut by the end of a buffer is held back
+     * and goes downstream in front of the next buffer, so it is fixed whole
+     * (tsdemux takes a section version once: the unfixed copy would win).
+     * synced: the next buffer's first packet starts at skip (packets of ps) */
+    gboolean synced;
+    guint ps;
+    gsize skip;
+    guint8 carry[188];
+    gsize carryLen;
 } TsHdmv_t;
 
 static guint32 Crc32Mpeg(const guint8 *d, gsize n)
@@ -3128,7 +3282,8 @@ static guint32 Crc32Mpeg(const guint8 *d, gsize n)
 }
 
 /* the PMT section at s with room bytes up to the end of its packet: TRUE
- * when it was changed */
+ * when it was changed. A section longer than its packet (more than 183
+ * bytes, continued in the next packets) is left as it is */
 static gboolean TsHdmvPmtFix(guint8 *s, gsize room)
 {
     guint secLen;
@@ -3186,8 +3341,11 @@ static gboolean TsHdmvPmtFix(guint8 *s, gsize room)
             s[pos] = 0x8A;
             changed = TRUE;
         }
-        else if (0x81 == s[pos] && !ac3Desc && 3 + secLen + 5 <= room)
+        else if (0x81 == s[pos] && !ac3Desc && 3 + secLen + 5 <= room &&
+                 !memcmp(s + 3 + secLen, "\xFF\xFF\xFF\xFF\xFF", 5))
         {
+            /* only into stuffing: bytes after the section may be the
+             * start of the next one */
             /* the ATSC AC-3 descriptor: sample rate code 0, bsid 8 */
             static const guint8 ac3[5] = { 0x81, 0x03, 0x08, 0x00, 0x00 };
             guint at = pos + 5 + esLen;
@@ -3235,55 +3393,42 @@ static gssize TsFirstPacket(const guint8 *d, gsize n, guint *ps)
     return -1;
 }
 
-static GstPadProbeReturn TsHdmvProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, gpointer data)
+/* a PAT (PID 0) or a PMT PID the PAT named */
+static gboolean TsHdmvPsiPid(const TsHdmv_t *st, guint pid)
 {
-    TsHdmv_t *st = data;
-    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
-    GstMapInfo map;
-    gboolean want = FALSE;
-    guint ps = 188;
-    gssize first;
+    guint i;
+    if (0 == pid)
+    {
+        return TRUE;
+    }
+    for (i = 0; i < st->nPmt; i++)
+    {
+        if (st->pmtPid[i] == pid)
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* a flush, a new segment, EOS: the next buffer is no continuation (a piece
+ * held back is an incomplete packet, tsdemux would drop it as well) */
+static void TsHdmvResync(TsHdmv_t *st)
+{
+    st->synced = FALSE;
+    st->skip = 0;
+    st->carryLen = 0;
+}
+
+/* the whole packets from first (every ps bytes) up to end: the PMT PIDs of
+ * a PAT, the PMTs fixed */
+static void TsHdmvFix(TsHdmv_t *st, guint8 *data, gsize first, gsize end, guint ps)
+{
     gsize pos;
     guint i;
-    if (!buf || !gst_buffer_map(buf, &map, GST_MAP_READ))
+    for (pos = first; pos + 188 <= end; pos += ps)
     {
-        return GST_PAD_PROBE_OK;
-    }
-    first = TsFirstPacket(map.data, map.size, &ps);
-    for (pos = (gsize)first; first >= 0 && pos + 188 <= map.size; pos += ps)
-    {
-        const guint8 *p = map.data + pos;
-        guint pid = ((p[1] & 0x1F) << 8) | p[2];
-        if (0x47 != p[0] || !(p[1] & 0x40))
-        {
-            continue;
-        }
-        if (0 == pid)
-        {
-            want = TRUE;
-        }
-        for (i = 0; i < st->nPmt; i++)
-        {
-            if (st->pmtPid[i] == pid)
-            {
-                want = TRUE;
-            }
-        }
-    }
-    gst_buffer_unmap(buf, &map);
-    if (!want)
-    {
-        return GST_PAD_PROBE_OK;
-    }
-    buf = gst_buffer_make_writable(buf);
-    GST_PAD_PROBE_INFO_DATA(info) = buf;
-    if (!gst_buffer_map(buf, &map, GST_MAP_READWRITE))
-    {
-        return GST_PAD_PROBE_OK;
-    }
-    for (pos = (gsize)first; pos + 188 <= map.size; pos += ps)
-    {
-        guint8 *p = map.data + pos;
+        guint8 *p = data + pos;
         guint pid = ((p[1] & 0x1F) << 8) | p[2];
         guint afc = (p[3] >> 4) & 3;
         gsize off = 4;
@@ -3304,8 +3449,13 @@ static GstPadProbeReturn TsHdmvProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo 
         if (0 == pid && 0x00 == s[0])
         {
             /* PAT: the PMT PIDs */
-            guint secLen = ((s[1] & 0x0F) << 8) | s[2];
+            guint secLen;
             guint k;
+            if ((gsize)(s - p) + 3 > 188)
+            {
+                continue;
+            }
+            secLen = ((s[1] & 0x0F) << 8) | s[2];
             if ((gsize)(s - p) + 3 + secLen > 188 || secLen < 9)
             {
                 continue;
@@ -3339,7 +3489,173 @@ static GstPadProbeReturn TsHdmvProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo 
             }
         }
     }
+}
+
+/*
+ * The sink pad of tsdemux. Pull mode (a local file): tsdemux pulls by
+ * offset, the buffers are only read and fixed in place. Push mode (http,
+ * a file through queue2): the buffers are cut anywhere (4096-byte blocks); a
+ * PAT / PMT packet cut by the end of one is held back and sent with the next
+ * one (a new buffer: the piece, then the data, the timestamps and flags of
+ * the data, its offset moved back), so every PAT / PMT reaches tsdemux whole
+ * and fixed. Other cut packets go on as they are.
+ */
+static GstPadProbeReturn TsHdmvProbe(G_GNUC_UNUSED GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    TsHdmv_t *st = data;
+    GstPadProbeType type = GST_PAD_PROBE_INFO_TYPE(info);
+    gboolean push = !(type & GST_PAD_PROBE_TYPE_PULL);
+    GstBuffer *buf;
+    GstMapInfo map;
+    gboolean want = FALSE;
+    guint ps = 188;
+    gssize first = -1;
+    gsize pos = 0;
+    gsize size = 0;
+    gsize len = 0;
+    guint8 head[3] = { 0, 0, 0 };
+
+    if (type & (GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH))
+    {
+        GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
+        if (ev && (GST_EVENT_FLUSH_STOP == GST_EVENT_TYPE(ev) || GST_EVENT_SEGMENT == GST_EVENT_TYPE(ev) ||
+                   GST_EVENT_STREAM_START == GST_EVENT_TYPE(ev) || GST_EVENT_EOS == GST_EVENT_TYPE(ev)))
+        {
+            TsHdmvResync(st);
+        }
+        return GST_PAD_PROBE_OK;
+    }
+    if (type & GST_PAD_PROBE_TYPE_BUFFER_LIST)
+    {
+        /* not followed packet by packet: a piece held back goes in front */
+        if (st->carryLen)
+        {
+            GstBufferList *list = gst_buffer_list_make_writable(GST_PAD_PROBE_INFO_BUFFER_LIST(info));
+            GstBuffer *piece = gst_buffer_new_allocate(NULL, st->carryLen, NULL);
+            GST_PAD_PROBE_INFO_DATA(info) = list;
+            if (piece)
+            {
+                gst_buffer_fill(piece, 0, st->carry, st->carryLen);
+                gst_buffer_list_insert(list, 0, piece);
+            }
+        }
+        TsHdmvResync(st);
+        return GST_PAD_PROBE_OK;
+    }
+    buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!buf)
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    if (push && GST_BUFFER_IS_DISCONT(buf))
+    {
+        TsHdmvResync(st);
+    }
+    if (push && st->carryLen)
+    {
+        /* the piece held back, then the rest of its packet */
+        gsize n = gst_buffer_get_size(buf);
+        GstBuffer *joined = gst_buffer_new_allocate(NULL, st->carryLen + n, NULL);
+        if (joined && gst_buffer_map(joined, &map, GST_MAP_WRITE))
+        {
+            memcpy(map.data, st->carry, st->carryLen);
+            gst_buffer_extract(buf, 0, map.data + st->carryLen, n);
+            gst_buffer_unmap(joined, &map);
+            gst_buffer_copy_into(joined, buf, (GstBufferCopyFlags)(GST_BUFFER_COPY_FLAGS | GST_BUFFER_COPY_TIMESTAMPS), 0, -1);
+            GST_BUFFER_OFFSET(joined) = (GST_BUFFER_OFFSET_IS_VALID(buf) && GST_BUFFER_OFFSET(buf) >= st->carryLen)
+                                        ? GST_BUFFER_OFFSET(buf) - st->carryLen : GST_BUFFER_OFFSET_NONE;
+            gst_buffer_unref(buf);
+            buf = joined;
+            GST_PAD_PROBE_INFO_DATA(info) = buf;
+            st->skip = 0;
+        }
+        else
+        {
+            /* no memory: the piece is lost like a cut packet */
+            if (joined)
+            {
+                gst_buffer_unref(joined);
+            }
+            TsHdmvResync(st);
+        }
+        st->carryLen = 0;
+    }
+    if (!gst_buffer_map(buf, &map, GST_MAP_READ))
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    size = map.size;
+    if (push && st->synced && st->skip >= size)
+    {
+        /* all of it inside the packet that started before */
+        st->skip -= size;
+        gst_buffer_unmap(buf, &map);
+        return GST_PAD_PROBE_OK;
+    }
+    if (push && st->synced && 0x47 == map.data[st->skip])
+    {
+        /* also a buffer too small to find the packets in */
+        first = (gssize)st->skip;
+        ps = st->ps;
+    }
+    else
+    {
+        first = TsFirstPacket(map.data, size, &ps);
+        st->synced = first >= 0;
+        st->ps = ps;
+    }
+    for (pos = (gsize)first; first >= 0 && pos + 188 <= size; pos += ps)
+    {
+        const guint8 *p = map.data + pos;
+        if (0x47 == p[0] && (p[1] & 0x40) && TsHdmvPsiPid(st, ((p[1] & 0x1F) << 8) | p[2]))
+        {
+            want = TRUE;
+        }
+    }
+    /* pos: the first packet that is not whole in this buffer */
+    if (first >= 0 && pos < size)
+    {
+        len = size - pos;
+        memcpy(head, map.data + pos, MIN(len, sizeof(head)));
+    }
     gst_buffer_unmap(buf, &map);
+    if (want)
+    {
+        buf = gst_buffer_make_writable(buf);
+        GST_PAD_PROBE_INFO_DATA(info) = buf;
+        if (gst_buffer_map(buf, &map, GST_MAP_READWRITE))
+        {
+            TsHdmvFix(st, map.data, (gsize)first, size, ps);
+            gst_buffer_unmap(buf, &map);
+        }
+    }
+    if (!push || first < 0)
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    if (0 == len)
+    {
+        st->skip = pos - size;
+        return GST_PAD_PROBE_OK;
+    }
+    if (len >= sizeof(head) && !(0x47 == head[0] && (head[1] & 0x40) && TsHdmvPsiPid(st, ((head[1] & 0x1F) << 8) | head[2])))
+    {
+        /* any other packet goes on cut, tsdemux joins it */
+        st->skip = pos + ps - size;
+        return GST_PAD_PROBE_OK;
+    }
+    /* the start of a PAT / PMT (or too little to tell): held back */
+    gst_buffer_extract(buf, pos, st->carry, len);
+    st->carryLen = len;
+    st->skip = 0;
+    if (0 == pos)
+    {
+        return GST_PAD_PROBE_DROP;
+    }
+    buf = gst_buffer_make_writable(buf);
+    GST_PAD_PROBE_INFO_DATA(info) = buf;
+    gst_buffer_resize(buf, 0, (gssize)pos);
+    GST_BUFFER_OFFSET_END(buf) = GST_BUFFER_OFFSET_IS_VALID(buf) ? GST_BUFFER_OFFSET(buf) + pos : GST_BUFFER_OFFSET_NONE;
     return GST_PAD_PROBE_OK;
 }
 
@@ -3352,7 +3668,9 @@ static void TsDemuxHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin,
         g_autoptr(GstPad) sink = gst_element_get_static_pad(element, "sink");
         if (sink)
         {
-            gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_BUFFER, TsHdmvProbe, g_new0(TsHdmv_t, 1), g_free);
+            gst_pad_add_probe(sink, (GstPadProbeType)(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST |
+                              GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH),
+                              TsHdmvProbe, g_new0(TsHdmv_t, 1), g_free);
         }
     }
 }
@@ -3496,6 +3814,7 @@ static void playStateReset(void)
 {
     g_atomic_int_set(&g_ts_demux_eos, 0);
     g_ts_reseek_sec = -1.0;
+    g_ts_reseek_audio = -1;
     TracksReset();
     CcReset();
     brDetach();
@@ -3616,10 +3935,13 @@ static void SubUriHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, 
 {
     GstElementFactory *factory = gst_element_get_factory(element);
     if (!factory || strcmp(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)), "uridecodebin") ||
-        GST_OBJECT_PARENT(element) != GST_OBJECT(g_gst_playbin))
+        GST_OBJECT_PARENT(element) != GST_OBJECT(g_gst_playbin) ||
+        g_object_get_data(G_OBJECT(element), "gst2-autoplug"))
     {
+        /* once: playbin adds its uridecodebin again after every READY */
         return;
     }
+    g_object_set_data(G_OBJECT(element), "gst2-autoplug", GINT_TO_POINTER(1));
     g_signal_connect_data(element, "autoplug-continue", G_CALLBACK(SubUriAutoplugContinue),
                           Pb3StopCaps(g_play_args.vsink, g_play_args.asink), (GClosureNotify)(void (*)(void))gst_caps_unref, 0);
 }
@@ -3921,6 +4243,8 @@ static void recoverTick(void)
     if (g_ps.recover_at && now >= g_ps.recover_at && g_play_args.set && g_filename)
     {
         gint64 at = g_last_pos_ms;
+        /* a "p" stays: playStateReset forgets it */
+        gboolean paused = g_ps.user_paused;
         g_ps.recover_at = 0;
         g_ps.recover_ok_since = 0;
         /* a VOD stream goes on where it was (as --start), a live one at the
@@ -3929,8 +4253,15 @@ static void recoverTick(void)
         {
             g_start_sec = at / 1000.0;
         }
-        backend_play(g_restart_uri ? g_restart_uri : g_filename, g_play_args.path, g_play_args.ringSize, g_play_args.duration, g_play_args.size,
-                     g_play_args.headers, g_play_args.vsink, g_play_args.asink, g_play_args.subtitles);
+        if (0 == backend_play(g_restart_uri ? g_restart_uri : g_filename, g_play_args.path, g_play_args.ringSize, g_play_args.duration,
+                              g_play_args.size, g_play_args.headers, g_play_args.vsink, g_play_args.asink, g_play_args.subtitles) &&
+            paused)
+        {
+            /* as a "p" before the open: the preroll stays paused */
+            g_ps.user_paused = TRUE;
+            g_playback_info.isPaused = 1;
+            InfoStructChanged();
+        }
         return;
     }
     if (g_recover_count > 0 && !g_ps.recover_at && g_playback_info.isReady && !g_playback_info.isPaused)
@@ -3960,6 +4291,8 @@ static void StopWatchdogFired(int signum)
     }
     ret = write(g_log_err_fd, msg, sizeof(msg) - 1);
     (void)ret;
+    /* _exit runs no atexit: the last lines now, with why it ended */
+    LogRingWrite("gstplayer2: the last lines, stop watchdog: {\"PLAYBACK_STOP\":{\"sts\":-1, \"stop_hang\":1}}\n");
     _exit(GP2_EXIT_ERROR);
 }
 
@@ -4015,6 +4348,11 @@ int backend_stop(void)
         {
             gst_object_unref(GST_OBJECT(g_gst_playbin));
             g_gst_playbin = NULL;
+            /* the references to its sinks, pads and http source; only
+             * now: no streaming thread runs a probe any more */
+            CcDetach();
+            brDetach();
+            liveReset();
         }
         else
         {
@@ -4038,7 +4376,9 @@ int backend_stop(void)
 int backend_pause(void)
 {
     int sts = 0;
-    windStop(FALSE);
+    /* "p" while winding: back to a normal segment where the picture is (the
+     * trick mode one without audio stayed after "c", which saw no winding) */
+    windStop(TRUE);
     if (g_playback_info.isReady)
     {
         if (GST_STATE_CHANGE_FAILURE == gst_element_set_state(g_gst_playbin, GST_STATE_PAUSED))
@@ -4123,7 +4463,7 @@ static void pauseCheck(void)
         }
         if (g_last_pos_ms >= 0)
         {
-            doSeek(g_last_pos_ms * GST_MSECOND, 0, FALSE);
+            seekTracked(g_last_pos_ms * GST_MSECOND, 0);
         }
     }
 }
@@ -4136,7 +4476,8 @@ int backend_resume(void)
     g_ps.paused_at = 0;
     if (g_playback_info.isReady)
     {
-        if(g_playback_info.isForwarding || g_playback_info.BackWard || g_ps.wind_speed)
+        if(g_playback_info.isForwarding || g_playback_info.BackWard || g_ps.wind_speed ||
+           g_playback_info.SlowMotion || g_ps.rate_set)
         {
             backend_set_speed(1.0);
         }
@@ -4160,7 +4501,7 @@ int backend_resume(void)
              * from the last position */
             fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"resume after %lld s pause, seek to the last position\"}}\n",
                     (long long)(pausedMs / 1000));
-            doSeek(g_last_pos_ms * GST_MSECOND, 0, FALSE);
+            seekTracked(g_last_pos_ms * GST_MSECOND, 0);
         }
     }
 
@@ -4228,6 +4569,9 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
     {
         time_nanoseconds = 0;
     }
+    /* before the seek goes out: an EOS posted from here on may already be
+     * the one of the new data */
+    g_atomic_int_inc(&g_seek_gen);
     if (!trick && !g_reseeking && !isDashPipeline() &&
         ((g_is_local_file && isPlaybin() && g_atomic_int_get(&g_ts_demux_eos)) || audioOnlyAac()))
     {
@@ -4278,6 +4622,8 @@ static gboolean doSeek(gint64 time_nanoseconds, const int after, const gboolean 
         g_ps.seek_target_pending = TRUE;
         g_ps.seek_busy = TRUE;
         g_seek_busy_since = getTimestamp();
+        /* the seek is at rate 1.0: a slow motion rate is gone */
+        g_ps.rate_set = FALSE;
     }
     return result;
 }
@@ -4295,6 +4641,37 @@ static void seekDone(void)
     }
 }
 
+/*
+ * A flush seek that is not a trick seek: one at a time. While the last one
+ * has not prerolled yet only the newest target is kept (seekDone sends it);
+ * while the TS seek through READY prerolls it takes that one's place (the
+ * ASYNC_DONE of that preroll seeks there). TRUE: sent or waiting.
+ */
+static gboolean seekTracked(gint64 time_nanoseconds, const int after)
+{
+    if (time_nanoseconds < 0)
+    {
+        time_nanoseconds = 0;
+    }
+    if (g_ts_reseek_sec >= 0)
+    {
+        g_ts_reseek_sec = time_nanoseconds / (double)GST_SECOND;
+        g_ts_reseek_after = after;
+        g_ps.seek_pending_sec = -1.0;
+        g_last_pos_ms = GST_TIME_AS_MSECONDS(time_nanoseconds);
+        return TRUE;
+    }
+    if (g_ps.seek_busy && getTimestamp() - g_seek_busy_since < SEEK_BUSY_MAX_MS)
+    {
+        g_ps.seek_pending_sec = time_nanoseconds / (double)GST_SECOND;
+        g_seek_pending_after = after;
+        g_last_pos_ms = GST_TIME_AS_MSECONDS(time_nanoseconds);
+        return TRUE;
+    }
+    g_ps.seek_pending_sec = -1.0;
+    return doSeek(time_nanoseconds, after, FALSE);
+}
+
 static void windStop(const gboolean seekBack)
 {
     if (0 == g_ps.wind_speed)
@@ -4305,8 +4682,9 @@ static void windStop(const gboolean seekBack)
     g_ps.seek_pending_sec = -1.0;
     if (seekBack)
     {
-        /* normal play from where the picture is (with audio again) */
-        doSeek(g_wind_target_ms * GST_MSECOND, 0, FALSE);
+        /* normal play from where the picture is (with audio again); after
+         * the trick seek that may still be busy, not beside it */
+        seekTracked(g_wind_target_ms * GST_MSECOND, 0);
     }
     ChangeSpeed(TRUE, 1.0);
 }
@@ -4323,23 +4701,13 @@ int backend_seek_absolute_snap(const double seconds, const int after)
     if (!g_playback_info.isReady)
     {
         /* before the preroll: taken like --start once it plays (dropped for
-         * a live stream; 0 is where it starts anyway) */
-        if (time_nanoseconds > 0)
-        {
-            g_start_sec = seconds;
-            g_last_pos_ms = GST_TIME_AS_MSECONDS(time_nanoseconds);
-        }
+         * a live stream). 0 too: it replaces a --start or the position a
+         * restart (recoverTick) would go on from */
+        g_start_sec = time_nanoseconds > 0 ? seconds : 0.0;
+        g_last_pos_ms = time_nanoseconds > 0 ? GST_TIME_AS_MSECONDS(time_nanoseconds) : -1;
         return 0;
     }
-    if (g_ps.seek_busy && getTimestamp() - g_seek_busy_since < SEEK_BUSY_MAX_MS)
-    {
-        g_ps.seek_pending_sec = time_nanoseconds / (double)GST_SECOND;
-        g_seek_pending_after = after;
-        g_last_pos_ms = GST_TIME_AS_MSECONDS(time_nanoseconds);
-        return ChangeSpeed(TRUE, 1.0);
-    }
-    g_ps.seek_pending_sec = -1.0;
-    return ChangeSpeed(doSeek(time_nanoseconds, after, FALSE), 1.0);
+    return ChangeSpeed(seekTracked(time_nanoseconds, after), 1.0);
 }
 
 int backend_seek_absolute(const double seconds)
@@ -4402,14 +4770,38 @@ int backend_set_speed(const float speed)
         windStop(TRUE);
         return 0;
     }
-
-    GstSeekFlags seek_flags = 1.0 == speed ? g_seek_flags : GST_SEEK_FLAG_NONE;
+    if (1.0f == speed)
+    {
+        int64_t pos = 0;
+        if (!g_ps.rate_set)
+        {
+            /* no rate to undo: no seek (an untracked flush seek on top of
+             * a busy one could deadlock) */
+            return ChangeSpeed(TRUE, speed);
+        }
+        /* the end of slow motion: a flush seek at rate 1.0 where it is,
+         * one at a time like every other */
+        if (0 != backend_query_position(&pos))
+        {
+            pos = g_last_pos_ms > 0 ? g_last_pos_ms : 0;
+        }
+        return ChangeSpeed(seekTracked(pos * GST_MSECOND, 0), speed);
+    }
+    if (speed > 0.0f && speed < 1.0f && rangeRefused())
+    {
+        /* its end needs a seek the server cannot do */
+        return -1;
+    }
 
     gboolean result = gst_element_seek( g_gst_playbin, speed,
                                         GST_FORMAT_TIME,
-                                        seek_flags,
+                                        GST_SEEK_FLAG_NONE,
                                         GST_SEEK_TYPE_NONE, 0,
                                         GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE );
+    if (result)
+    {
+        g_ps.rate_set = TRUE;
+    }
     return ChangeSpeed(result, speed);
 }
 
@@ -5003,17 +5395,22 @@ static void VideoBlank(void)
     close(fd);
 }
 
-void backend_deinit(void)
+int backend_deinit(void)
 {
     backend_stop();
-    g_sfd = -1;
+    if (g_gst_playbin)
+    {
+        /* the pipeline did not go to NULL: its streaming threads may still
+         * post messages (the wake pipe) and hand subtitle buffers to gsub -
+         * both stay, the process has to end with _exit */
+        return -1;
+    }
+    g_atomic_int_set(&g_sfd, -1);
     /* the PNG files of the picture subtitles */
     GsubStop();
     /* only when the pipeline is gone: its video sink holds the device */
-    if (NULL == g_gst_playbin)
-    {
-        VideoBlank();
-    }
+    VideoBlank();
+    return 0;
 }
 
 int backend_set_download_timeout(const uint64_t mseconds)
