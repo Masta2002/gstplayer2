@@ -161,9 +161,14 @@ void UpdateVideoTrackInf_3(const unsigned int progressive)
 }
 
 /* a switch asked for while the pipeline was not settled in PLAYING:
- * applied on the next PLAYING (TracksApplyDeferred), -2 = none */
+ * applied on the next PLAYING (TracksApplyDeferred), -2 = none; for the
+ * text also -1 = off */
 static int g_audio_switch_deferred = -2;
 static int g_text_switch_deferred = -2;
+/* -i <n>: a position in a_l, taken once the list is known (-1 = none) */
+static int g_audio_wanted_pos = -1;
+/* for gstplayer.c (-i); belongs into gst-backend.h next to backend_track_id_at */
+int backend_set_track_at(const char type, const int pos);
 
 void TracksMarkDirty(void)
 {
@@ -1653,7 +1658,17 @@ static int SelectSubtitleTrack(unsigned int i)
         {
             return -1;
         }
-        TextStreamOff();
+        /* the text stream off as "s-1" does: playbin commits it only in
+         * PLAYING; a switch still waiting is replaced */
+        if (isPlaybin() && !SettledInPlaying())
+        {
+            g_text_switch_deferred = -1;
+        }
+        else
+        {
+            g_text_switch_deferred = -2;
+            TextStreamOff();
+        }
         CcEnable(TRUE);
         g_subtitle_idx = CC_TRACK_ID;
         TracksMarkDirty();
@@ -1717,6 +1732,14 @@ static int SelectSubtitleTrack(unsigned int i)
          * switch waits for PLAYING */
         if (!SettledInPlaying())
         {
+            /* the range check of SelectSubtitleStream now: the answer
+             * must not be sts 0 for a stream that is not there */
+            int n_text = 0;
+            g_object_get(G_OBJECT(g_gst_playbin), "n-text", &n_text, NULL);
+            if ((int)i < 0 || (int)i >= n_text)
+            {
+                return -1;
+            }
             g_text_switch_deferred = (int)i;
             g_subtitle_idx = (int)i;
             return 0;
@@ -1792,6 +1815,14 @@ static int SelectAudioTrack(unsigned int i)
          * commit as with subtitles - not while the sink holds a thread */
         if (!SettledInPlaying())
         {
+            /* the range check of SelectAudioStream now (a7 with 2 tracks
+             * while paused answered sts 0) */
+            int n_audio = 0;
+            g_object_get(G_OBJECT(g_gst_playbin), "n-audio", &n_audio, NULL);
+            if ((int)i < 0 || (int)i >= n_audio)
+            {
+                return -1;
+            }
             g_audio_switch_deferred = (int)i;
             g_audio_idx = (int)i;
             return 0;
@@ -1835,6 +1866,11 @@ void TracksApplyDeferred(void)
         if (0 == SelectSubtitleStream(i) && i >= 0)
         {
             FlushAfterSwitch();
+        }
+        if (i < 0 && g_cc_enabled)
+        {
+            /* the text stream went off for the closed captions */
+            g_subtitle_idx = CC_TRACK_ID;
         }
     }
 }
@@ -2430,6 +2466,12 @@ void TracksRefresh(void)
     {
         TrackLineSend(TRACK_LINE_A_L, TracksListLine('a', g_audio_tracks, g_audio_num), FALSE);
         GetCurrentTrack("current-audio", &g_audio_idx);
+        if (g_audio_wanted_pos >= 0)
+        {
+            /* -i: the position in the list, now that it is known */
+            wanted = backend_track_id_at('a', g_audio_wanted_pos);
+            g_audio_wanted_pos = -1;
+        }
         if (wanted >= 0 && wanted != g_audio_idx)
         {
             backend_set_track('a', wanted);
@@ -2681,6 +2723,8 @@ int backend_set_track(const char type, const int id)
     int ret = -1;
     if ('a' == type)
     {
+        /* a track of its own replaces a position of -i still waiting */
+        g_audio_wanted_pos = -1;
         ret = SelectAudioTrack(id);
     }
     else if ('s' == type && id < 0)
@@ -2688,12 +2732,32 @@ int backend_set_track(const char type, const int id)
         /* off: the closed captions and the pipeline's text stream */
         CcEnable(FALSE);
         CcStreamSelect(FALSE);
-        TextStreamOff();
         g_subtitle_idx = -1;
+        if (isPlaybin() && !SettledInPlaying())
+        {
+            /* "current-text" -1 waits for PLAYING as a switch does
+             * (SelectSubtitleTrack); a switch still waiting is replaced -
+             * it turned the old choice on again in PLAYING */
+            g_text_switch_deferred = -1;
+        }
+        else
+        {
+            g_text_switch_deferred = -2;
+            TextStreamOff();
+        }
         ret = 0;
     }
     else if ('s' == type)
     {
+        int i;
+        for (i = 0; CC_TRACK_ID != id && g_subtitle_tracks && i < g_subtitle_num; ++i)
+        {
+            if (g_subtitle_tracks[i].Id == id && TrackHidden('s', &g_subtitle_tracks[i]))
+            {
+                /* not in s_l (a picture subtitle without -G, XSUB) */
+                return -1;
+            }
+        }
         ret = SelectSubtitleTrack(id);
         if (0 == ret)
         {
@@ -2701,6 +2765,36 @@ int backend_set_track(const char type, const int id)
              * caption decoder */
             CcStreamSelect(IsCcStreamTrack(id));
         }
+    }
+    return ret;
+}
+
+/* -i <n>: the audio track at position n of a_l, as "ai<n>". Before the list
+ * is known (the start) the position is kept and taken by TracksRefresh; until
+ * then it stands in for the id - the DASH pipeline and playbin3 take the
+ * set / stream when they start, the list is in that order there. */
+int backend_set_track_at(const char type, const int pos)
+{
+    int id;
+    int ret;
+    if ('a' != type || pos < 0)
+    {
+        return -1;
+    }
+    id = backend_track_id_at(type, pos);
+    if (id >= 0)
+    {
+        return backend_set_track(type, id);
+    }
+    if (g_audio_num > 0)
+    {
+        /* the list is there, without that position */
+        return -1;
+    }
+    ret = backend_set_track(type, pos);
+    if (0 == ret)
+    {
+        g_audio_wanted_pos = pos;
     }
     return ret;
 }
