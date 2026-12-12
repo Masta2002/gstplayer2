@@ -63,16 +63,18 @@ struct _GstIFDSrc {
   gboolean seekable_fd;
   guint64 size;
 
-  /* poll timeout */
+  /* how long (ms) to wait for a growing file at its end, 0 = do not wait;
+   * set from the application thread: under the object lock */
   guint64 timeout;
 
   gchar *uri;
 
   GstPoll *fdset;
 
-  gulong curoffset; /* current offset in file */
-  gboolean seek_failed;
-  gboolean is_live;
+  guint64 curoffset; /* current offset in file */
+  /* g_atomic_int_*: set from the application thread / by do_seek, read by create */
+  gint seek_failed;
+  gint is_live;
 };
 
 struct _GstIFDSrcClass {

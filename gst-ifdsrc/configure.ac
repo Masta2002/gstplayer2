@@ -2,7 +2,7 @@ dnl required version of autoconf
 AC_PREREQ([2.53])
 
 dnl gst-ifdsrc: the ifd:// source element of gstplayer2 (see ../README.md)
-AC_INIT([gst-ifdsrc],[1.1.2])
+AC_INIT([gst-ifdsrc],[1.1.3])
 
 dnl required versions of gstreamer and plugins-base
 GST_REQUIRED=1.4.5
@@ -20,6 +20,10 @@ AM_MAINTAINER_MODE([enable])
 
 dnl check for tools (compiler etc.)
 AC_PROG_CC
+
+dnl 64-bit off_t on the 32-bit boxes (_FILE_OFFSET_BITS=64 in config.h):
+dnl buffer files grow past 2 GiB
+AC_SYS_LARGEFILE
 
 dnl required version of libtool
 LT_PREREQ([2.2.6])

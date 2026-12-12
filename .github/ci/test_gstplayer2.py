@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10044
+VERSION = 10045
 FAILED = []
 
 
@@ -773,6 +773,47 @@ def test_controls(tmp, base):
               run.dump())
 
 
+def test_commands(tmp, base):
+    # invalid commands: no seek to 0 for "gf" without a number, no nan in a
+    # line, f0 as f1, a switch to a track that is not there refused also
+    # while paused (the switch waits for PLAYING there)
+    print('invalid commands: gf, gfnan, gfinf, f, f0, paused a7')
+    run = Run([os.path.join(MEDIA, 'chapters.mkv')] + SYNC_SINKS, timeout=30,
+              commands=[(1.5, 'gf'), (0.2, 'gfnan'), (0.2, 'gfinf'), (0.2, 'f'), (0.2, 'f0'), (0.3, 'j'),
+                        (0.2, 'p'), (0.5, 'a7'), (0.2, 'c'), (0.3, 'q')])
+    common_checks('commands', run, expect_eos=False)
+    check('commands: no seek for gf / gfnan / gfinf', not run.events('PLAYBACK_SEEK_ABS'),
+          repr(run.events('PLAYBACK_SEEK_ABS')))
+    check('commands: no nan / inf in a line',
+          not [line for line in run.lines if any(v in line for v in (':nan', ':-nan', ':inf', ':-inf'))], run.dump())
+    ffwd = run.events('PLAYBACK_FASTFORWARD')
+    check('commands: f without a number unanswered, f0 as f1', [f.get('speed') for f in ffwd] == [1], repr(ffwd))
+    js = [j.get('ms', 0) for j in run.events('J')]
+    check('commands: still playing on (no jump to 0)', bool(js) and js[-1] >= 1500, repr(js) + '\n' + run.dump())
+    check('commands: a7 while paused refused', {'id': 7, 'sts': -1} in run.events('a_s'), repr(run.events('a_s')))
+
+    # -i <n>: the position in a_l (as "ai<n>"), as E2iPlayer passes it
+    print('-i 1: the second audio track of a TS')
+    run = Run([os.path.join(MEDIA, 'two_audio.ts'), '-i', '1'] + SYNC_SINKS, timeout=30,
+              commands=[(2, 'ac'), (0.3, 'q')])
+    common_checks('i-pos', run, expect_eos=False)
+    check('i-pos: one a_s answer for -i', run.events('a_s') == [{'id': 1, 'sts': 0}], repr(run.events('a_s')))
+    check('i-pos: the second track plays', any(a.get('id') == 1 for a in run.events('a_c')),
+          repr(run.events('a_c')) + '\n' + run.dump())
+
+    # l on a live stream (no length): answered with 0 once it is open -
+    # ServiceApp asks every 0.5 s until it gets one
+    print('l on a live TS (unknown length)')
+    LIVE_SERVES[0], LIVE_SERVES[1] = 0, 3
+    run = Run([base + '/live/stream.ts'] + SYNC_SINKS, timeout=30,
+              commands=[(2, 'l'), (0.3, 'l'), (0.3, 'l'), (0.3, 'l'), (0.3, 'q')])
+    lengths = run.events('PLAYBACK_LENGTH')
+    check('live-l: no invalid JSON lines', not run.bad_json, repr(run.bad_json[:3]))
+    check('live-l: opened', any(o.get('sts') == 0 for o in run.events('PLAYBACK_OPEN')), run.dump())
+    check('live-l: every l answered', len(lengths) >= 4 and all(e.get('sts') == 0 for e in lengths),
+          repr(lengths) + '\n' + run.dump())
+
+
 def test_log(tmp):
     # 10029: --log copies the JSON lines into a file (with the time) and
     # takes GStreamer's debug output; the front end still gets every line
@@ -913,6 +954,7 @@ def main():
     test_mpd_in_query(tmp, base)
     test_playbin3(tmp, base)
     test_controls(tmp, base)
+    test_commands(tmp, base)
     test_cenc(tmp)
     test_hls_cenc(tmp, base)
     test_log(tmp)
