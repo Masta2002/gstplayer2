@@ -35,11 +35,21 @@ typedef struct
     gboolean subsamples;        /* entries carry a subsample map */
 } CencTrack_t;
 
+/* the tables of one qtdemux (-x: one for the video, one for the audio) */
+typedef struct
+{
+    gconstpointer key;          /* the qtdemux, only compared */
+    GWeakRef demux;
+    gchar *upstream;            /* its stream-id up to the last '/', once known */
+    GPtrArray *tracks;          /* CencTrack_t*, of its moov; NULL before */
+} MoovSet_t;
+
 static GMutex g_lock;
-static GPtrArray *g_tracks;     /* CencTrack_t*, of the last moov read */
+static GPtrArray *g_sets;       /* MoovSet_t*, the newest last */
 
 typedef struct
 {
+    gconstpointer key;          /* the qtdemux */
     guint64 nextTop;            /* offset of the next top level box */
     guint64 moovAt;
     guint64 moovSize;
@@ -67,6 +77,18 @@ static void TrackFree(gpointer p)
     g_free(t->auxLen);
     g_free(t->aux);
     g_free(t);
+}
+
+static void SetFree(gpointer p)
+{
+    MoovSet_t *s = p;
+    g_weak_ref_clear(&s->demux);
+    g_free(s->upstream);
+    if (s->tracks)
+    {
+        g_ptr_array_unref(s->tracks);
+    }
+    g_free(s);
 }
 
 /* the child box TYPE in [p, end): its body and length, FALSE without one */
@@ -192,10 +214,10 @@ static gboolean Scheme(CencTrack_t *t, const guint8 *stbl, gsize stblLen)
 /* the decode time and size of every sample (stts, stsz) */
 static gboolean Samples(CencTrack_t *t, const guint8 *stbl, gsize stblLen, guint32 timescale)
 {
-    const guint8 *b;
-    gsize l, i;
+    const guint8 *b, *ts;
+    gsize l, tl, i;
     guint32 fixed, entries;
-    guint64 dts = 0;
+    guint64 dts = 0, sum = 0;
     guint k = 0;
     if (!Child(stbl, stbl + stblLen, FOURCC('s', 't', 's', 'z'), &b, &l) || l < 12)
     {
@@ -207,17 +229,33 @@ static gboolean Samples(CencTrack_t *t, const guint8 *stbl, gsize stblLen, guint
     {
         return FALSE;
     }
-    t->size = g_new(guint32, t->n);
-    t->dtsNs = g_new0(guint64, t->n);
+    /* stts has to give a time to as many samples: checked before the tables
+     * are made (with a fixed size stsz alone names any count) */
+    if (!Child(stbl, stbl + stblLen, FOURCC('s', 't', 't', 's'), &ts, &tl) || tl < 8)
+    {
+        return FALSE;
+    }
+    entries = Be32(ts + 4);
+    for (i = 0; i < entries && 8 + (i + 1) * 8 <= tl && sum < t->n; ++i)
+    {
+        sum += Be32(ts + 8 + i * 8);
+    }
+    if (sum < t->n)
+    {
+        return FALSE;
+    }
+    t->size = g_try_new(guint32, t->n);
+    t->dtsNs = g_try_new0(guint64, t->n);
+    if (!t->size || !t->dtsNs)
+    {
+        return FALSE;
+    }
     for (i = 0; i < t->n; ++i)
     {
         t->size[i] = fixed ? fixed : Be32(b + 12 + i * 4);
     }
-    if (!Child(stbl, stbl + stblLen, FOURCC('s', 't', 't', 's'), &b, &l) || l < 8)
-    {
-        return FALSE;
-    }
-    entries = Be32(b + 4);
+    b = ts;
+    l = tl;
     for (i = 0; i < entries && 8 + (i + 1) * 8 <= l && k < t->n; ++i)
     {
         guint32 count = Be32(b + 8 + i * 8), delta = Be32(b + 12 + i * 8), c;
@@ -281,7 +319,7 @@ static gboolean Aux(CencTrack_t *t, const guint8 *stbl, gsize stblLen, const gui
         {
             skipO = 8;
         }
-        if (zl < 9 + skipZ || ol < 12 + skipO)
+        if (zl < 9 + skipZ || ol < (o[0] ? 16U : 12U) + skipO)
         {
             return FALSE;
         }
@@ -308,8 +346,19 @@ static gboolean Aux(CencTrack_t *t, const guint8 *stbl, gsize stblLen, const gui
         left = moovLen - (gsize)(off - moovAt);
         t->subsamples = (sizes ? sizes[0] : fixedSize) > t->ivSize;
     }
-    t->auxOff = g_new(guint32, t->n);
-    t->auxLen = g_new(guint32, t->n);
+    /* every entry has bytes in the box: N cannot be more than it holds */
+    if ((fixedSize && (guint64)t->n * fixedSize > left) ||
+        (!sizes && !fixedSize && (t->ivSize || t->subsamples) &&
+         t->n > left / (t->ivSize + (t->subsamples ? 2U : 0U))))
+    {
+        return FALSE;
+    }
+    t->auxOff = g_try_new(guint32, t->n);
+    t->auxLen = g_try_new(guint32, t->n);
+    if (!t->auxOff || !t->auxLen)
+    {
+        return FALSE;
+    }
     {
         gsize at = 0;
         for (i = 0; i < t->n; ++i)
@@ -368,8 +417,9 @@ fail:
 }
 
 /* the moov body: its tracks with CENC info */
-static void MoovParse(const guint8 *moov, gsize len, guint64 moovAt)
+static void MoovParse(gconstpointer key, const guint8 *moov, gsize len, guint64 moovAt)
 {
+    guint i;
     GPtrArray *tracks = g_ptr_array_new_with_free_func(TrackFree);
     const guint8 *p = moov + (1 == Be32(moov) ? 16 : 8), *end = moov + len;
     while (end - p >= 8)
@@ -392,32 +442,45 @@ static void MoovParse(const guint8 *moov, gsize len, guint64 moovAt)
         p = body + blen;
     }
     g_mutex_lock(&g_lock);
-    if (g_tracks)
+    for (i = g_sets ? g_sets->len : 0; i-- > 0;)
     {
-        g_ptr_array_unref(g_tracks);
+        MoovSet_t *s = g_ptr_array_index(g_sets, i);
+        if (s->key == key)
+        {
+            GPtrArray *old = s->tracks;
+            s->tracks = tracks;
+            tracks = old;
+            break;
+        }
     }
-    g_tracks = tracks;
     g_mutex_unlock(&g_lock);
+    if (tracks)
+    {
+        g_ptr_array_unref(tracks); /* the old ones, or its qtdemux is gone */
+    }
 }
 
-/* data at file offset OFF: top level boxes followed, the moov collected */
+/* data at file offset OFF: top level boxes followed, the moov collected.
+ * Offsets compared as distances: a 64 bit box size must not wrap them */
 static void MoovData(MoovWatch_t *w, guint64 off, const guint8 *data, gsize len)
 {
-    while (!w->moov && w->nextTop >= off && w->nextTop + 8 <= off + len)
+    while (!w->moov && w->nextTop >= off && w->nextTop - off <= len && len - (gsize)(w->nextTop - off) >= 8)
     {
         const guint8 *h = data + (w->nextTop - off);
         guint64 size = Be32(h);
+        guint64 hdr = 8;
         if (1 == size)
         {
-            if (w->nextTop + 16 > off + len)
+            if (len - (gsize)(w->nextTop - off) < 16)
             {
                 return;
             }
             size = Be64(h + 8);
+            hdr = 16;
         }
         if (FOURCC('m', 'o', 'o', 'v') == Be32(h + 4))
         {
-            if (size < 16 || size > MOOV_MAX)
+            if (size < 16 || size > MOOV_MAX || size > G_MAXUINT64 - w->nextTop)
             {
                 w->done = TRUE;
                 return;
@@ -427,7 +490,7 @@ static void MoovData(MoovWatch_t *w, guint64 off, const guint8 *data, gsize len)
             w->moov = g_byte_array_sized_new((guint)size);
             break;
         }
-        if (size < 8)
+        if (size < hdr || size > G_MAXUINT64 - w->nextTop)
         {
             w->done = TRUE; /* to the end of the file, or broken */
             return;
@@ -437,7 +500,7 @@ static void MoovData(MoovWatch_t *w, guint64 off, const guint8 *data, gsize len)
     if (w->moov)
     {
         guint64 have = w->moovAt + w->moov->len;
-        if (have >= off && have < off + len)
+        if (have >= off && have - off < len)
         {
             gsize from = (gsize)(have - off);
             gsize n = (gsize)MIN((guint64)(len - from), w->moovSize - w->moov->len);
@@ -445,7 +508,7 @@ static void MoovData(MoovWatch_t *w, guint64 off, const guint8 *data, gsize len)
         }
         if (w->moov->len == w->moovSize)
         {
-            MoovParse(w->moov->data, w->moov->len, w->moovAt);
+            MoovParse(w->key, w->moov->data, w->moov->len, w->moovAt);
             g_byte_array_unref(w->moov);
             w->moov = NULL;
             w->done = TRUE;
@@ -491,42 +554,134 @@ static void WatchFree(gpointer p)
     g_free(w);
 }
 
-/* a qtdemux was added: only with keys, the tables of the stream before go */
+/* a qtdemux was added: only with keys, the tables of qtdemux gone go */
 void CencMoovWatch(GstElement *qtdemux)
 {
     g_autoptr(GstPad) sink = NULL;
+    MoovSet_t *set;
+    MoovWatch_t *w;
+    guint i;
     if (!CencHaveKeys())
     {
         return;
     }
+    set = g_new0(MoovSet_t, 1);
+    set->key = qtdemux;
+    g_weak_ref_init(&set->demux, qtdemux);
     g_mutex_lock(&g_lock);
-    if (g_tracks)
+    if (!g_sets)
     {
-        g_ptr_array_unref(g_tracks);
-        g_tracks = NULL;
+        g_sets = g_ptr_array_new_with_free_func(SetFree);
     }
+    for (i = g_sets->len; i-- > 0;)
+    {
+        GObject *d = g_weak_ref_get(&((MoovSet_t *)g_ptr_array_index(g_sets, i))->demux);
+        if (d)
+        {
+            g_object_unref(d);
+        }
+        else
+        {
+            g_ptr_array_remove_index(g_sets, i);
+        }
+    }
+    g_ptr_array_add(g_sets, set);
     g_mutex_unlock(&g_lock);
     sink = gst_element_get_static_pad(qtdemux, "sink");
     if (sink)
     {
+        w = g_new0(MoovWatch_t, 1);
+        w->key = qtdemux;
         gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_PULL | GST_PAD_PROBE_TYPE_PUSH,
-                          MoovProbe, g_new0(MoovWatch_t, 1), WatchFree);
+                          MoovProbe, w, WatchFree);
     }
+}
+
+/* the stream-id of a qtdemux output without its "/<track>": what its
+ * streams have in common */
+static gboolean PadUpstream(G_GNUC_UNUSED GstElement *element, GstPad *pad, gpointer data)
+{
+    gchar **up = data;
+    g_autofree gchar *id = gst_pad_get_stream_id(pad);
+    const gchar *slash = id ? strrchr(id, '/') : NULL;
+    if (slash)
+    {
+        *up = g_strndup(id, (gsize)(slash - id));
+    }
+    return NULL == *up;
+}
+
+static gboolean HasTrack(const GPtrArray *tracks, guint trackId)
+{
+    guint i;
+    for (i = 0; tracks && i < tracks->len; ++i)
+    {
+        if (((const CencTrack_t *)g_ptr_array_index(tracks, i))->trackId == trackId)
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* the tables for a stream: with more than one qtdemux the one whose
+ * stream-ids start with UPSTREAM, else the newest with the track (g_lock) */
+static const GPtrArray *SetTracks(const gchar *upstream, guint trackId)
+{
+    guint i;
+    if (!g_sets)
+    {
+        return NULL;
+    }
+    for (i = g_sets->len; upstream && g_sets->len > 1 && i-- > 0;)
+    {
+        MoovSet_t *s = g_ptr_array_index(g_sets, i);
+        if (!s->tracks)
+        {
+            continue;
+        }
+        if (!s->upstream)
+        {
+            GstElement *d = g_weak_ref_get(&s->demux);
+            if (d)
+            {
+                gst_element_foreach_src_pad(d, PadUpstream, &s->upstream);
+                gst_object_unref(d);
+            }
+        }
+        if (s->upstream && !strcmp(s->upstream, upstream))
+        {
+            return s->tracks;
+        }
+    }
+    for (i = g_sets->len; i-- > 0;)
+    {
+        MoovSet_t *s = g_ptr_array_index(g_sets, i);
+        if (HasTrack(s->tracks, trackId))
+        {
+            return s->tracks;
+        }
+    }
+    return NULL;
 }
 
 /*
  * The encryption of a sample of track TRACK_ID with decode time DTS and
- * SIZE: KID, IV, scheme and (with subsamples) the map, copied out. HINT: the
- * index after the last sample found. FALSE when the moov had none for it.
+ * SIZE: KID, IV, scheme and (with subsamples) the map, copied out. UPSTREAM:
+ * the stream-id up to its "/<track>" (NULL unknown). HINT: the index after
+ * the last sample found. FALSE when the moov had none for it.
  */
-gboolean CencMoovSample(guint trackId, GstClockTime dts, gsize size, guint *hint, CencMoovSample_t *out)
+gboolean CencMoovSample(const gchar *upstream, guint trackId, GstClockTime dts, gsize size, guint *hint,
+                        CencMoovSample_t *out)
 {
     gboolean found = FALSE;
+    const GPtrArray *tracks;
     guint i;
     g_mutex_lock(&g_lock);
-    for (i = 0; g_tracks && i < g_tracks->len && !found; ++i)
+    tracks = SetTracks(upstream, trackId);
+    for (i = 0; tracks && i < tracks->len && !found; ++i)
     {
-        const CencTrack_t *t = g_ptr_array_index(g_tracks, i);
+        const CencTrack_t *t = g_ptr_array_index(tracks, i);
         guint idx = G_MAXUINT, lo = 0, hi, k;
         if (t->trackId != trackId)
         {

@@ -28,7 +28,8 @@ typedef struct
 } CencKey_t;
 
 static CencKey_t g_keys[CENC_MAX_KEYS];
-static int g_nkeys = 0;
+static gint g_nkeys = 0;          /* atomic: a slot is filled before it counts */
+static gboolean g_keys_full_said;
 
 /* the systems whose PSSH a ClearKey stream may carry (ClearKey, W3C common,
  * Widevine, PlayReady): the keys come from --key, whatever system the
@@ -53,6 +54,7 @@ typedef struct
     gboolean noInfoReported;
     int debugLeft;            /* GSTPLAYER2_CENC_DEBUG: samples still to show */
     guint trackId;            /* MP4 track (the stream-id ends in it), 0 none */
+    gchar *upstream;          /* the stream-id before "/<track>", NULL none */
     guint moovHint;           /* cencmoov.c: index after the last sample */
 } Gst2CencDec;
 
@@ -148,11 +150,21 @@ gboolean CencAddKey(const char *arg)
     const char *colon = arg ? strchr(arg, ':') : NULL;
     guint8 key[16];
     CencKey_t *k;
-    if (!arg || g_nkeys >= CENC_MAX_KEYS)
+    gint n = g_atomic_int_get(&g_nkeys);
+    if (!arg)
     {
         return FALSE;
     }
-    k = &g_keys[g_nkeys];
+    if (n >= CENC_MAX_KEYS)
+    {
+        if (!g_keys_full_said)
+        {
+            g_keys_full_said = TRUE;
+            fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"CENC: %d keys already, more are not taken\"}}\n", CENC_MAX_KEYS);
+        }
+        return FALSE;
+    }
+    k = &g_keys[n];
     memset(k, 0, sizeof(*k));
     if (colon)
     {
@@ -170,14 +182,15 @@ gboolean CencAddKey(const char *arg)
         k->anyKid = TRUE;
     }
     aes128_init(&k->aes, key);
-    ++g_nkeys;
+    /* the streaming threads read the table without a lock */
+    g_atomic_int_set(&g_nkeys, n + 1);
     return TRUE;
 }
 
 static const Aes128_t *FindKey(const guint8 *kid)
 {
-    int i;
-    for (i = 0; i < g_nkeys; ++i)
+    gint i, n = g_atomic_int_get(&g_nkeys);
+    for (i = 0; i < n; ++i)
     {
         if ((kid && !memcmp(g_keys[i].kid, kid, 16)) || g_keys[i].anyKid)
         {
@@ -185,7 +198,7 @@ static const Aes128_t *FindKey(const guint8 *kid)
         }
     }
     /* one key and the stream names another KID (or none): try it */
-    return (1 == g_nkeys) ? &g_keys[0].aes : NULL;
+    return (1 == n) ? &g_keys[0].aes : NULL;
 }
 
 static void CtrIncrement(guint8 ctr[16])
@@ -299,7 +312,7 @@ static GstFlowReturn MoovDecrypt(Gst2CencDec *self, GstBuffer *buf)
     CencMoovSample_t s;
     const Aes128_t *aes;
     GstMapInfo map;
-    if (!self->trackId || !CencMoovSample(self->trackId, GST_BUFFER_DTS_OR_PTS(buf), gst_buffer_get_size(buf),
+    if (!self->trackId || !CencMoovSample(self->upstream, self->trackId, GST_BUFFER_DTS_OR_PTS(buf), gst_buffer_get_size(buf),
                                           &self->moovHint, &s))
     {
         if (!self->noInfoReported)
@@ -484,19 +497,28 @@ static gboolean gst2_cenc_dec_sink_event(GstBaseTransform *base, GstEvent *event
         slash = id ? strrchr(id, '/') : NULL;
         self->trackId = 0;
         self->moovHint = 0;
+        g_clear_pointer(&self->upstream, g_free);
         if (slash && g_ascii_isdigit(slash[1]))
         {
             guint64 v = g_ascii_strtoull(slash + 1, NULL, 10);
             self->trackId = v <= G_MAXUINT ? (guint)v : 0;
+            self->upstream = g_strndup(id, (gsize)(slash - id));
         }
     }
     return GST_BASE_TRANSFORM_CLASS(gst2_cenc_dec_parent_class)->sink_event(base, event);
+}
+
+static void gst2_cenc_dec_finalize(GObject *object)
+{
+    g_free(((Gst2CencDec *)object)->upstream);
+    G_OBJECT_CLASS(gst2_cenc_dec_parent_class)->finalize(object);
 }
 
 static void gst2_cenc_dec_class_init(Gst2CencDecClass *klass)
 {
     GstElementClass *element_class = GST_ELEMENT_CLASS(klass);
     GstBaseTransformClass *bt = GST_BASE_TRANSFORM_CLASS(klass);
+    G_OBJECT_CLASS(klass)->finalize = gst2_cenc_dec_finalize;
     gst_element_class_add_static_pad_template(element_class, &sink_template);
     gst_element_class_add_static_pad_template(element_class, &src_template);
     gst_element_class_set_static_metadata(element_class, "gstplayer2 CENC decryptor", GST_ELEMENT_FACTORY_KLASS_DECRYPTOR,
@@ -518,14 +540,14 @@ static void gst2_cenc_dec_init(Gst2CencDec *self)
 
 gboolean CencHaveKeys(void)
 {
-    return g_nkeys > 0;
+    return g_atomic_int_get(&g_nkeys) > 0;
 }
 
 /* after gst_init, only with keys: decodebin then plugs it for CENC */
 gboolean CencRegister(void)
 {
     g_autoptr(GstElementFactory) known = NULL;
-    if (0 == g_nkeys)
+    if (0 == g_atomic_int_get(&g_nkeys))
     {
         return FALSE;
     }

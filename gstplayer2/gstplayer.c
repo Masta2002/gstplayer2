@@ -19,6 +19,7 @@
  */
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -40,7 +41,9 @@ static void SigHandler (int signum)
    /* only async-signal-safe calls: the signal can interrupt the main thread
     * inside a GStreamer call that holds a lock a stop would wait for */
    static const char msg[] = "{\"PLAYBACK_STOP\":{\"sts\":0, \"ctrl-c\":1}}\n";
-   ssize_t ret = write(g_log_err_fd, msg, sizeof(msg) - 1);
+   ssize_t ret;
+   LogDrainPipe(); /* --log: the lines before it first */
+   ret = write(g_log_err_fd, msg, sizeof(msg) - 1);
    LogRingWrite("gstplayer2: the last lines, ended by SIGINT\n");
    (void)signum;
    (void)ret;
@@ -55,7 +58,9 @@ static void AbortHandler(int signum)
    static const char msg[] = "{\"GST_ERROR\":{\"msg\":\"GStreamer aborted (an assertion in a plugin)\",\"code\":0,"
                              "\"domain\":\"core\",\"src\":\"\",\"http\":0,\"fatal\":1}}\n"
                              "{\"PLAYBACK_STOP\":{\"sts\":-1, \"abort\":1}}\n";
-   ssize_t ret = write(g_log_err_fd, msg, sizeof(msg) - 1);
+   ssize_t ret;
+   LogDrainPipe();
+   ret = write(g_log_err_fd, msg, sizeof(msg) - 1);
    LogRingWrite("gstplayer2: the last lines, ended by an assertion in GStreamer (SIGABRT)\n");
    (void)signum;
    (void)ret;
@@ -107,11 +112,49 @@ static void LogFactory(GString *out, const char *name)
     gst_object_unref(f);
 }
 
+/* a URL for the start summary: scheme://host[:port]/.../<last path element>,
+ * no user info, no query - Xtream URLs carry the account in the path
+ * (/live/USER/PASS/1.ts), the last lines get posted in forums */
+static void LogUrl(GString *out, const char *url)
+{
+    const char *scheme_end = strstr(url, "://");
+    const char *auth = scheme_end + 3;
+    size_t auth_len;
+    const char *path;
+    size_t path_len;
+    const char *last;
+    const char *p;
+
+    /* user:pass@: up to the last '@' before the query - a password may
+     * hold a '/' ("user:pa/ss@host") */
+    for (p = auth; *p && '?' != *p; ++p)
+    {
+        if ('@' == *p)
+        {
+            auth = p + 1;
+        }
+    }
+    auth_len = strcspn(auth, "/?#");
+    path = auth + auth_len;
+    path_len = strcspn(path, "?#");
+    last = path;
+    for (p = path; p < path + path_len; ++p)
+    {
+        if ('/' == *p)
+        {
+            last = p;
+        }
+    }
+    g_string_append_printf(out, " %.*s://%.*s%s%.*s", (int)(scheme_end - url), url, (int)(path - auth), auth,
+                           (last > path) ? "/..." : "", (int)(path + path_len - last), last);
+}
+
 /* One line at the start: player and GStreamer version, box, audio output
  * mode, the elements that decide how a stream plays, the GSTPLAYER2_* /
- * GST_* environment and the arguments (options as they are, URLs without
- * their query, other values as "..." - headers, cookies and keys stay
- * out). In the last lines always, printed with -L LOG_TIME. */
+ * GST_* environment and the arguments (options as they are, URLs as
+ * scheme://host/.../<last path element>, header names without their value,
+ * other values as "..." - cookies and keys stay out). In the last lines
+ * always, printed with -L LOG_TIME. */
 static void LogStartSummary(int argc, char *argv[], int ver, int pb3)
 {
     extern char **environ;
@@ -156,9 +199,14 @@ static void LogStartSummary(int argc, char *argv[], int ver, int pb3)
         {
             g_string_append_printf(line, " %.*s", (int)strcspn(arg, "="), arg);
         }
+        else if (i > 1 && 0 == strcmp(argv[i - 1], "-H"))
+        {
+            /* a header: its name (a Referer / Cookie value stays out) */
+            g_string_append_printf(line, " %.*s=...", (int)strcspn(arg, "="), arg);
+        }
         else if (strstr(arg, "://"))
         {
-            g_string_append_printf(line, " %.*s", (int)strcspn(arg, "?#"), arg);
+            LogUrl(line, arg);
         }
         else if ('/' == arg[0])
         {
@@ -190,7 +238,8 @@ static void LogStatusTick(void)
 }
 
 /* wait for a command on stdin or a message on the bus (the bus sync handler
- * writes to g_pfd): 1 = stdin, 2 = bus, 0 = timeout / interrupted */
+ * writes to g_pfd): 1 = stdin, 2 = bus, 0 = timeout / interrupted, -1 =
+ * stdin unusable (POLLERR / POLLNVAL: as EOF) */
 static int WaitForCommand(void)
 {
     struct pollfd fds[2] = {
@@ -217,7 +266,103 @@ static int WaitForCommand(void)
     {
         return 1;
     }
+    if (fds[0].revents & (POLLERR | POLLNVAL))
+    {
+        return -1;
+    }
     return 0;
+}
+
+/* one command line from stdin (non-blocking): 1 = a line in line (without
+ * the '\n'), 0 = none complete yet, -1 = EOF or a read error (EIO, EBADF).
+ * The bytes are collected until the '\n': a command written in two pieces
+ * stays one (fgets on a non-blocking stdin gave the first piece on EAGAIN),
+ * a line longer than the buffer is dropped whole. A last line without '\n'
+ * before EOF still counts. */
+static int ReadCommandLine(char *line, size_t size)
+{
+    static char acc[1024];
+    static size_t len = 0;
+    static gboolean skipping = FALSE; /* the rest of an overlong line */
+    static gboolean ended = FALSE;
+
+    for (;;)
+    {
+        char *nl = memchr(acc, '\n', len);
+        ssize_t r;
+        if (nl)
+        {
+            size_t n = (size_t)(nl - acc);
+            gboolean drop = skipping || n >= size;
+            if (!drop)
+            {
+                memcpy(line, acc, n);
+                line[n] = '\0';
+            }
+            skipping = FALSE;
+            len -= n + 1;
+            memmove(acc, nl + 1, len);
+            if (drop)
+            {
+                continue;
+            }
+            return 1;
+        }
+        if (ended)
+        {
+            if (len > 0 && !skipping && len < size)
+            {
+                memcpy(line, acc, len);
+                line[len] = '\0';
+                len = 0;
+                return 1;
+            }
+            len = 0;
+            return -1;
+        }
+        if (len == sizeof(acc))
+        {
+            /* no '\n' in 1024 bytes: no command of ours, dropped up to
+             * its end */
+            len = 0;
+            skipping = TRUE;
+        }
+        r = read(STDIN_FILENO, acc + len, sizeof(acc) - len);
+        if (r > 0)
+        {
+            len += (size_t)r;
+            continue;
+        }
+        if (r < 0 && EINTR == errno)
+        {
+            continue;
+        }
+        if (r < 0 && (EAGAIN == errno || EWOULDBLOCK == errno))
+        {
+            return 0;
+        }
+        /* 0: EOF; EIO, EBADF: as EOF (it looped at 100 % CPU) */
+        ended = TRUE;
+    }
+}
+
+/* fd 0..2 closed at the start: /dev/null on them, before any other fd is
+ * made - the wake pipe got fd 0 and was taken for stdin */
+static void GuardStdFds(void)
+{
+    int fd;
+    for (fd = 0; fd <= 2; ++fd)
+    {
+        if (fcntl(fd, F_GETFD) < 0 && EBADF == errno)
+        {
+            /* the lowest free fd: this one, the ones below are open */
+            int n = open("/dev/null", (0 == fd) ? O_RDONLY : O_WRONLY);
+            if (n >= 0 && n != fd)
+            {
+                close(n);
+            }
+        }
+    }
 }
 
 static void InitInOut(void)
@@ -230,7 +375,7 @@ static void InitInOut(void)
     setvbuf(stderr, buff_stderr, _IOLBF, sizeof(buff_stderr));
     setvbuf(stdout, buff_stdout, _IOLBF, sizeof(buff_stdout));
 
-    /* fgets must not block (stdin->_fileno was a glibc internal) */
+    /* the command reads must not block (ReadCommandLine) */
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
 
@@ -377,6 +522,7 @@ static int RunCommandLoop(const char *fileArg)
     char argvBuff[1024] = { 0 };
     int commandRetVal = 0;   /* backend_play() said 0 */
     int retCode = 0;
+    gboolean stdinGone = FALSE;
 
     gboolean quit = FALSE;
     while(backend_get_playback_info()->isPlaying)
@@ -384,10 +530,11 @@ static int RunCommandLoop(const char *fileArg)
         backend_gst_poll();
         LogStatusTick();
 
-        /* We made fgets non blocking, so it will return immediately when there is nothing to read */
-        if( NULL == fgets(argvBuff, sizeof(argvBuff)-1 , stdin) )
+        /* stdin is non-blocking: returns at once when no line is complete */
+        int got = ReadCommandLine(argvBuff, sizeof(argvBuff));
+        if (got <= 0)
         {
-            if (feof(stdin))
+            if (got < 0 || stdinGone)
             {
                 /* the front end is gone (stdin closed): stop like on "q";
                  * poll() would report stdin readable forever */
@@ -402,8 +549,9 @@ static int RunCommandLoop(const char *fileArg)
                 break;
             }
             /* wait for a command or a gst message, at most
-             * backend_poll_interval_ms() */
-            WaitForCommand();
+             * backend_poll_interval_ms(); POLLERR / POLLNVAL on stdin
+             * ends it as EOF on the next turn */
+            stdinGone = (WaitForCommand() < 0);
             continue;
         }
 
@@ -419,6 +567,12 @@ static int RunCommandLoop(const char *fileArg)
         case 's':
         {
             HandleTracks(argvBuff);
+            break;
+        }
+        case 'i':
+        {
+            /* as exteplayer3: the state on request */
+            backend_send_playback_info();
             break;
         }
         case 'q':
@@ -455,7 +609,11 @@ static int RunCommandLoop(const char *fileArg)
         {
             /* slow motion m<N>: 1/N of the speed */
             int ratio = 0;
-            sscanf(argvBuff+1, "%d", &ratio);
+            /* without a number: no command (as every other invalid one) */
+            if (1 != sscanf(argvBuff+1, "%d", &ratio))
+            {
+                break;
+            }
             commandRetVal = (ratio > 1) ? backend_set_speed(1.0f / (float)ratio) : backend_set_speed(1.0f);
             fprintf(stderr, "{\"PLAYBACK_SLOWMOTION\":{\"speed\":%d, \"sts\":%d}}\n", ratio, commandRetVal);
             break;
@@ -463,7 +621,16 @@ static int RunCommandLoop(const char *fileArg)
         case 'f':
         {
             int speed = 0;
-            sscanf(argvBuff+1, "%d", &speed);
+            if (1 != sscanf(argvBuff+1, "%d", &speed))
+            {
+                break;
+            }
+            if (0 == speed)
+            {
+                /* f0 as f1, normal speed (a rate 0 seek is refused by
+                 * GStreamer with a critical) */
+                speed = 1;
+            }
 
             commandRetVal = backend_set_speed(speed);
             fprintf(stderr, "{\"PLAYBACK_FASTFORWARD\":{\"speed\":%d, \"sts\":%d}}\n", speed, commandRetVal);
@@ -473,7 +640,10 @@ static int RunCommandLoop(const char *fileArg)
         {
             /* rewind b<N>: N times backwards (it fell through to "g") */
             int speed = 0;
-            sscanf(argvBuff+1, "%d", &speed);
+            if (1 != sscanf(argvBuff+1, "%d", &speed))
+            {
+                break;
+            }
             if (speed < 0)
             {
                 speed = -speed;
@@ -492,8 +662,13 @@ static int RunCommandLoop(const char *fileArg)
             /* a - like c, the keyframe at or after the position ("seekms") */
             unsigned char after = ('a' == argvBuff[1]) ? 1 : 0;
 
-            /* seconds with a fraction (gf123.456), "seekms" */
-            sscanf(argvBuff+2, "%lf", &gotoPos);
+            /* seconds with a fraction (gf123.456), "seekms"; without a
+             * number no seek to 0, no nan / inf ("sec":nan is no JSON) and
+             * nothing beyond 10^9 s (the cast to ms) */
+            if (1 != sscanf(argvBuff+2, "%lf", &gotoPos) || !isfinite(gotoPos) || gotoPos > 1e9 || gotoPos < -1e9)
+            {
+                break;
+            }
             if(0 <= gotoPos || force)
             {
                 commandRetVal = backend_query_duration(&length);
@@ -533,7 +708,10 @@ static int RunCommandLoop(const char *fileArg)
             int64_t currentMSec = 0;
             unsigned char force = ('f' == argvBuff[1]) ? 1 : 0; // f - force, c - check
 
-            sscanf(argvBuff+2, "%d", &seek);
+            if (1 != sscanf(argvBuff+2, "%d", &seek))
+            {
+                break;
+            }
 
             commandRetVal = backend_query_position(&currentMSec);
             if(0 == commandRetVal)
@@ -550,7 +728,8 @@ static int RunCommandLoop(const char *fileArg)
                 lengthInt = (int)length;
                 if(10 <= lengthInt || force )
                 {
-                    int ergSec = CurrentSec + seek;
+                    /* in 64 bits: kc2147483647 overflowed an int */
+                    gint64 ergSec = (gint64)CurrentSec + seek;
                     if(!force && 0 > ergSec)
                     {
                         seconds = 0; /* jump to start position */
@@ -567,7 +746,7 @@ static int RunCommandLoop(const char *fileArg)
                     }
                     else
                     {
-                        seconds = ergSec;
+                        seconds = (double)ergSec;
                     }
                     commandRetVal = backend_seek_absolute(seconds);
                     fprintf(stderr, "{\"PLAYBACK_SEEK\":{\"sec\":%lf, \"sts\":%d}}\n", seconds, commandRetVal);
@@ -578,13 +757,20 @@ static int RunCommandLoop(const char *fileArg)
         case 'l':
         {
             /* the length on request, as exteplayer3 (E2iPlayer asks every
-             * second: a growing ifd:// file, a live window); only a known
-             * one - an unknown length in the preroll is no 0 */
+             * second: a growing ifd:// file, a live window); before the
+             * open no answer - an unknown length in the preroll is no 0 -,
+             * after it 0 for an unknown one (live): ServiceApp asks every
+             * 0.5 s until it gets a 0. A failed query (a reseek, restart
+             * or preroll) is no 0: the length sent last, if any */
             double length = 0;
             commandRetVal = backend_query_duration(&length);
-            if (0 == commandRetVal && length > 0)
+            if (0 != commandRetVal && backend_is_opened() && 0 == backend_last_length(&length))
             {
-                fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":%d}}\n", length, commandRetVal);
+                commandRetVal = 0;
+            }
+            if (0 == commandRetVal && (length > 0 || backend_is_opened()))
+            {
+                fprintf(stderr, "{\"PLAYBACK_LENGTH\":{\"length\":%lf, \"sts\":0}}\n", length > 0 ? length : 0.0);
             }
             break;
         }
@@ -652,6 +838,8 @@ int main(int argc,char* argv[])
 
     StrPair_t **pHeaderFields = NULL;
 
+    /* closed fd 0..2: /dev/null, before any fd of our own is made */
+    GuardStdFds();
     /* the last lines of the process (log.c), before the first message */
     LogInit();
     printf("%s >\n", __FILE__);
@@ -660,7 +848,7 @@ int main(int argc,char* argv[])
     signal(SIGINT, SigHandler);
     signal(SIGABRT, AbortHandler);
     /* inform client that we can handle additional commands */
-    int ver = 10044;
+    int ver = 10045;
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
      * ga<seconds> (keyframe at or after); playbin3 = --playbin3; drmkey =
@@ -853,10 +1041,11 @@ int main(int argc,char* argv[])
         backend_set_start(startSeconds);
     backend_set_playbin3(usePlaybin3);
     backend_set_audio_uri(audioUri);
-    /* -i, before the start: the DASH pipeline takes the audio set when it is
-     * created, playbin switches once the track list is known */
+    /* -i <n>, before the start: the n-th entry of a_l (as "ai<n>"); the
+     * DASH pipeline takes the audio set when it is created, playbin switches
+     * once the track list is known */
     if (audioTrackIdx >= 0)
-        audioTrackSts = backend_set_track('a', audioTrackIdx);
+        audioTrackSts = backend_set_track_at('a', audioTrackIdx);
 
     commandRetVal = backend_play(filename, downloadBufferPath, ringBufferMaxSize, bufferDuration, bufferSize, pHeaderFields, videoSinkName, audioSinkName, subtitlesEnabled);
     {
@@ -882,7 +1071,16 @@ int main(int argc,char* argv[])
         retCode = GP2_EXIT_NO_PIPELINE;
     }
 
-    backend_deinit();
+    if (0 != backend_deinit())
+    {
+        /* the pipeline did not stop: its threads still use the wake pipe */
+        fflush(stdout);
+        fflush(stderr);
+        /* _exit skips LogStop: the pipe to the front end and the file */
+        LogDrainPipe();
+        LogRingWrite("gstplayer2: the last lines, the pipeline did not stop\n");
+        _exit(GP2_EXIT_ERROR);
+    }
 
     if(-1 < g_pfd[0])
     {

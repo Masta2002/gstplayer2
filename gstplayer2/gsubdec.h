@@ -52,6 +52,11 @@ void GsubDecSetCanvas(GsubDec *d, int w, int h);
  * func (their rectangles are valid only during the call) */
 void GsubDecFeed(GsubDec *d, const guint8 *data, gsize size, gint64 ptsMs, GsubPageFunc func, void *user);
 
+/* rectangle i of a page on a window of winW x winH: the canvas taken at
+ * least as large as the rectangles of the page, the result clipped to the
+ * window; FALSE: nothing to show */
+gboolean GsubRectToWindow(const GsubPage *page, int i, int winW, int winH, int *x, int *y, int *w, int *h);
+
 /* limited range YCbCr to RGB, BT.709 or BT.601 (exported for the test) */
 void GsubYuvToRgb(int y, int cb, int cr, gboolean bt709, guint8 rgb[3]);
 

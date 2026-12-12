@@ -38,7 +38,7 @@
  * <listitem>
  *   <para>
  *   #guint64
- *   <classname>&quot;timeout&quot;</classname>: the timeout in microseconds that
+ *   <classname>&quot;timeout&quot;</classname>: the timeout in milliseconds that
  *   expired when waiting for data.
  *   </para>
  * </listitem>
@@ -55,6 +55,12 @@
 
 #ifdef HAVE_CONFIG_H
 #  include "config.h"
+#endif
+
+/* 64-bit file offsets on the 32-bit boxes (configure.ac: AC_SYS_LARGEFILE),
+ * also when built without config.h; must come before the system headers */
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
 #endif
 
 #include <sys/types.h>
@@ -85,7 +91,12 @@
 #include <stdlib.h>
 #include <errno.h>
 
+#include <string.h>
+
 #include "gstifdsrc.h"
+
+/* buffer files grow past 2 GiB: a 32-bit off_t cuts every seek beyond it */
+G_STATIC_ASSERT (sizeof (off_t) >= 8);
 
 static GstStaticPadTemplate srctemplate = GST_STATIC_PAD_TEMPLATE ("src",
     GST_PAD_SRC,
@@ -180,11 +191,11 @@ ifdsrc_class_init (GstIFDSrcClass * klass)
   /**
    * GstIFDSrc:timeout
    *
-   * Post a message after timeout microseconds
+   * Wait up to timeout milliseconds for more data at the end of a growing file
    */
   g_object_class_install_property (G_OBJECT_CLASS (klass), PROP_TIMEOUT,
       g_param_spec_uint64 ("timeout", "Timeout",
-          "Post a message after timeout microseconds (0 = disabled)", 0,
+          "Wait up to timeout milliseconds for more data at the end of a growing file (0 = disabled)", 0,
           G_MAXUINT64, DEFAULT_TIMEOUT,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
@@ -302,6 +313,7 @@ ifdsrc_start (GstBaseSrc * bsrc)
   GstIFDSrc *src = ifdsrc (bsrc);
 
   src->curoffset = 0;
+  g_atomic_int_set (&src->seek_failed, FALSE);
 
   if ((src->fdset = gst_poll_new (TRUE)) == NULL)
     goto socket_pair;
@@ -381,15 +393,23 @@ ifdsrc_set_property (GObject * object, guint prop_id, const GValue * value,
       }
       GST_OBJECT_UNLOCK (object);
       break;
-    case PROP_TIMEOUT:
-      src->timeout = g_value_get_uint64 (value);
-      GST_DEBUG_OBJECT (src, "poll timeout set to %" GST_TIME_FORMAT,
-          GST_TIME_ARGS (src->timeout));
+    case PROP_TIMEOUT:{
+      guint64 timeout = g_value_get_uint64 (value);
+
+      GST_OBJECT_LOCK (src);
+      src->timeout = timeout;
+      GST_OBJECT_UNLOCK (src);
+      GST_DEBUG_OBJECT (src, "read timeout set to %" G_GUINT64_FORMAT " ms",
+          timeout);
       break;
-    case PROP_IS_LIVE:
-      src->is_live = g_value_get_boolean (value);
-      GST_DEBUG ("is_live set to [%d]", src->is_live);
+    }
+    case PROP_IS_LIVE:{
+      gboolean is_live = g_value_get_boolean (value);
+
+      g_atomic_int_set (&src->is_live, is_live);
+      GST_DEBUG_OBJECT (src, "is_live set to [%d]", is_live);
       break;
+    }
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -407,10 +427,12 @@ ifdsrc_get_property (GObject * object, guint prop_id, GValue * value,
       g_value_set_int (value, src->fd);
       break;
     case PROP_TIMEOUT:
+      GST_OBJECT_LOCK (src);
       g_value_set_uint64 (value, src->timeout);
+      GST_OBJECT_UNLOCK (src);
       break;
     case PROP_IS_LIVE:
-      g_value_set_boolean (value, src->is_live);
+      g_value_set_boolean (value, g_atomic_int_get (&src->is_live));
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -429,8 +451,13 @@ ifdsrc_create (GstPushSrc * psrc, GstBuffer ** outbuf)
 
   gboolean try_again = FALSE;
   gint retval = 0;
+  guint64 timeout = 0;
 
   src = ifdsrc (psrc);
+
+  GST_OBJECT_LOCK (src);
+  timeout = src->timeout;
+  GST_OBJECT_UNLOCK (src);
 
   blocksize = GST_BASE_SRC (src)->blocksize;
 
@@ -446,7 +473,7 @@ ifdsrc_create (GstPushSrc * psrc, GstBuffer ** outbuf)
   //  readbytes = read (src->fd, info.data, blocksize);
   //  GST_LOG_OBJECT (src, "read %" G_GSSIZE_FORMAT, readbytes);
   //} while (readbytes == -1 && errno == EINTR);  /* retry if interrupted */
-  if (!src->seek_failed && src->timeout > 0)
+  if (!g_atomic_int_get (&src->seek_failed) && timeout > 0)
   {
       /* a file that is still being written: read what is there, wait (10 ms
        * steps, the poll set only carries the flushing control) only at its
@@ -461,7 +488,7 @@ ifdsrc_create (GstPushSrc * psrc, GstBuffer ** outbuf)
         {
             readbytes = read (src->fd, info.data, blocksize);
         } while(readbytes == -1 && errno == EINTR); /* retry if interrupted */
-        if (0 != readbytes || (get_timestamp() - timestamp) >= src->timeout)
+        if (0 != readbytes || (get_timestamp() - timestamp) >= timeout)
         {
             break;
         }
@@ -481,7 +508,7 @@ ifdsrc_create (GstPushSrc * psrc, GstBuffer ** outbuf)
             goto poll_error;
           }
         }
-        try_again = !src->seek_failed;
+        try_again = !g_atomic_int_get (&src->seek_failed);
       } while (G_UNLIKELY (try_again)); /* more data or the timeout */
   }
   else
@@ -492,7 +519,7 @@ ifdsrc_create (GstPushSrc * psrc, GstBuffer ** outbuf)
     } while(readbytes == -1 && errno == EINTR); /* retry if interrupted */
   }
 
-  if (src->seek_failed)
+  if (g_atomic_int_get (&src->seek_failed))
   {
     readbytes = 0;
   }
@@ -586,7 +613,8 @@ ifdsrc_is_seekable (GstBaseSrc * bsrc)
 {
   GstIFDSrc *src = ifdsrc (bsrc);
 
-  return src->seekable_fd;
+  /* a live stream is not seekable (do_seek would only end it) */
+  return src->seekable_fd && !g_atomic_int_get (&src->is_live);
 }
 
 static gboolean
@@ -594,6 +622,7 @@ ifdsrc_get_size (GstBaseSrc * bsrc, guint64 * size)
 {
   GstIFDSrc *src = ifdsrc (bsrc);
   struct stat stat_results;
+  guint64 timeout;
 
   //if (src->size != -1) {
   //  *size = src->size;
@@ -609,8 +638,12 @@ ifdsrc_get_size (GstBaseSrc * bsrc, guint64 * size)
   if (fstat (src->fd, &stat_results) < 0)
     goto could_not_stat;
 
+  GST_OBJECT_LOCK (src);
+  timeout = src->timeout;
+  GST_OBJECT_UNLOCK (src);
+
   *size = stat_results.st_size;
-  if (src->timeout > 0)
+  if (timeout > 0)
   {
     *size += 1;
   }
@@ -629,46 +662,54 @@ could_not_stat:
 static gboolean
 ifdsrc_do_seek (GstBaseSrc * bsrc, GstSegment * segment)
 {
-  gint res;
+  off_t res;
   gint64 offset;
+  guint64 timeout;
   GstIFDSrc *src = ifdsrc (bsrc);
 
-  offset = segment->start;
+  GST_OBJECT_LOCK (src);
+  timeout = src->timeout;
+  GST_OBJECT_UNLOCK (src);
+
+  /* a new seek: an earlier one past the downloaded end must not keep
+   * ending every read */
+  g_atomic_int_set (&src->seek_failed, FALSE);
+
+  offset = (gint64) segment->start;
 
   /* No need to seek to the current position */
-  if (offset == src->curoffset)
+  if ((guint64) offset == src->curoffset)
   {
     return TRUE;
   }
 
-  if (src->is_live || (src->timeout > 0 && offset >= src->size))
+  if (g_atomic_int_get (&src->is_live) ||
+      (timeout > 0 && (guint64) offset >= src->size))
   {
-     src->seek_failed = TRUE;
+     g_atomic_int_set (&src->seek_failed, TRUE);
      return TRUE;
   }
 
-  res = lseek (src->fd, offset, SEEK_SET);
-  if (G_UNLIKELY (res < 0 || res != offset))
+  res = lseek (src->fd, (off_t) offset, SEEK_SET);
+  if (G_UNLIKELY (res < 0 || (gint64) res != offset))
   {
-    if (src->timeout > 0)
+    GST_DEBUG_OBJECT (src, "lseek to %" G_GINT64_FORMAT " returned %"
+        G_GINT64_FORMAT, offset, (gint64) res);
+    g_atomic_int_set (&src->seek_failed, TRUE);
+    if (timeout == 0)
     {
-        src->seek_failed = TRUE;
+        return FALSE;
     }
-    else
-    {
-        goto seek_failed;
-    }
+  }
+  else
+  {
+    src->curoffset = (guint64) offset;
   }
 
   segment->position = segment->start;
   segment->time = segment->start;
 
   return TRUE;
-
-seek_failed:
-  src->seek_failed = TRUE;
-  GST_DEBUG_OBJECT (src, "lseek returned %" G_GINT64_FORMAT, offset);
-  return FALSE;
 }
 
 /*** GSTURIHANDLER INTERFACE *************************************************/
@@ -708,7 +749,7 @@ ifdsrc_uri_set_uri (GstURIHandler * handler, const gchar * uri,
   GST_INFO_OBJECT (src, "checking uri %s", uri);
 
   protocol = gst_uri_get_protocol (uri);
-  if (strcmp (protocol, "ifd") != 0) {
+  if (protocol == NULL || strcmp (protocol, "ifd") != 0) {
     g_set_error (err, GST_URI_ERROR, GST_URI_ERROR_BAD_URI,
         "Wrong protocol for fdsrc in uri: '%s'", uri);
     g_free (protocol);

@@ -87,7 +87,9 @@ typedef struct TrackDescription_s
 
 void backend_init(int *argc, char **argv[], const int sfd);
 int  backend_add_key(const char *arg);
-void backend_deinit(void);
+/* -1: the pipeline did not stop, its threads may still run - the wake pipe
+ * must stay open, end the process with _exit */
+int  backend_deinit(void);
 int  backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buffer_max_size, gint64 buffer_duration, gint buffer_size, StrPair_t **http_header_fields, gchar *video_sink_name, gchar *audio_sink_name, gboolean subtitles_enabled);
 int  backend_stop(void);
 int  backend_stop_opening(void);
@@ -112,11 +114,17 @@ int  backend_pause(void);
 int  backend_resume(void);
 int  backend_query_position(int64_t *ms);
 int  backend_query_duration(double *length);
+/* the length last sent unasked (PLAYBACK_LENGTH); -1: none yet */
+int  backend_last_length(double *length);
 TrackDescription_t* backend_get_tracks_list(const char type, int *num);
 TrackDescription_t* backend_get_current_track(const char type);
 int backend_set_track(const char type, const int id);
 /* the id of the n-th listed audio / subtitle track, -2 none */
 int backend_track_id_at(const char type, const int pos);
+/* -i: the n-th listed track, kept until the list is known */
+int backend_set_track_at(const char type, const int pos);
+/* 'i': the PLAYBACK_INFO line again */
+void backend_send_playback_info(void);
 const PlaybackInfo_t* backend_get_playback_info(void);
 void backend_gst_poll(void);
 int backend_set_download_timeout(const uint64_t mseconds);

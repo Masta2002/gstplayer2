@@ -23,6 +23,8 @@
 
 #define GSUB_DEFAULT_W 1280
 #define GSUB_DEFAULT_H 720
+#define GSUB_MAX_W 7680
+#define GSUB_MAX_H 4320
 #define GSUB_FILE_PATTERN "[0-9]*_[0-9]*_[0-9]*.png"
 
 static gchar g_dir[256];
@@ -91,7 +93,7 @@ int backend_set_graphic_subtitles(const char *dir, const char *size)
     {
         return -1;
     }
-    if (size && (2 != sscanf(size, "%dx%d", &w, &h) || w < 16 || h < 16 || w > 7680 || h > 4320))
+    if (size && (2 != sscanf(size, "%dx%d", &w, &h) || w < 16 || h < 16 || w > GSUB_MAX_W || h > GSUB_MAX_H))
     {
         return -1;
     }
@@ -206,18 +208,30 @@ static GByteArray *Deflate(const guint8 *in, gsize len)
     }
 }
 
+/* a picture of w x h RGBA: not empty, not more pixels than the largest window */
+static gboolean SizeOk(int w, int h)
+{
+    return w > 0 && h > 0 && (guint64)w * h <= (guint64)GSUB_MAX_W * GSUB_MAX_H;
+}
+
 /* RGBA, 8 bit, no filter; written as <path>.tmp and renamed */
 static gboolean WritePng(const char *path, const guint8 *rgba, int w, int h)
 {
     static const guint8 sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
     gsize stride = (gsize)w * 4, rawLen = (stride + 1) * h;
-    g_autofree guint8 *raw = g_malloc(rawLen);
-    g_autofree gchar *tmp = g_strconcat(path, ".tmp", NULL);
+    g_autofree guint8 *raw = NULL;
+    g_autofree gchar *tmp = NULL;
     GByteArray *z;
     guint8 ihdr[13];
     FILE *f;
     gboolean ok;
     int y;
+    if (!SizeOk(w, h))
+    {
+        return FALSE;
+    }
+    raw = g_malloc(rawLen);
+    tmp = g_strconcat(path, ".tmp", NULL);
     for (y = 0; y < h; ++y)
     {
         raw[y * (stride + 1)] = 0;
@@ -261,10 +275,16 @@ static void Axis(int d, int dn, int sn, int *i0, int *i1, guint32 *wt)
     *wt = (guint32)(f & 0xffff);
 }
 
+/* NULL: a size beyond any window (the byte count would wrap on 32 bit) */
 static guint8 *Scale(const guint8 *src, int sw, int sh, int dw, int dh)
 {
-    guint8 *dst = g_malloc((gsize)dw * dh * 4);
+    guint8 *dst;
     int x, y;
+    if (!SizeOk(sw, sh) || !SizeOk(dw, dh))
+    {
+        return NULL;
+    }
+    dst = g_malloc((gsize)dw * dh * 4);
     if (sw == dw && sh == dh)
     {
         memcpy(dst, src, (gsize)dw * dh * 4);
@@ -317,22 +337,10 @@ static guint8 *Scale(const guint8 *src, int sw, int sh, int dw, int dh)
 
 /* ---- pages ---- */
 
-static int ScaleX(int v, int canvas)
-{
-    return (int)((gint64)v * g_win_w / canvas);
-}
-
-static int ScaleY(int v, int canvas)
-{
-    return (int)((gint64)v * g_win_h / canvas);
-}
-
 /* gsubdec.c gives a page (streaming thread, under g_lock) */
 static void OnPage(const GsubPage *page, void *user)
 {
     const PageCtx *ctx = user;
-    int cw = page->canvasW > 0 ? page->canvasW : g_win_w;
-    int ch = page->canvasH > 0 ? page->canvasH : g_win_h;
     GString *line;
     int i, written = 0;
     if (page->startMs < 0)
@@ -360,12 +368,11 @@ static void OnPage(const GsubPage *page, void *user)
     for (i = 0; i < page->n; ++i)
     {
         const GsubRect *r = &page->r[i];
-        int x = ScaleX(r->x, cw), y = ScaleY(r->y, ch);
-        int w = ScaleX(r->x + r->w, cw) - x, h = ScaleY(r->y + r->h, ch) - y;
+        int x, y, w, h;
         g_autofree gchar *name = NULL;
         g_autofree gchar *path = NULL;
         g_autofree guint8 *scaled = NULL;
-        if (w <= 0 || h <= 0)
+        if (!GsubRectToWindow(page, i, g_win_w, g_win_h, &x, &y, &w, &h))
         {
             continue;
         }
@@ -376,7 +383,7 @@ static void OnPage(const GsubPage *page, void *user)
                                page->startMs < 0 ? 0 : page->startMs, g_file_seq++);
         path = g_build_filename(g_dir, name, NULL);
         scaled = Scale(r->rgba, r->w, r->h, w, h);
-        if (!WritePng(path, scaled, w, h))
+        if (!scaled || !WritePng(path, scaled, w, h))
         {
             continue;
         }

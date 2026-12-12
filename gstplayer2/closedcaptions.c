@@ -425,7 +425,7 @@ static void CcResetDecoding(void)
 /* streaming thread: a pair in PTS order into the queue */
 static void CcEnqueue(gint64 ms, guint16 pair)
 {
-    guint i;
+    guint i, lo, hi;
     if (0 == (pair & 0x7f7f))
     {
         return; /* padding: a no-op for the decoder */
@@ -434,11 +434,25 @@ static void CcEnqueue(gint64 ms, guint16 pair)
     {
         return; /* keep what is about to be shown */
     }
-    i = g_cc_queued;
-    while (i > 0 && g_cc_queue[i - 1].ms > ms)
+    /* after the last pair of the same or an earlier time; one move */
+    lo = 0;
+    hi = g_cc_queued;
+    while (lo < hi)
     {
-        g_cc_queue[i] = g_cc_queue[i - 1];
-        --i;
+        guint mid = lo + (hi - lo) / 2;
+        if (g_cc_queue[mid].ms > ms)
+        {
+            hi = mid;
+        }
+        else
+        {
+            lo = mid + 1;
+        }
+    }
+    i = lo;
+    if (i < g_cc_queued)
+    {
+        memmove(g_cc_queue + i + 1, g_cc_queue + i, (g_cc_queued - i) * sizeof(CcPair_t));
     }
     g_cc_queue[i].ms = ms;
     g_cc_queue[i].pair = pair;

@@ -44,6 +44,7 @@
 int g_log_err_fd = 2;
 
 static FILE *g_log_file = NULL;
+static volatile int g_log_file_fd = -1; /* its fd, for LogDrainPipe (signal handlers) */
 static GMutex g_log_lock;
 static GThread *g_log_thread = NULL;
 static int g_log_pipe = -1;          /* read end */
@@ -194,8 +195,10 @@ static void LogRingWriteBt(const char *head, gboolean bt, const siginfo_t *si, c
     unused = write(fd, head, strlen(head));
     for (; i < count; ++i)
     {
+        /* strnlen: a slot written over while it is read (a crash during
+         * the memcpy of LogRingAddV) has no NUL */
         const char *line = g_ring[i % LOG_RING_LINES];
-        unused = write(fd, line, strlen(line));
+        unused = write(fd, line, strnlen(line, LOG_RING_WIDTH));
         unused = write(fd, "\n", 1);
     }
     if (bt)
@@ -267,6 +270,8 @@ static ssize_t LogErrWrite(G_GNUC_UNUSED void *cookie, const char *buf, size_t s
         }
         if (w <= 0)
         {
+            /* EPIPE (SIGPIPE ignored): the front end is gone, the line
+             * still goes into the last lines */
             break;
         }
         off += (size_t)w;
@@ -322,6 +327,9 @@ void LogInit(void)
         setvbuf(err, NULL, _IOLBF, 4096);
         stderr = err;
     }
+    /* a front end that closed its end of stderr: a write gives EPIPE
+     * instead of ending the process without the last lines */
+    signal(SIGPIPE, SIG_IGN);
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = LogCrash;
     sa.sa_flags = SA_RESETHAND | SA_SIGINFO;
@@ -517,6 +525,7 @@ static gpointer LogCopy(G_GNUC_UNUSED gpointer data)
 {
     char buf[4096];
     GString *line = g_string_new(NULL);
+    gboolean gone = FALSE; /* the front end closed its end (EPIPE) */
     for (;;)
     {
         ssize_t n = read(g_log_pipe, buf, sizeof(buf));
@@ -531,11 +540,17 @@ static gpointer LogCopy(G_GNUC_UNUSED gpointer data)
         }
         {
             ssize_t off = 0;
-            while (off < n)
+            while (!gone && off < n)
             {
                 ssize_t w = write(g_log_err_fd, buf + off, (size_t)(n - off));
+                if (w < 0 && EINTR == errno)
+                {
+                    continue;
+                }
                 if (w <= 0)
                 {
+                    /* the file still gets the lines */
+                    gone = (w < 0 && EPIPE == errno);
                     break;
                 }
                 off += w;
@@ -565,6 +580,52 @@ static gpointer LogCopy(G_GNUC_UNUSED gpointer data)
     return NULL;
 }
 
+/* async-signal-safe: what the copy thread has not taken from the pipe yet
+ * straight to the front end, before a signal handler writes its last line
+ * and calls _exit (the thread does not get to it). The pipe becomes
+ * non-blocking: the thread then ends at the next empty read, the process
+ * ends right after. A chunk the thread has read but not yet written is
+ * still lost. The --log file gets the bytes as they are (no time stamps). */
+static gboolean LogWriteAll(int fd, const char *buf, ssize_t n)
+{
+    ssize_t off = 0;
+    while (off < n)
+    {
+        ssize_t w = write(fd, buf + off, (size_t)(n - off));
+        if (w <= 0)
+        {
+            return FALSE;
+        }
+        off += w;
+    }
+    return TRUE;
+}
+
+void LogDrainPipe(void)
+{
+    char buf[1024];
+    int fd = g_log_pipe;
+    gboolean front = TRUE;
+    ssize_t n;
+    if (fd < 0 || g_log_err_fd == STDERR_FILENO)
+    {
+        return;
+    }
+    (void)fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    while ((n = read(fd, buf, sizeof(buf))) > 0)
+    {
+        int file_fd = g_log_file_fd;
+        if (front)
+        {
+            front = LogWriteAll(g_log_err_fd, buf, n);
+        }
+        if (file_fd >= 0)
+        {
+            (void)LogWriteAll(file_fd, buf, n);
+        }
+    }
+}
+
 /* exit(): stderr back to the front end, the rest of the pipe copied */
 static void LogStop(void)
 {
@@ -582,6 +643,7 @@ static void LogStop(void)
     g_mutex_lock(&g_log_lock);
     if (g_log_file)
     {
+        g_log_file_fd = -1;
         fclose(g_log_file);
         g_log_file = NULL;
     }
@@ -618,6 +680,7 @@ void LogStart(const char *path, int level)
     LogStamp(stamp, sizeof(stamp));
     fprintf(g_log_file, "%s ---- gstplayer2 log, GStreamer debug level %d\n", stamp, g_log_level);
     fflush(g_log_file);
+    g_log_file_fd = fileno(g_log_file);
     if (pipe(p) < 0)
     {
         return; /* the file still gets GStreamer's log */

@@ -77,6 +77,13 @@ jobs:
             $(pkg-config --cflags --libs glib-2.0) -o "$RUNNER_TEMP/test_gsubdec"
           "$RUNNER_TEMP/test_gsubdec"
 
+      - name: unit test of the picture subtitle limits (no GStreamer)
+        run: |
+          gcc -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -I gstplayer2 \
+            gstplayer2/gsubdec.c .github/ci/test_gsub_scale.c \
+            $(pkg-config --cflags --libs glib-2.0) -o "$RUNNER_TEMP/test_gsub_scale"
+          "$RUNNER_TEMP/test_gsub_scale"
+
       - name: build gst-ifdsrc (autotools, like the gst-ifdsrc recipe)
         working-directory: gst-ifdsrc
         run: |
