@@ -3745,6 +3745,163 @@ static void TsDemuxHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin,
 }
 
 /*
+ * H.264 avcC with more than one SPS or PPS (ffmpeg writes the parameter sets
+ * of a TS twice when it remuxes it to MKV / MP4): dvbvideosink reads exactly
+ * one of each, took the second SPS for the PPS ("codec_data too short") and
+ * set no codec_data - no picture under playbin, an early EOS without audio
+ * (playbin3's h264parse builds a new avcC). The record with the first SPS and
+ * the first PPS (and the High profile extension); further parameter sets
+ * still reach the decoder in-band. NULL: one of each, or not a valid record
+ */
+static GstBuffer *AvcCFirstSets(const guint8 *d, gsize len)
+{
+    gsize pos = 6, spsPos = 0, ppsPos = 0;
+    guint spsLen = 0, ppsLen = 0, nSps, nPps, i;
+    GstBuffer *out;
+    GstMapInfo map;
+    gsize n;
+    if (len < 7 || 1 != d[0])
+    {
+        return NULL;
+    }
+    nSps = d[5] & 0x1f;
+    for (i = 0; i < nSps; i++)
+    {
+        guint l;
+        if (pos + 2 > len)
+        {
+            return NULL;
+        }
+        l = ((guint)d[pos] << 8) | d[pos + 1];
+        if (pos + 2 + l > len)
+        {
+            return NULL;
+        }
+        if (0 == i)
+        {
+            spsPos = pos + 2;
+            spsLen = l;
+        }
+        pos += 2 + l;
+    }
+    if (pos >= len)
+    {
+        return NULL;
+    }
+    nPps = d[pos++];
+    for (i = 0; i < nPps; i++)
+    {
+        guint l;
+        if (pos + 2 > len)
+        {
+            return NULL;
+        }
+        l = ((guint)d[pos] << 8) | d[pos + 1];
+        if (pos + 2 + l > len)
+        {
+            return NULL;
+        }
+        if (0 == i)
+        {
+            ppsPos = pos + 2;
+            ppsLen = l;
+        }
+        pos += 2 + l;
+    }
+    if (nSps < 1 || nPps < 1 || (1 == nSps && 1 == nPps) || !spsLen || !ppsLen)
+    {
+        return NULL;
+    }
+    n = 5 + 1 + 2 + spsLen + 1 + 2 + ppsLen + (len - pos);
+    out = gst_buffer_new_allocate(NULL, n, NULL);
+    if (!out || !gst_buffer_map(out, &map, GST_MAP_WRITE))
+    {
+        if (out)
+        {
+            gst_buffer_unref(out);
+        }
+        return NULL;
+    }
+    memcpy(map.data, d, 5);
+    n = 5;
+    map.data[n++] = 0xe1;
+    map.data[n++] = (guint8)(spsLen >> 8);
+    map.data[n++] = (guint8)spsLen;
+    memcpy(map.data + n, d + spsPos, spsLen);
+    n += spsLen;
+    map.data[n++] = 1;
+    map.data[n++] = (guint8)(ppsLen >> 8);
+    map.data[n++] = (guint8)ppsLen;
+    memcpy(map.data + n, d + ppsPos, ppsLen);
+    n += ppsLen;
+    memcpy(map.data + n, d + pos, len - pos);
+    gst_buffer_unmap(out, &map);
+    LogDiag("h264: avcC with %u SPS / %u PPS, the first of each to the sink", nSps, nPps);
+    return out;
+}
+
+static GstPadProbeReturn AvcCSinkProbe(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
+    GstCaps *caps = NULL;
+    const GstStructure *s;
+    GstBuffer *cd = NULL;
+    GstBuffer *one = NULL;
+    GstMapInfo map;
+    GstCaps *out;
+    (void)pad;
+    (void)data;
+    if (!ev || GST_EVENT_CAPS != GST_EVENT_TYPE(ev))
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    gst_event_parse_caps(ev, &caps);
+    if (!caps || gst_caps_is_empty(caps))
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    s = gst_caps_get_structure(caps, 0);
+    if (!gst_structure_has_name(s, "video/x-h264") ||
+        !gst_structure_get(s, "codec_data", GST_TYPE_BUFFER, &cd, NULL) || !cd)
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    if (gst_buffer_map(cd, &map, GST_MAP_READ))
+    {
+        one = AvcCFirstSets(map.data, map.size);
+        gst_buffer_unmap(cd, &map);
+    }
+    gst_buffer_unref(cd);
+    if (!one)
+    {
+        return GST_PAD_PROBE_OK;
+    }
+    out = gst_caps_copy(caps);
+    gst_caps_set_simple(out, "codec_data", GST_TYPE_BUFFER, one, NULL);
+    gst_buffer_unref(one);
+    GST_PAD_PROBE_INFO_DATA(info) = gst_event_new_caps(out);
+    gst_caps_unref(out);
+    gst_event_unref(ev);
+    return GST_PAD_PROBE_OK;
+}
+
+/* deep-element-added of playbin / playbin3 and of the DASH pipeline: the
+ * receiver's video sink */
+static void AvcCSinkHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element, G_GNUC_UNUSED gpointer data)
+{
+    GstElementFactory *factory = gst_element_get_factory(element);
+    const gchar *name = factory ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)) : NULL;
+    if (name && (!strcmp(name, "dvbvideosink") || !strcmp(name, "dreamvideosink")))
+    {
+        g_autoptr(GstPad) sink = gst_element_get_static_pad(element, "sink");
+        if (sink)
+        {
+            gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, AvcCSinkProbe, NULL, NULL);
+        }
+    }
+}
+
+/*
  * Subtitle streams the pipelines leave out, given caps they take (marked, so
  * tracks.c / closedcaptions.c still know what they are):
  *  - CEA-608 of MOV / MP4 (closedcaption/x-cea-608): playbin knows no such
@@ -3938,6 +4095,7 @@ static int playDash(const gchar *filename, const gchar *videosink, const gchar *
     g_gst_playbin = createDashPlaybackPipeline(filename, videosink, audiosink);
     if (!g_gst_playbin) return -1;
     g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(Ac3ParseHook), NULL);
+    g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(AvcCSinkHook), NULL);
     if (g_ptr_http_header_fields)
     {
         g_autoptr(GstElement) dashsrc = gst_bin_get_by_name(GST_BIN(g_gst_playbin), "dashsrc");
@@ -4100,6 +4258,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(mqCapHook), NULL);
         g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(SubDemuxHook), NULL);
         g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(TsDemuxHook), NULL);
+        g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(AvcCSinkHook), NULL);
     }
     if(g_gst_playbin && g_is_pb3)
     {

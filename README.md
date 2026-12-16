@@ -21,15 +21,15 @@
   <tr>
     <td><b>🔍 Code quality</b></td>
     <td>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Quality Gate" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=alert_status"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Reliability" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=reliability_rating"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Security" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=security_rating"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Maintainability" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=sqale_rating"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-mirrors_gstplayer2"><img alt="Quality Gate" src="https://sonarcloud.io/api/project_badges/measure?project=oe-mirrors_gstplayer2&metric=alert_status"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-mirrors_gstplayer2"><img alt="Reliability" src="https://sonarcloud.io/api/project_badges/measure?project=oe-mirrors_gstplayer2&metric=reliability_rating"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-mirrors_gstplayer2"><img alt="Security" src="https://sonarcloud.io/api/project_badges/measure?project=oe-mirrors_gstplayer2&metric=security_rating"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-mirrors_gstplayer2"><img alt="Maintainability" src="https://sonarcloud.io/api/project_badges/measure?project=oe-mirrors_gstplayer2&metric=sqale_rating"></a>
       <br>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Bugs" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=bugs"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Vulnerabilities" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=vulnerabilities"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Code smells" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=code_smells"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=Masta2002_gstplayer2"><img alt="Lines of code" src="https://sonarcloud.io/api/project_badges/measure?project=Masta2002_gstplayer2&metric=ncloc"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-mirrors_gstplayer2"><img alt="Bugs" src="https://sonarcloud.io/api/project_badges/measure?project=oe-mirrors_gstplayer2&metric=bugs"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-mirrors_gstplayer2"><img alt="Vulnerabilities" src="https://sonarcloud.io/api/project_badges/measure?project=oe-mirrors_gstplayer2&metric=vulnerabilities"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-mirrors_gstplayer2"><img alt="Code smells" src="https://sonarcloud.io/api/project_badges/measure?project=oe-mirrors_gstplayer2&metric=code_smells"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-mirrors_gstplayer2"><img alt="Lines of code" src="https://sonarcloud.io/api/project_badges/measure?project=oe-mirrors_gstplayer2&metric=ncloc"></a>
     </td>
   </tr>
   <tr>
@@ -309,36 +309,6 @@ autoreconf --force --install && ./configure && make
 On a desktop (Debian / Ubuntu: `libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`) the same commands build it,
 and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiver's sinks.
 
-### Prebuilt packages (ipk)
-
-The images build both from the recipes. For an image whose feed has an older gstplayer2, every release
-`v<version>` has prebuilt packages that replace it (same package names as in the images):
-
-| File | Receivers |
-|---|---|
-| `gstplayer2_<version>_armv7ahf.ipk` | ARM, 32-bit images (`uname -m`: `armv7l`) |
-| `gstplayer2_<version>_mips32el.ipk` | MIPS (`uname -m`: `mips`), not tested on a receiver |
-| `gstplayer2_<version>_aarch64.ipk` | 64-bit ARM images (`uname -m`: `aarch64`) |
-| `gst-ifdsrc_<version>_<arch>.ipk` | the `ifd://` source for the same receivers |
-
-```sh
-opkg install --force-reinstall /tmp/gstplayer2_<version>_<arch>.ipk
-```
-
-They take the GStreamer of the image (1.16 or newer: the dvb sinks of the image are built against it) and need
-glibc 2.17 or newer. The [ipk workflow](.github/workflows/ipk.yml) builds them with zig against the headers of
-GStreamer 1.16.3 / GLib 2.64 and link stubs with exactly the symbols of those libraries
-([`sysroot.py`](.github/ipk/sysroot.py)), so a binary that needs a newer function does not link; GLib API after
-2.44 is a compile error. [`package.py`](.github/ipk/package.py) checks every file (machine, interpreter, glibc,
-needed libraries), [`smoke.sh`](.github/ipk/smoke.sh) plays files with the ARM binaries in Ubuntu 20.04
-containers (GStreamer 1.16.3, qemu-user). Locally:
-
-```sh
-python .github/ipk/sysroot.py armhf /tmp/sr --zig zig
-python .github/ipk/build.py armhf /tmp/sr out --zig zig
-python .github/ipk/package.py armhf out dist --version 10033
-```
-
 ---
 
 ## 🧪 Tests and checks
@@ -347,11 +317,10 @@ python .github/ipk/package.py armhf out dist --version 10033
 |---|---|
 | [Build and test](.github/workflows/ci.yml) | builds gstplayer2 with the recipe's call (no warning allowed) and with ASan / UBSan, builds gst-ifdsrc, then [`test_gstplayer2.py`](.github/ci/test_gstplayer2.py) plays generated files and an HTTP server's MP4 / HLS / DASH streams on x86_64 and aarch64: headers on every request, the DASH variants, track lists, the DASH audio switch, chapters, the radio title, a closed stdin, growing `ifd://` files, ... |
 | [Static analysis](.github/workflows/static-analysis.yml) | cppcheck and clang-tidy over gstplayer2 and gst-ifdsrc (advisory, findings in the job summary) |
-| [Ruff](.github/workflows/ruff.yml) | lint of the Python scripts (tests, ipk build) |
+| [Ruff](.github/workflows/ruff.yml) | lint of the Python test scripts |
 | [Hygiene](.github/workflows/hygiene.yml) / [Normalize](.github/workflows/normalize.yml) | LF line ends, file modes, whitespace of the changed lines; Normalize fixes them on `master` by itself |
 | [SonarCloud](.github/workflows/sonarcloud.yml) | code quality (Automatic Analysis, the workflow takes over once the project is switched to CI-based analysis) |
-| [Create Tag and Release](.github/workflows/tag_release.yml) | a new gstplayer2 version on `master` gets the tag `v<version>` and a release with the commits since the last one; the ipk workflow attaches the packages |
-| [ipk](.github/workflows/ipk.yml) | the prebuilt packages for armv7ahf / mips32el / aarch64: build against GStreamer 1.16 stubs, ELF checks, smoke test on GStreamer 1.16 (see [Prebuilt packages](#prebuilt-packages-ipk)) |
+| [Create Tag and Release](.github/workflows/tag_release.yml) | a new gstplayer2 version on `master` gets the tag `v<version>` and a release with the commits since the last one |
 | [Create Tag and Release (gst-ifdsrc)](.github/workflows/tag_release_ifdsrc.yml) | a new gst-ifdsrc version (`AC_INIT` in [`configure.ac`](gst-ifdsrc/configure.ac)) on `master` gets the tag `gst-ifdsrc-v<version>` and a release with the commits since the last one |
 
 ---
@@ -360,6 +329,7 @@ python .github/ipk/package.py armhf out dist --version 10033
 
 | Version | Changes |
 |---|---|
+| 10046 | H.264 in MKV / MP4 with more than one SPS or PPS in the avcC (ffmpeg remuxes of TS recordings write them twice): `dvbvideosink` reads exactly one of each and set no codec data - black picture under playbin, an early end without audio; the sink now gets the first SPS and the first PPS |
 | 10045 | fixes from a full code review: picture subtitles - sizes from the stream are checked (a 1x1 canvas scaled a rectangle past 4 GB on 32-bit boxes), a page budget and no repeated objects; CENC MP4 / `-x` pairs - 64-bit box sizes no longer wrap (endless loop), sample tables bounded; the playlist proxy fetches only http(s) URIs from remote playlists, has timeouts, a line limit and at most 16 clients, stops at exit; base64 keys with `=` padding; seeks: a stale EOS from before a seek, an EOS after an error that schedules a restart, `p` / `c` during winding and slow motion, seeks while a READY reseek prerolls, the audio track of a READY reseek set in PLAYING; a restart keeps the pause; DASH audio switch drops the old sink; live reconnect counts its last try right; TS HDMV PMT fix across buffer boundaries (push mode); JSON strings are valid UTF-8; commands: `s-1` cancels a pending subtitle switch, ids out of range answer -1, `g` / `k` / `f` without a number or with nan/inf are ignored, `f0` = `f1`, lines are read whole, `i` answers PLAYBACK_INFO, `l` answers 0 for an unknown length once open, `-i` is a list position as documented; log: no credentials from the URL path in the start summary, SIGPIPE ignored. **gst-ifdsrc 1.1.3:** seeks past 2 GB, a seek back after a seek past the written end, buffer offsets after seeks |
 | 10044 | Blu-ray TS (`.m2ts`, HDMV): AC-3 audio (type 0x81 without an AC-3 descriptor) is listed and decoded as AC-3 ("Dolby Digital") instead of E-AC-3, DTS audio (type 0x82) gets a track - tsdemux made no pad for it, the second track was missing and could not be selected |
 | 10043 | a seek in audio-only AAC (m4a / ADTS) goes through READY: the hardware AAC decoder hung after a flush seek at the decoded-ahead time and the file ended early; raw E-AC-3 files (`.ec3`) with an AC-3 core play as E-AC-3 with the full channel count (7.1 / Atmos) and right times instead of 5.1 AC-3 ending after 2 s; the DASH audio list names the codec of the played set with channels and sample rate, as the playbin list |
