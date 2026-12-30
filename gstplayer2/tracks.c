@@ -396,7 +396,7 @@ static gchar *AudioExtra(const GstStructure *s, GstTagList *tags, int idx, const
 
 /* colorimetry "range:matrix:transfer:primaries" (numbers) or a name:
  * transfer 14 SMPTE 2084 (PQ), 15 ARIB STD-B67 (HLG), 11/13 BT.2020;
- * primaries 9 BT.2020, 1 BT.709 */
+ * primaries 7 BT.2020, 1 BT.709 */
 static void Colorimetry(const gchar *c, int *hdr, const gchar **primaries, const gchar **transfer)
 {
     int range = 0, matrix = 0, tf = 0, prim = 0;
@@ -418,7 +418,7 @@ static void Colorimetry(const gchar *c, int *hdr, const gchar **primaries, const
         else if (15 == tf) { *hdr = 2; *transfer = "arib-std-b67"; }
         else if (11 == tf || 13 == tf) { *hdr = 3; *transfer = (11 == tf) ? "bt2020-12" : "bt2020-10"; }
         else if (5 == tf) { *transfer = "bt709"; }
-        *primaries = (9 == prim) ? "bt2020" : (1 == prim) ? "bt709" : "";
+        *primaries = (7 == prim) ? "bt2020" : (1 == prim) ? "bt709" : "";
     }
 }
 
@@ -438,6 +438,17 @@ static gchar *VideoExtra(const GstStructure *s, GstTagList *tags)
     {
         gst_structure_get_fraction(s, "pixel-aspect-ratio", &parN, &parD);
         Colorimetry(gst_structure_get_string(s, "colorimetry"), &hdr, &primaries, &transfer);
+        /* the caps name neither PQ nor HLG (0, or 3: only BT.2020): the SEI
+         * of the stream (closedcaptions.c) and the decoder know more. HLG is
+         * often sent with the BT.2020 transfer in the VUI and HLG only in the
+         * SEI "alternative transfer characteristics": before the mastering
+         * display data, which HLG may have as well */
+        if ((0 == hdr || 3 == hdr) && 2 == g_atomic_int_get(&g_bitstream_hdr))
+        {
+            hdr = 2;
+            primaries = "bt2020";
+            transfer = "arib-std-b67";
+        }
         /* mastering display / content light level in the caps (h265parse,
          * matroska) are HDR10 metadata even when colorimetry says less
          * (OpenViX caps_hdr_value) */
@@ -448,17 +459,19 @@ static gchar *VideoExtra(const GstStructure *s, GstTagList *tags)
             primaries = "bt2020";
             transfer = "smpte2084";
         }
-        /* nothing in the caps (HEVC without a parser in front of the sink):
-         * what the SEI of the stream said (closedcaptions.c) */
-        if (0 == hdr && g_atomic_int_get(&g_bitstream_hdr))
+        /* the same data in the SEI (HEVC without a parser in front of the
+         * sink) */
+        if ((0 == hdr || 3 == hdr) && 1 == g_atomic_int_get(&g_bitstream_hdr))
         {
-            hdr = g_atomic_int_get(&g_bitstream_hdr);
+            hdr = 1;
             primaries = "bt2020";
-            transfer = (2 == hdr) ? "arib-std-b67" : "smpte2084";
+            transfer = "smpte2084";
         }
         /* neither: what the dvb video sink's decoder reported
-         * (eventGammaChanged, enigma2 sGamma 1 HDR, 2 HDR10, 3 HLG) */
-        if (0 == hdr && g_atomic_int_get(&g_sink_gamma) > 0)
+         * (eventGammaChanged, enigma2 sGamma 1 HDR, 2 HDR10, 3 HLG); 1 says
+         * no more than the BT.2020 of the caps */
+        if ((0 == hdr && g_atomic_int_get(&g_sink_gamma) > 0) ||
+            (3 == hdr && g_atomic_int_get(&g_sink_gamma) > 1))
         {
             int gamma = g_atomic_int_get(&g_sink_gamma);
             hdr = (2 == gamma) ? 1 : (3 == gamma) ? 2 : 3;
